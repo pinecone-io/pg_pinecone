@@ -192,9 +192,10 @@ static SCAN_PRUNE: GucSetting<bool> = GucSetting::<bool>::new(true);
 /// `SHOW pinecone.mode_l_threshold`'s default — the two-mode filtered scan's
 /// selectivity boundary (module docstring): estimated qualifying fraction at
 /// or below this runs mode L (filter-first exact), above it mode H (IVF
-/// probe + in-loop filter). 0.03 sits inside a 2-5% starting band;
-/// benchmark sweeps tune it against the three corpora.
-static MODE_L_THRESHOLD: GucSetting<f64> = GucSetting::<f64>::new(0.03);
+/// probe + in-loop filter). 0.01: mode L's cost grows with the matching rows
+/// (1M x 768-d: 76 ms at 1%, 137 ms at 2%; mode H about 20 ms), and below 1%
+/// mode H's recall fell to 0.914 on a correlated key.
+static MODE_L_THRESHOLD: GucSetting<f64> = GucSetting::<f64>::new(0.01);
 /// `SHOW pinecone.force_scan_mode`'s default — `'auto'` (use the estimator +
 /// threshold), `'l'`, or `'h'`. The documented fallback if the stats sketch
 /// proves unsound for some corpus (see `super::stats`'s accuracy-limits
