@@ -1,0 +1,54 @@
+# Mode-H pool safety: pool 1000 (rescore_multiplier 0) vs 200 / 300 / 500 with iterative_scan off and auto.
+# k = 100, pushed key only. Cohere 1M.
+name: native_pool_safety_k100
+seed: 42
+k: 100
+warmup_queries: 20
+hardness_recall_threshold: 1.0
+min_throughput_seconds: 2.0
+
+postgres:
+  maintenance_work_mem: 8GB
+  min_wal_size: 1GB
+  max_wal_size: 4GB
+
+dataset:
+  kind: real
+  artifact: cohere_768d_1m.npz
+  n: 1000000
+  dim: 768
+  n_centers: 1000
+  kmeans_sample: 100000
+  kmeans_iters: 15
+  n_queries: 300
+
+metric: cosine
+
+filters:
+  query_modes: [out_region]
+  run:
+    - {selectivity: 0.01, mode: uncorrelated}
+    - {selectivity: 0.01, mode: correlated}
+    - {selectivity: 0.05, mode: correlated}
+
+systems:
+  - {name: pool_c0010, type: pg_pinecone_native, skip_unfiltered: true,
+     build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_correlated_0010_eq},
+     sweep_param: rescore_multiplier, sweep_values: [0, 2, 3, 5],
+     filtered_iterative_scan_values: ["off", "auto"]}
+  - {name: pool_u0010, type: pg_pinecone_native, skip_unfiltered: true,
+     build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_uncorrelated_0010_eq},
+     sweep_param: rescore_multiplier, sweep_values: [0, 2, 3, 5],
+     filtered_iterative_scan_values: ["off", "auto"]}
+  - {name: pool_c0050, type: pg_pinecone_native, skip_unfiltered: true,
+     build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_correlated_0050_eq},
+     sweep_param: rescore_multiplier, sweep_values: [0, 2, 3, 5],
+     filtered_iterative_scan_values: ["off", "auto"]}
+
+concurrency: [1]
+
+churn:
+  enabled: false
+
+sift1m:
+  enabled: false
