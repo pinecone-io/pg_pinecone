@@ -865,21 +865,28 @@ enum ScanMode {
     H,
 }
 
-/// `pinecone.force_scan_mode`, parsed. Registered as a plain string GUC (pgrx
-/// exposes no check-hook surface), so an invalid value errors here at scan
-/// time rather than at `SET` time — with the valid values named.
-fn forced_scan_mode() -> Option<ScanMode> {
+/// `pinecone.force_scan_mode`, parsed; `Err` on an invalid value.
+fn parse_forced_scan_mode() -> Result<Option<ScanMode>, String> {
     let value = FORCE_SCAN_MODE.get();
-    let value = value.as_deref()?;
+    let Some(value) = value.as_deref() else {
+        return Ok(None);
+    };
     match value.to_str() {
-        Ok("auto") | Ok("") => None,
-        Ok("l") | Ok("L") => Some(ScanMode::L),
-        Ok("h") | Ok("H") => Some(ScanMode::H),
-        _ => error!(
+        Ok("auto") | Ok("") => Ok(None),
+        Ok("l") | Ok("L") => Ok(Some(ScanMode::L)),
+        Ok("h") | Ok("H") => Ok(Some(ScanMode::H)),
+        _ => Err(format!(
             "pg_pinecone: invalid pinecone.force_scan_mode value {value:?} — valid values are 'auto', \
              'l', and 'h'"
-        ),
+        )),
     }
+}
+
+/// Registered as a plain string GUC (pgrx exposes no check-hook surface), so an
+/// invalid value errors here at scan time rather than at `SET` time — with the
+/// valid values named.
+fn forced_scan_mode() -> Option<ScanMode> {
+    parse_forced_scan_mode().unwrap_or_else(|msg| error!("{msg}"))
 }
 
 /// The mode decision (module docstring): forced mode if set, else the
@@ -887,35 +894,40 @@ fn forced_scan_mode() -> Option<ScanMode> {
 /// Always logs the decision at DEBUG1 so a plan run under
 /// `client_min_messages = debug1` shows which mode served it.
 fn choose_filtered_mode(index: pg_sys::Relation, meta: &MetaPage, pred: &Predicate) -> ScanMode {
-    let (mode, est, forced) = unsafe { filtered_mode(index, meta, pred.point()) };
-    let name = match mode {
-        ScanMode::L => "L",
-        ScanMode::H => "H",
-    };
-    if forced {
+    if let Some(forced) = forced_scan_mode() {
+        let name = match forced {
+            ScanMode::L => "L",
+            ScanMode::H => "H",
+        };
         pgrx::debug1!(
             "pg_pinecone: filtered scan mode={name} (forced by pinecone.force_scan_mode)"
         );
-    } else {
-        pgrx::debug1!(
-            "pg_pinecone: filtered scan mode={name} estimated_fraction={est:.6} mode_l_threshold={}",
-            MODE_L_THRESHOLD.get()
-        );
+        return forced;
     }
+    let est = unsafe { estimate_fraction(index, meta, pred.point()) };
+    let threshold = MODE_L_THRESHOLD.get();
+    let mode = if est <= threshold {
+        ScanMode::L
+    } else {
+        ScanMode::H
+    };
+    pgrx::debug1!(
+        "pg_pinecone: filtered scan mode={} estimated_fraction={est:.6} mode_l_threshold={threshold}",
+        match mode {
+            ScanMode::L => "L",
+            ScanMode::H => "H",
+        }
+    );
     mode
 }
 
-/// `(mode, estimated fraction, forced)` of a filtered scan whose key is `point` (`None`: a wider
-/// interval). `amcostestimate` calls it too, so the planner prices the mode the scan runs.
+/// Estimated qualifying fraction of a filtered scan whose key is `point` (`None`: a wider
+/// interval).
 ///
 /// # Safety
 /// `index` is an open, filtered, clustered index of `meta`.
-unsafe fn filtered_mode(
-    index: pg_sys::Relation,
-    meta: &MetaPage,
-    point: Option<i64>,
-) -> (ScanMode, f64, bool) {
-    let est = if meta.stats_start == INVALID_BLOCK {
+unsafe fn estimate_fraction(index: pg_sys::Relation, meta: &MetaPage, point: Option<i64>) -> f64 {
+    if meta.stats_start == INVALID_BLOCK {
         // No stats page (shouldn't happen for a filtered clustered index —
         // ambuild always writes one) — assume unselective, the mode that
         // degrades gracefully.
@@ -934,29 +946,25 @@ unsafe fn filtered_mode(
         // The sketch only knows equality: a wider interval is assumed
         // unselective, like a missing stats page.
         1.0
-    };
-    if let Some(forced) = forced_scan_mode() {
-        return (forced, est, true);
     }
-    let mode = if est <= MODE_L_THRESHOLD.get() {
-        ScanMode::L
-    } else {
-        ScanMode::H
-    };
-    (mode, est, false)
 }
 
 /// What a filtered scan of key `value` will run, for `amcostestimate`: `(mode L, estimated
-/// fraction)`.
+/// fraction)`. An invalid `pinecone.force_scan_mode` counts as unset; the scan reports it.
 ///
 /// # Safety
-/// As [`filtered_mode`].
+/// As [`estimate_fraction`].
 pub(crate) unsafe fn planned_filtered_mode(
     index: pg_sys::Relation,
     meta: &MetaPage,
     value: i64,
 ) -> (bool, f64) {
-    let (mode, est, _) = unsafe { filtered_mode(index, meta, Some(value)) };
+    let est = unsafe { estimate_fraction(index, meta, Some(value)) };
+    let mode = match parse_forced_scan_mode() {
+        Ok(Some(forced)) => forced,
+        _ if est <= MODE_L_THRESHOLD.get() => ScanMode::L,
+        _ => ScanMode::H,
+    };
     (matches!(mode, ScanMode::L), est)
 }
 

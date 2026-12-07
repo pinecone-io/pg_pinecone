@@ -32259,9 +32259,9 @@ mod tests {
         )
     }
 
-    /// A scan with a pushed key rescores the 0.9.0 pool (1,000 rows) and probes the ramped lists,
-    /// not the index's calibrated pair, and the estimate prices that: the index scan of the
-    /// keyed query costs more than the unfiltered one's on the same index.
+    /// The mode-H price of a pushed key: it rescores the 0.9.0 pool (1,000 rows) and probes the
+    /// ramped lists, not the index's calibrated pair, and the estimate prices that: the index scan
+    /// of the keyed query starts later than the unfiltered one's on the same index.
     #[pg_test]
     fn am_costestimate_prices_a_pushed_key_scan_at_the_pool_and_lists_it_will_use() {
         install_am_opclasses();
@@ -32300,14 +32300,15 @@ mod tests {
             keyed.join("\n").contains("Index Cond"),
             "the key must be pushed into the index scan: {keyed:?}"
         );
-        // The startup is what the old estimate priced the same for both; the totals also move with the
-        // planner's own charge for the key.
-        let ((plain_startup, plain_total), (keyed_startup, keyed_total)) =
+        // Only the startup compares: the total also carries the planner's heap charge, which now
+        // scales with the key's estimated selectivity (2 % here) and so can fall below the
+        // unfiltered scan's.
+        let ((plain_startup, _), (keyed_startup, _)) =
             (index_scan_cost(&plain), index_scan_cost(&keyed));
         assert!(
-            keyed_total > plain_total && keyed_startup > plain_startup,
-            "a pushed key scans a larger pool over more lists: keyed {keyed_startup}..{keyed_total}, \
-             unfiltered {plain_startup}..{plain_total}"
+            keyed_startup > plain_startup,
+            "a pushed key scans a larger pool over more lists: keyed {keyed_startup}, unfiltered \
+             {plain_startup}"
         );
     }
 
