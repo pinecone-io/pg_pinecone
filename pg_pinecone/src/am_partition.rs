@@ -113,12 +113,28 @@ fn raise_route(relid: pg_sys::Oid, spec: &PartitionSpec, error: RouteError) -> !
 /// cannot change under one statement.
 pub(crate) struct WriterCache {
     target: Option<(String, PartitionSpec)>,
+    filter_key: Option<String>,
 }
 
 impl WriterCache {
     fn load(relid: pg_sys::Oid) -> Self {
-        let target = registry::lookup(relid).and_then(|row| Some((row.namespace?, row.partition?)));
-        Self { target }
+        let row = registry::lookup(relid);
+        let filter_key = row.as_ref().and_then(|row| row.filter_column.clone());
+        let target = row.and_then(|row| Some((row.namespace?, row.partition?)));
+        Self { target, filter_key }
+    }
+
+    /// `{filter_column: v}`, keyed by the build-time name so a rename keeps one key; `None` for a
+    /// NULL key.
+    pub(crate) fn metadata(&self, relid: pg_sys::Oid, key: Option<&EqKey>) -> Option<Value> {
+        let key = key?;
+        let name = self.filter_key.as_deref().unwrap_or_else(|| {
+            error!(
+                "pg_pinecone: a filtered index of relid {relid:?} has no filter column in \
+                 pinecone.tables — should be unreachable"
+            )
+        });
+        Some(crate::am_filter::metadata(name, key.to_json()))
     }
 
     /// The tuple's canonical partition value, `None` for an unpartitioned index. It writes no

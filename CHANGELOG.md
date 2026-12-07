@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Renaming a remote index's filter column no longer needs a `REINDEX`.** The metadata key in Pinecone is
+  now the name the index was built with (`pinecone.tables.filter_column`), whatever the column is called
+  later: writes, the backfill and scans all use it. Scans used to error after a rename until a `REINDEX`
+  re-uploaded the table; a `REINDEX` now keeps the key too. No catalog change.
+
 ## 0.13.0 — 2026-11-16
 
 - **`pinecone.doctor()`: a one-call setup and health check.** One row per check (`check_name`, `status` of
