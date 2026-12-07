@@ -1,0 +1,72 @@
+# Rehearsal of configs/native_cost_selectivity_wikidpr.yaml: one filter cell (1%, correlated) on a 50,000 x 768d synthetic corpus with
+# the planner arm and the forced-L and forced-H arms (force_index). Proves the forced scan mode and the forced index plan reach the
+# sweep and its mode assertion. Not a result worth reporting.
+# Run (from bench/vector; PG_PINECONE_BENCH_PG = a Postgres with pgvector and pg_pinecone installed):
+#   env -u PINECONE_API_KEY .venv/bin/python run.py --config configs/smoke-native-cost.yaml \
+#       --data-dir "$PG_PINECONE_BENCH_DATA/vector/pgdata-costsmoke" -v
+name: smoke_native_cost
+seed: 42
+k: 10
+warmup_queries: 10
+hardness_recall_threshold: 1.0
+min_throughput_seconds: 0.5
+
+dataset:
+  kind: synthetic
+  n: 50000
+  dim: 768
+  n_centers: 1000
+  cluster_sigma: 1.1
+  cluster_scale_mix: [0.6, 1.0, 1.6]
+  background_frac: 0.02
+  n_queries: 100
+
+metric: l2
+
+filters:
+  selectivities: [0.01]
+  modes: [correlated]
+  query_modes: [out_region]
+  run:
+    - {selectivity: 0.01, mode: correlated}
+
+systems:
+  - name: exact_seqscan
+    type: exact
+    skip_unfiltered: true
+    sweep_param: none
+    sweep_values: [0]
+
+  - name: default_c0010
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_correlated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceL_c0010
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_correlated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceH_c0010
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_correlated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+concurrency: [1]
+
+churn:
+  enabled: false
+
+sift1m:
+  enabled: false

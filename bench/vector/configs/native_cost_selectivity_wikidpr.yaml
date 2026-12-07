@@ -1,0 +1,263 @@
+# Native cost model vs filter selectivity (issue #2): does the planner pick the faster plan per key fraction? Each cell runs the
+# native index under the planner (default_*) and with the scan mode forced to L (forceL_*) or H (forceH_*) on an index plan
+# (force_index), at key fractions 0.1%, 1%, 3% and 10%, uncorrelated and correlated. Run: phase.sh cost_prep cost_smoke cost_1m.
+name: native_cost_selectivity_wikidpr
+seed: 42
+k: 10
+warmup_queries: 20
+hardness_recall_threshold: 1.0
+min_throughput_seconds: 5.0
+
+postgres:
+  maintenance_work_mem: 8GB
+  min_wal_size: 1GB
+  max_wal_size: 4GB
+
+dataset:
+  kind: real
+  artifact: wikidpr_768d_1m.npz
+  n: 1000000
+  dim: 768
+  n_centers: 1000
+  kmeans_sample: 100000
+  kmeans_iters: 15
+  n_queries: 300
+
+metric: l2
+
+filters:
+  selectivities: [0.001, 0.01, 0.03, 0.10]
+  modes: [uncorrelated, correlated]
+  query_modes: [out_region]
+  run:
+    - {selectivity: 0.001, mode: uncorrelated}
+    - {selectivity: 0.01, mode: uncorrelated}
+    - {selectivity: 0.03, mode: uncorrelated}
+    - {selectivity: 0.10, mode: uncorrelated}
+    - {selectivity: 0.001, mode: correlated}
+    - {selectivity: 0.01, mode: correlated}
+    - {selectivity: 0.03, mode: correlated}
+    - {selectivity: 0.10, mode: correlated}
+
+systems:
+  - name: exact_seqscan
+    type: exact
+    skip_unfiltered: true
+    sweep_param: none
+    sweep_values: [0]
+
+  - name: default_u0001
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_uncorrelated_0001_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceL_u0001
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_uncorrelated_0001_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceH_u0001
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_uncorrelated_0001_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: default_u0010
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_uncorrelated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceL_u0010
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_uncorrelated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceH_u0010
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_uncorrelated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: default_u0030
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_uncorrelated_0030_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceL_u0030
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_uncorrelated_0030_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceH_u0030
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_uncorrelated_0030_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: default_u0100
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_uncorrelated_0100_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceL_u0100
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_uncorrelated_0100_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceH_u0100
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_uncorrelated_0100_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: default_c0001
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_correlated_0001_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceL_c0001
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_correlated_0001_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceH_c0001
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_correlated_0001_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: default_c0010
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_correlated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceL_c0010
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_correlated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceH_c0010
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_correlated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: default_c0030
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_correlated_0030_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceL_c0030
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_correlated_0030_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceH_c0030
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_correlated_0030_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: default_c0100
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_correlated_0100_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceL_c0100
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_correlated_0100_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+  - name: forceH_c0100
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    force_index: true
+    build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_correlated_0100_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    filtered_iterative_scan_values: ["auto"]
+
+concurrency: [1, 8]
+
+churn:
+  enabled: false
+
+sift1m:
+  enabled: false

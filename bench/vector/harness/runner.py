@@ -817,7 +817,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                         where_clause=where, n_conns_list=n_conns_sys, warmup_n=warmup_n,
                         iterative_scan_values=system.filtered_iterative_scan_values,
                         expected_index=expected_index, n_rows=n_rows,
-                        force_seqscan=force_seqscan,
+                        force_seqscan=force_seqscan, force_index=system.force_index,
                         min_throughput_seconds=min_throughput_seconds,
                         pg_pinecone_mode_ctx=filtered_pg_pinecone_ctx,
                         halfvec_ground_truth=(filtered_half_truth.get(col) if mode_name == "out_region"
@@ -827,7 +827,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                                              recall_key=("recall_halfvec_truth" if system.index_type == "halfvec"
                                                          else "recall"))
                     forced = None
-                    if not force_seqscan and _all_seqscan(mode_sweep):
+                    if not force_seqscan and not system.force_index and _all_seqscan(mode_sweep):
                         # The default planner never
                         # chose the index for ANY point in this sweep -- run the
                         # SAME grid again with enable_seqscan=off so the report
