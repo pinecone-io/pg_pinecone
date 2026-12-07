@@ -93,16 +93,17 @@ def _fmt_load(op: dict | None) -> str:
 
 
 def _load_table(sweep: list[dict], baseline: dict | None) -> list[str]:
-    lines = ["| sweep_value | n_conns | search p50 / p95 / p99 ms | OLTP p50 / p95 / p99 / max ms | OLTP rate | "
+    lines = ["| sweep_value | scan_frac | n_conns | search p50 / p95 / p99 ms | OLTP p50 / p95 / p99 / max ms | OLTP rate | "
              "vector update p50 / p95 / p99 / max ms | update rate |",
-             "|---|---|---|---|---|---|---|"]
+             "|---|---|---|---|---|---|---|---|"]
     if baseline:
-        lines.append(f"| load alone | - | - | {_fmt_load(baseline.get('oltp'))} | "
+        lines.append(f"| load alone | - | - | - | {_fmt_load(baseline.get('oltp'))} | "
                      f"{_fmt_load(baseline.get('vector_update'))} |")
     for p in sweep:
         if "load" not in p:
             continue
-        lines.append(f"| {p['sweep_value']} | {p['n_conns']} | "
+        sfrac = "-" if p.get("scan_fraction") is None else p["scan_fraction"]
+        lines.append(f"| {p['sweep_value']} | {sfrac} | {p['n_conns']} | "
                      f"{p['p50_ms']:.2f} / {p['p95_ms']:.2f} / {p['p99_ms']:.2f} | "
                      f"{_fmt_load(p['load'].get('oltp'))} | {_fmt_load(p['load'].get('vector_update'))} |")
     return lines

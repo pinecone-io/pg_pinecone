@@ -693,6 +693,10 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                 checkpoint(f"{system.name}/build")
                 continue
             hook_runs["before_measure"] = _run_hook(hooks.get("before_measure"), system.name)
+            if cfg.get("settle_after_build"):
+                with pg.connect() as conn:
+                    conn.execute(f"VACUUM ANALYZE {table}")
+                    conn.execute("CHECKPOINT")
             load_baseline = None
             if bg_load:
                 with load_mod.BackgroundLoad(wl_mod.BACKGROUND_LOAD, pg.dsn(), table, COLUMN, n_rows) as bl:

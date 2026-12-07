@@ -2,12 +2,15 @@
 # harness/load.py runs OLTP transactions and vector updates. phase.sh mixed_1m runs it three times: no load, this
 # file's load, and 4x it. The postgres block turns durability and autovacuum back on over pg/tuned*.conf.
 # Each run reloads the table; the updates accumulate across the run's points, so later points see more dead tuples.
+# settle_after_build: VACUUM ANALYZE and CHECKPOINT after each build, so the build's writeback and autovacuum
+# (a 3-5 s OLTP stall after the 4 GB hnsw build, 2026-12-07) stay out of the measurements.
 name: mixed_1m
 seed: 42
 k: 10
 warmup_queries: 10
 hardness_recall_threshold: 1.0
 min_throughput_seconds: 10.0
+settle_after_build: true
 
 postgres:
   fsync: "on"
