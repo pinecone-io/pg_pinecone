@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **The planner prices a native index's constant filter key by its selectivity.** It used to give a 1 %
+  and a 10 % key the same cost, so it could pick the exact filter-first scan (mode L) where the sequential
+  scan was faster (1M x 768-d, 1 % key: 33 to 34 ms against 17 to 20 ms). `amcostestimate` now reads the
+  stats sketch the scan reads and prices the mode the scan will pick; a `$1` in a generic plan keeps the old
+  price. No catalog or on-disk change.
+
 ## 0.13.0 — 2026-11-16
 
 - **`pinecone.doctor()`: a one-call setup and health check.** One row per check (`check_name`, `status` of

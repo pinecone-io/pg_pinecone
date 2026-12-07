@@ -396,6 +396,27 @@ mod tests {
         assert!(new_pages < old_pages, "new={new_pages} old={old_pages}");
     }
 
+    /// What `amcostestimate` prices a pushed key at 1M x 768-d: mode L reads every list and
+    /// rescores every match, so a 1 % key (10,000 TOASTed fetches) costs more than the seqscan, as
+    /// measured (33 ms against 17 to 20 ms); mode H (the 1,000 pool over the ramped half of the
+    /// lists) stays below it.
+    #[test]
+    fn a_one_percent_mode_l_key_loses_to_the_seqscan_and_mode_h_does_not_at_1m_x_768d() {
+        let costs = default_costs();
+        let heap_pages: f64 = 7_600.0;
+        let fetched = |n: f64| (2.0 * heap_pages * n / (2.0 * heap_pages + n)).min(heap_pages);
+        let keyed = |nprobe, pool: u32| LocalCostInputs {
+            has_filter: true,
+            rescore_pages_fetched: fetched(f64::from(pool)),
+            ..million_by_768(nprobe, pool)
+        };
+        let seqscan = seqscan_equivalent(1_000_000.0, heap_pages, &costs);
+        let mode_l = local_cost(&keyed(1000, 10_000), &costs).1;
+        let mode_h = local_cost(&keyed(500, FALLBACK_POOL), &costs).1;
+        assert!(mode_l > seqscan, "mode L {mode_l:.0}, seqscan {seqscan:.0}");
+        assert!(mode_h < seqscan, "mode H {mode_h:.0}, seqscan {seqscan:.0}");
+    }
+
     #[test]
     fn cost_grows_with_the_probe_count_and_with_the_pool() {
         let costs = default_costs();

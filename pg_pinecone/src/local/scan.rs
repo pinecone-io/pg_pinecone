@@ -887,22 +887,40 @@ fn forced_scan_mode() -> Option<ScanMode> {
 /// Always logs the decision at DEBUG1 so a plan run under
 /// `client_min_messages = debug1` shows which mode served it.
 fn choose_filtered_mode(index: pg_sys::Relation, meta: &MetaPage, pred: &Predicate) -> ScanMode {
-    if let Some(forced) = forced_scan_mode() {
-        let name = match forced {
-            ScanMode::L => "L",
-            ScanMode::H => "H",
-        };
+    let (mode, est, forced) = unsafe { filtered_mode(index, meta, pred.point()) };
+    let name = match mode {
+        ScanMode::L => "L",
+        ScanMode::H => "H",
+    };
+    if forced {
         pgrx::debug1!(
             "pg_pinecone: filtered scan mode={name} (forced by pinecone.force_scan_mode)"
         );
-        return forced;
+    } else {
+        pgrx::debug1!(
+            "pg_pinecone: filtered scan mode={name} estimated_fraction={est:.6} mode_l_threshold={}",
+            MODE_L_THRESHOLD.get()
+        );
     }
+    mode
+}
+
+/// `(mode, estimated fraction, forced)` of a filtered scan whose key is `point` (`None`: a wider
+/// interval). `amcostestimate` calls it too, so the planner prices the mode the scan runs.
+///
+/// # Safety
+/// `index` is an open, filtered, clustered index of `meta`.
+unsafe fn filtered_mode(
+    index: pg_sys::Relation,
+    meta: &MetaPage,
+    point: Option<i64>,
+) -> (ScanMode, f64, bool) {
     let est = if meta.stats_start == INVALID_BLOCK {
         // No stats page (shouldn't happen for a filtered clustered index —
         // ambuild always writes one) — assume unselective, the mode that
         // degrades gracefully.
         1.0
-    } else if let Some(value) = pred.point() {
+    } else if let Some(value) = point {
         // The CURRENT on-disk insert counter, not the rd_amcache'd copy —
         // a long-lived backend's cache never learns about other backends'
         // (or its own) inserts, and the staleness correction must be
@@ -917,20 +935,29 @@ fn choose_filtered_mode(index: pg_sys::Relation, meta: &MetaPage, pred: &Predica
         // unselective, like a missing stats page.
         1.0
     };
-    let threshold = MODE_L_THRESHOLD.get();
-    let mode = if est <= threshold {
+    if let Some(forced) = forced_scan_mode() {
+        return (forced, est, true);
+    }
+    let mode = if est <= MODE_L_THRESHOLD.get() {
         ScanMode::L
     } else {
         ScanMode::H
     };
-    pgrx::debug1!(
-        "pg_pinecone: filtered scan mode={} estimated_fraction={est:.6} mode_l_threshold={threshold}",
-        match mode {
-            ScanMode::L => "L",
-            ScanMode::H => "H",
-        }
-    );
-    mode
+    (mode, est, false)
+}
+
+/// What a filtered scan of key `value` will run, for `amcostestimate`: `(mode L, estimated
+/// fraction)`.
+///
+/// # Safety
+/// As [`filtered_mode`].
+pub(crate) unsafe fn planned_filtered_mode(
+    index: pg_sys::Relation,
+    meta: &MetaPage,
+    value: i64,
+) -> (bool, f64) {
+    let (mode, est, _) = unsafe { filtered_mode(index, meta, Some(value)) };
+    (matches!(mode, ScanMode::L), est)
 }
 
 // ---------------------------------------------------------------------------

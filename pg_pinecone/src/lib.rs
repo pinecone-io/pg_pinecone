@@ -32288,6 +32288,7 @@ mod tests {
         );
 
         Spi::run("SET enable_seqscan = off").expect("index plans only");
+        Spi::run("SET pinecone.mode_l_threshold = 0.01").expect("the 2 % key runs in mode H");
         let q = vector_literal(&vectors[7]);
         let plain = explain_lines(&format!(
             "SELECT id FROM {table} ORDER BY embedding <-> '{q}'::vector LIMIT 10"
@@ -32308,6 +32309,68 @@ mod tests {
             "a pushed key scans a larger pool over more lists: keyed {keyed_startup}..{keyed_total}, \
              unfiltered {plain_startup}..{plain_total}"
         );
+    }
+
+    /// A constant key is priced by the mode its sketch estimate routes it to: a mode-L key matching
+    /// 2.5 % of the rows rescores all of them and loses to the sequential scan, a common key (mode H)
+    /// keeps the index, and a generic plan's `Param`, which the planner cannot see, keeps the
+    /// key-blind price and the index.
+    #[pg_test]
+    fn am_costestimate_prices_a_constant_key_by_its_selectivity() {
+        install_am_opclasses();
+        let table = "am_cost_selectivity";
+        let (n, dim) = (100_000, 16);
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}), tenant int8)"
+        ))
+        .expect("create table");
+        let vectors = deterministic_clustered_vectors(57, n, dim, 40);
+        // Tenant 0: 50 %, tenant 1: 2.5 %, the rest over 400 tenants.
+        bulk_insert_vectors_with_tenant(table, &vectors, |i| match i % 1000 {
+            0..500 => "0".to_string(),
+            500..525 => "1".to_string(),
+            _ => (2 + i % 400).to_string(),
+        });
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops, tenant) \
+             WITH (mode = 'local', small_n_threshold = 1000, rescore_multiplier = 2, seed = 57)"
+        ))
+        .expect("create filtered native index");
+        Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("2.5 % routes to mode L");
+
+        let q = vector_literal(&vectors[7]);
+        let plan = |tenant: &str| {
+            explain_lines(&format!(
+                "SELECT id FROM {table} WHERE tenant = {tenant} ORDER BY embedding <-> '{q}'::vector \
+                 LIMIT 10"
+            ))
+            .join("\n")
+        };
+        let index = format!("{table}_idx");
+        let common = plan("0");
+        assert!(
+            common.contains(&index),
+            "a common key keeps the index: {common}"
+        );
+        let many = plan("1");
+        assert!(
+            many.contains("Seq Scan") && !many.contains(&index),
+            "a mode-L key of 2,500 rows rescores them all: the seqscan is cheaper: {many}"
+        );
+
+        Spi::run("SET plan_cache_mode = force_generic_plan").expect("keep the parameter");
+        Spi::run(&format!(
+            "PREPARE am_cost_selectivity_q(int8) AS SELECT id FROM {table} WHERE tenant = $1 \
+             ORDER BY embedding <-> '{q}'::vector LIMIT 10"
+        ))
+        .expect("prepare");
+        let generic = explain_lines("EXECUTE am_cost_selectivity_q(1)").join("\n");
+        assert!(
+            generic.contains(&index),
+            "a Param key keeps the key-blind price: {generic}"
+        );
+        Spi::run("DEALLOCATE am_cost_selectivity_q").expect("deallocate");
     }
 
     // ---- C7 parbuild: pinecone.build_parallelism (local::kmeans/local::build) ----
