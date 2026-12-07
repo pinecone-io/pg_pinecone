@@ -1511,8 +1511,8 @@ fn backfill_filter(
         .find(|c| Some(c.attnum) == attnum)
         .ok_or_else(|| ClientError::BadRequest {
             message: format!(
-                "filter column \"{key}\" is registered for {table} but its index has no second key \
-                 column — REINDEX the index"
+                "filter column \"{key}\" is registered for {table} but no index of it has that \
+                 key column — REINDEX the index"
             ),
         })?;
     let kind =
