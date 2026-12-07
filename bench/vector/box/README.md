@@ -104,6 +104,10 @@ On the box: `$B/vector/box/install-pg_pinecone.sh`, `$B/vector/box/setup-box.sh`
 
 As the filtered halfvec session, with the pg17 tarball only, then on the box: `$S setup bash -c "$B/vector/box/install-pg_pinecone.sh && $B/vector/box/setup-box.sh"` (detached: `setup-box.sh` leaves `sar` running), `$S ovr $P data overram_prep overram_smoke overram_1m` (about 25 min), `BOX_LABEL=<date>-overram $P settings`; copy off and check before `teardown.sh`.
 
+## Mixed-load session
+
+`configs/mixed_1m.yaml` on the harness's own PostgreSQL 17 (durability and autovacuum back on), with the 0.13.0 pg17 tarball (`PG_PINECONE_VERSION=0.13.0`), no Pinecone: no load, then 500 TPS of OLTP plus 50 vector updates/s, then 4x that (`harness/load.py`). As the over-RAM session, then `$S mixed $P data mixed_prep mixed_smoke mixed_1m`, `BOX_LABEL=<date>-mixed $P settings`; copy off and check before `teardown.sh`.
+
 ## Teardown
 
 ```

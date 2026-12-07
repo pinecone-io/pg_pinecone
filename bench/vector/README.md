@@ -122,6 +122,8 @@ OS-assigned; see `harness/util.free_port`). Pass an absolute path (the socket di
 | `smoke-halfvec-filtered`, `halfvec_filtered_1m_0.10` | 50k x 768d synthetic / wiki_dpr 1M x 768d | halfvec expression hnsw next to FP32 hnsw and native under the 1% and 10% correlated key with iterative scan; the smoke rehearses it (PostgreSQL 18 and the 0.10.0 pg18 tarball on the box) | box run 2026-10-22 (`REPORT-halfvec-filtered.md`) |
 | `smoke-overram`, `overram_1m` | 50k synthetic / wiki_dpr 1M x 768d | FP32 hnsw, FP16 hnsw and native on an external Postgres under a cgroup memory cap (`box/overram-pg.sh`), uncapped and 4 GB | box run 2026-10-23 (`REPORT-overram.md`) |
 | `residual-cohere-c1`, `residual-cohere-c2` | Cohere wikipedia-22-12 1M x 768d, cosine | the residual-filter cells of `residual-c1/c2` on Cohere: pushed 1% / 10% key plus a 0.3% / 1% residual, hnsw and native against the exact scan | box run 2026-10-24 |
+| `smoke-mixed` | 20k x 128d synthetic | hnsw and native searched under `background_load` on the release Docker image (durable settings); compare with `--set background_load=null` | ~2 min (2026-12-07, laptop) |
+| `mixed_1m` | wiki_dpr 1M x 768d | hnsw (ef 80 / 160) and native (`target_recall` 0.95, 12 and 25 lists) at 1 / 4 / 16 clients, durable settings, run by `phase.sh mixed_1m` with no load, 500 TPS + 50 updates/s, and 4x that | not run |
 | `remote-smoke`, `remote-smoke-lanes` | 5k x 768d synthetic | rehearsals of the Pinecone lanes against a real index: AM with a filter key and residuals, direct REST, a partitioned AM index, the trigger lane | 3 to 5 min, about 15 to 30k write units each |
 | `remote_1m`, `remote_filtered`, `remote_partition`, `remote_lanes_am_100k`, `remote_lanes_topk_100k` | wiki_dpr 1M / 500k / 100k x 768d | the Pinecone-backed leg (staged: `--stage build`, then `--stage measure`); real money, see below | hours (backfill) plus about 1 h of queries |
 | `baselines_exact`, `baselines_exact_real`, `baselines_exact_real_r50` | synthetic / wiki_dpr | forced-seqscan exact baselines (recall asserted == 1.0) | hours |
@@ -326,6 +328,15 @@ recomputed against current live rows every cycle; recall measured before and
 after `VACUUM`. Churn runs with only the system-under-test's index present,
 and the EXPLAIN plan shape is re-verified **after every cycle's ANALYZE**
 (recorded per cycle; a non-index plan fails the run loud).
+
+**Background load** (`harness/load.py`, config key `background_load`): open-loop OLTP (pgbench's
+TPC-B-like transaction on `oltp_*` tables, `oltp_tps` over `oltp_clients`) and vector updates
+(`vector_updates_per_sec` over `vector_writers`) run during every sweep point and for
+`baseline_seconds` alone after each build. A vector update toggles one bit of one coordinate, so it
+is a non-HOT update (an index insert) that leaves the ground truth valid. Their p50/p95/p99/max,
+measured from each operation's scheduled start, go in the point's `load` and the report's "under
+background load" table. FP32 heaps and local systems only. The harness's own instance runs with
+`fsync`, `synchronous_commit` and autovacuum off, so these configs turn them back on in their `postgres:` block.
 
 **Systems** (`harness/systems.py`): pgvector hnsw (`m`/`ef_construction`
 pinned to pgvector docs' recommended defaults, `ef_search` swept) and

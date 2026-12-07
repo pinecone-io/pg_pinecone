@@ -9,6 +9,7 @@ import logging
 import os
 import platform
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ import numpy as np
 from . import churn as churn_mod
 from . import datasets as ds_mod
 from . import groundtruth as gt_mod
+from . import load as load_mod
 from . import loader as loader_mod
 from . import metrics as metrics_mod
 from . import remote as remote_mod
@@ -430,6 +432,9 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
         raise ValueError("halfvec comparison cannot share a run with remote systems")
     if uses_halfvec and cfg.get("churn", {}).get("enabled"):
         raise ValueError("halfvec comparison does not support the churn workload")
+    bg_load = load_mod.normalize(cfg["background_load"]) if cfg.get("background_load") else None
+    if bg_load and (uses_halfvec or any(s.kind in remote_mod.REMOTE_KINDS for s in systems)):
+        raise ValueError("background_load supports FP32 heaps and local systems only")
     # `fp32_column_storage: plain` keeps a 768d FP32 vector (3,080 bytes) in the heap tuple instead of
     # pgvector's default out-of-line TOAST, which an FP16 vector (1,544 bytes) never needs: without it the
     # FP32-heap arms pay a TOAST fetch per vector read that the FP16 heap does not.
@@ -624,6 +629,11 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
         # Delayed import to avoid a cycle at module load time.
         from . import workloads as wl_mod
 
+        if bg_load:
+            with pg.connect() as conn:
+                load_mod.setup_oltp(conn, bg_load["oltp_scale"])
+            wl_mod.BACKGROUND_LOAD = dict(bg_load, n_rows=n_rows)
+
         hardness_check = {}
         system_results = {}
         # Incremental checkpoint state: `hardness_check`/`system_results` (and
@@ -683,6 +693,13 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                 checkpoint(f"{system.name}/build")
                 continue
             hook_runs["before_measure"] = _run_hook(hooks.get("before_measure"), system.name)
+            load_baseline = None
+            if bg_load:
+                with load_mod.BackgroundLoad(wl_mod.BACKGROUND_LOAD, pg.dsn(), table, COLUMN, n_rows) as bl:
+                    t0 = time.perf_counter()
+                    time.sleep(bg_load["baseline_seconds"])
+                    load_baseline = bl.stats(t0, time.perf_counter())
+                log.info("  load alone: %s", load_baseline)
             if hooks:
                 build["hooks"] = hook_runs
             expected_index = system.index_name(table)
@@ -757,6 +774,8 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             system_results[system.name] = dict(kind=system.kind, build_params=system.build_params,
                                                  build=build, unfiltered=unfiltered_result,
                                                  filtered=filtered_result)
+            if load_baseline is not None:
+                system_results[system.name]["load_baseline"] = load_baseline
             if uses_halfvec:
                 system_results[system.name].update(storage_type=system.storage_type,
                                                    index_type=system.index_type,

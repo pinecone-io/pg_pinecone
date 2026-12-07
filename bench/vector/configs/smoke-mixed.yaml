@@ -1,0 +1,65 @@
+# Rehearsal of the background-load workload (harness/load.py): pgvector hnsw and pg_pinecone native
+# searched while OLTP transactions and vector updates run against the same Postgres. Not a result worth reporting.
+# On a laptop, against the release image:
+#   docker run -d --name pgp-mixed -e POSTGRES_PASSWORD=secret -p 127.0.0.1:55432:5432 pineconeteam/pg_pinecone:pg17
+#   .venv/bin/python run.py --config configs/smoke-mixed.yaml -v
+# On the box: phase.sh mixed_smoke (the harness's own instance, `--set external_pg=null`).
+# Compare with the same run under `--set background_load=null`.
+name: smoke_mixed
+seed: 42
+k: 10
+warmup_queries: 10
+hardness_recall_threshold: 1.0
+min_throughput_seconds: 3
+
+external_pg: {host: 127.0.0.1, port: 55432, user: postgres, password: secret, admin_dbname: postgres}
+
+postgres:
+  fsync: "on"
+  synchronous_commit: "on"
+  full_page_writes: "on"
+  wal_level: replica
+  autovacuum: "on"
+
+dataset:
+  kind: synthetic
+  n: 20000
+  dim: 128
+  n_centers: 200
+  cluster_sigma: 1.1
+  cluster_scale_mix: [0.6, 1.0, 1.6]
+  background_frac: 0.02
+  n_queries: 200
+
+metric: l2
+
+filters:
+  run: []
+
+background_load:
+  oltp_tps: 200
+  oltp_clients: 4
+  vector_updates_per_sec: 50
+  vector_writers: 2
+  baseline_seconds: 5
+
+systems:
+  - name: pgvector_hnsw
+    type: hnsw
+    build_params: {m: 16, ef_construction: 64}
+    sweep_param: ef_search
+    sweep_values: [40]
+
+  - name: pg_pinecone_native
+    type: pg_pinecone_native
+    build_params: {seed: 42, small_n_threshold: 1000}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+
+concurrency: [1, 4]
+
+churn:
+  enabled: false
+
+sift1m:
+  enabled: false
