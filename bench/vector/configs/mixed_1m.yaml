@@ -4,6 +4,9 @@
 # Each run reloads the table; the updates accumulate across the run's points, so later points see more dead tuples.
 # settle_after_build: VACUUM ANALYZE and CHECKPOINT after each build, so the build's writeback and autovacuum
 # (a 3-5 s OLTP stall after the 4 GB hnsw build, 2026-12-07) stay out of the measurements.
+# A load connection is one transaction at a time: about 30 TPS a connection keeps it ~10% busy even over TCP
+# (7 round trips a transaction), so the generator never queues behind itself (8 connections at 4x fell short, 2026-12-08).
+# oltp_scale 64 at every level: 64 branch rows, so a row lock held across those round trips is rarely waited on.
 name: mixed_1m
 seed: 42
 k: 10
@@ -39,7 +42,8 @@ filters:
 
 background_load:
   oltp_tps: 500
-  oltp_clients: 4
+  oltp_clients: 16
+  oltp_scale: 64
   vector_updates_per_sec: 50
   vector_writers: 2
   baseline_seconds: 30

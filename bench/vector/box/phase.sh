@@ -105,7 +105,7 @@ phase() {
         mixed_1m)
             run mixed1m mixed_1m --set name=mixed_1m_none --set background_load=null
             run mixed1m mixed_1m --set name=mixed_1m_load1x
-            run mixed1m mixed_1m --set name=mixed_1m_load4x --set background_load/oltp_tps=2000 --set background_load/oltp_clients=8 \
+            run mixed1m mixed_1m --set name=mixed_1m_load4x --set background_load/oltp_tps=2000 --set background_load/oltp_clients=64 \
                 --set background_load/vector_updates_per_sec=200 --set background_load/vector_writers=4
             ;;
         mixed_split_smoke) "$PY" run.py --config configs/smoke-mixed.yaml -v --set "$(split_pg)" ;;
@@ -114,7 +114,7 @@ phase() {
                 "$PY" run.py --config configs/mixed_1m.yaml -v --set "$(split_pg)" --set name=mixed_split_r${r}_none --set background_load=null
                 "$PY" run.py --config configs/mixed_1m.yaml -v --set "$(split_pg)" --set name=mixed_split_r${r}_load1x
                 "$PY" run.py --config configs/mixed_1m.yaml -v --set "$(split_pg)" --set name=mixed_split_r${r}_load4x \
-                    --set background_load/oltp_tps=2000 --set background_load/oltp_clients=8 \
+                    --set background_load/oltp_tps=2000 --set background_load/oltp_clients=64 \
                     --set background_load/vector_updates_per_sec=200 --set background_load/vector_writers=4
             done
             ;;
