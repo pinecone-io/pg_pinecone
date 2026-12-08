@@ -1225,7 +1225,6 @@ retries after growing delays), `NO WORKER` (queued, and no launcher runs in the 
 | `pinecone.create_index/promote_index: index '...' namespace '...' is already owned by ...` | Attaching an index/namespace another tracked table already owns. | Pick a different `pinecone_namespace`, or attach the other table elsewhere first. |
 | `pg_pinecone: the pg_pinecone access method supports one vector column plus at most one filter column` | `CREATE INDEX ... USING pinecone` named more than one filter column, or an expression. | Index one vector column, optionally with one plain filter column. |
 | `pinecone.create_index: filter_column only applies to engine 'native' or 'remote'` / `column "..." not found` / `filter column "..." of ... has type ...` | `filter_column` on a `pgvector` index, or naming a missing or unsupported column. | Pick `native`/`remote` and a `smallint`, `integer`, `bigint`, `text` or `varchar` column. |
-| `pg_pinecone: filter column "..." of ... was renamed` | A scan of a remote index whose key column was renamed since the build; Pinecone still holds the metadata under the old name. | `REINDEX` the index. |
 | `pg_pinecone: column "..." of ... has type ..., not vector` | The indexed column isn't `vector`. | Index a `vector` column. |
 | `pg_pinecone: ... has no primary key` / `has a composite primary key` — pg_pinecone access method | Same PK rule as `pinecone.track`, enforced by `CREATE INDEX ... USING pinecone`. | Add a single-column primary key. |
 | `pg_pinecone: a pg_pinecone access-method index needs a stored API key` | A remote-mode `CREATE INDEX ... USING pinecone` with no stored key. | `pinecone.set_api_key(...)` first. |
@@ -1322,8 +1321,9 @@ retries after growing delays), `NO WORKER` (queued, and no launcher runs in the 
   compared per record inside the list scan (no bitmap).
 - **Remote filter keys: limits.** Pinecone compares numbers as f64, so a key of 2^53 or more is
   rechecked against the heap. A text key counts against Pinecone's 40 KB of metadata per vector;
-  a larger value fails its upsert and parks the queue. Renaming the key column needs a `REINDEX`;
-  scans error until then. An attached index (`pinecone_index`) runs no backfill: its namespace
+  a larger value fails its upsert and parks the queue. The metadata key is the column's name when
+  the index was built (`pinecone.tables.filter_column`): a later rename, or a `REINDEX`, keeps it.
+  An attached index (`pinecone_index`) runs no backfill: its namespace
   must already carry the metadata, or filtered reads miss rows (see the runbook).
 - **The planner does not price a pushed key's size.** `amcostestimate` prices a pushed key at the
   1,000-row pool (the pinned `rescore_multiplier`, if any) and the ramped lists its scan uses, and gives a 1 % and a 10 % key that same cost, so

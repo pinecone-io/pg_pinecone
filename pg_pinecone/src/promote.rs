@@ -1366,7 +1366,13 @@ pub(crate) fn try_tid_backfill_chunk(
 
     let filter = match row.filter_column.as_deref() {
         None => None,
-        Some(name) => Some(backfill_filter(relid, name, &table, gate.scoped_to())?),
+        Some(key) => Some(backfill_filter(
+            relid,
+            row.am_index_relid,
+            key,
+            &table,
+            gate.scoped_to(),
+        )?),
     };
 
     let start_block: pg_sys::BlockNumber = match after_block {
@@ -1483,38 +1489,42 @@ fn push_partitioned(
 /// The filter key of a TID backfill: which heap column to read into each vector's metadata, and
 /// for a job scoped to one partition the value a row's key must have to be read at all.
 struct BackfillFilter {
+    /// The metadata key: the registry's `filter_column`, kept across a rename of the column.
     name: String,
     attnum: i32,
     kind: FilterKind,
     only: Option<String>,
 }
 
-/// Resolves the registered filter column `name` of `relid` to its heap attribute and kind; a
-/// column that was renamed or retyped since the build parks the job with the remedy.
+/// Resolves the filter column of `relid` by its place in the index (`(vec, key)`), not by `key`,
+/// so a rename since the build still finds it; a retyped column parks the job with the remedy.
 fn backfill_filter(
     relid: pg_sys::Oid,
-    name: &str,
+    index_relid: Option<pg_sys::Oid>,
+    key: &str,
     table: &str,
     only: Option<&str>,
 ) -> Result<BackfillFilter, ClientError> {
+    let attnum = index_relid.and_then(|index| catalog::index_key_attnum(index, 1));
     let column = catalog::all_columns(relid)
         .into_iter()
-        .find(|c| c.name == name)
+        .find(|c| Some(c.attnum) == attnum)
         .ok_or_else(|| ClientError::BadRequest {
             message: format!(
-                "filter column \"{name}\" is registered for {table} but no longer exists — \
-                 REINDEX the index to follow a rename"
+                "filter column \"{key}\" is registered for {table} but no index of it has that \
+                 key column — REINDEX the index"
             ),
         })?;
-    let kind = FilterKind::from_typname(&column.type_name).ok_or_else(|| ClientError::BadRequest {
-        message: format!(
-            "filter column \"{name}\" of {table} has type {} — a pg_pinecone filter column must be \
+    let kind =
+        FilterKind::from_typname(&column.type_name).ok_or_else(|| ClientError::BadRequest {
+            message: format!(
+                "filter column \"{}\" of {table} has type {} — a pg_pinecone filter column must be \
              smallint, integer, bigint, text, or varchar",
-            column.type_name
-        ),
-    })?;
+                column.name, column.type_name
+            ),
+        })?;
     Ok(BackfillFilter {
-        name: name.to_string(),
+        name: key.to_string(),
         attnum: i32::from(column.attnum),
         kind,
         only: only.map(str::to_string),

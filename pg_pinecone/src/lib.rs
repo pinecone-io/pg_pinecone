@@ -23878,11 +23878,11 @@ mod tests {
         );
     }
 
-    /// Renaming the filter column leaves Pinecone's metadata under the old key until a REINDEX:
-    /// a scan says so (and sends nothing) instead of silently missing rows; the REINDEX follows
-    /// the rename.
+    /// Renaming the filter column changes nothing in Pinecone: the backfill (one queued before the
+    /// rename too), `aminsert` and the scan all use the registry's key, so old and new rows match
+    /// one filter with no REINDEX; a REINDEX keeps the key.
     #[pg_test]
-    fn am_remote_filter_renamed_column_fails_loudly_until_reindex() {
+    fn am_remote_filter_renamed_column_keeps_the_metadata_key() {
         install_am_opclasses();
         let table = "am_rf_rename";
         step_a_table(table);
@@ -23890,30 +23890,66 @@ mod tests {
             "INSERT INTO {table} (id, embedding, category) VALUES (1, '[1,0]', 'a'), (2, '[0,1]', 'b')"
         ))
         .expect("insert");
-        let mock = step_a_mock(&[table], step_a_rows(table, "category"));
+        let mock = step_a_mock(&[table], vec![]);
         step_a_index(table, "category");
-        Spi::run("SET enable_seqscan = off").expect("disable seqscan");
+        assert_eq!(step_a_ops(table), ["backfill"], "queued, not yet drained");
         Spi::run(&format!(
             "ALTER TABLE {table} RENAME COLUMN category TO kind"
         ))
         .expect("rename");
+        Spi::run(&format!(
+            "INSERT INTO {table} (id, embedding, kind) VALUES (3, '[1,1]', 'a')"
+        ))
+        .expect("insert after the rename");
+        step_a_drain(table);
 
-        let scan =
-            format!("id FROM {table} WHERE kind = 'a' ORDER BY embedding <=> '[1,0]' LIMIT 5");
-        expect_ddl_error(&format!("PERFORM {scan}"), "was renamed");
-        assert!(
-            mock.queries.lock().expect("queries lock").is_empty(),
-            "no request before the REINDEX"
+        let tids = ctid_map(table);
+        let sent = step_a_sent(&mock.upserts);
+        for (id, key) in [("1", "a"), ("2", "b"), ("3", "a")] {
+            assert_eq!(
+                sent[&tids[id]]["metadata"],
+                json!({"category": key}),
+                "row {id}"
+            );
+        }
+
+        Spi::run("SET enable_seqscan = off").expect("disable seqscan");
+        let scan = format!(
+            "SELECT id FROM {table} WHERE kind = 'a' ORDER BY embedding <=> '[1,0]' LIMIT 5"
         );
+        let _ = step_a_ids(&scan);
+        let filter = mock.queries.lock().expect("queries lock")[0]["filter"].clone();
+        assert_eq!(filter, json!({"category": {"$eq": "a"}}));
+        let mut matched: Vec<&String> = sent
+            .iter()
+            .filter(|(_, vector)| step_a_matches(Some(&filter), &vector["metadata"]))
+            .map(|(id, _)| id)
+            .collect();
+        matched.sort();
+        let mut wanted = vec![&tids["1"], &tids["3"]];
+        wanted.sort();
+        assert_eq!(matched, wanted, "the old and the new row both match");
 
+        mock.upserts.lock().expect("upserts lock").clear();
+        mock.queries.lock().expect("queries lock").clear();
         Spi::run(&format!("REINDEX INDEX {table}_idx")).expect("REINDEX");
         assert_eq!(
             step_a_registry(table, "filter_column").as_deref(),
-            Some("kind")
+            Some("category")
         );
-        let _ = step_a_ids(&format!("SELECT {scan}"));
+        step_a_drain(table);
+        let (tids, sent) = (ctid_map(table), step_a_sent(&mock.upserts));
+        assert_eq!(sent.len(), 3);
+        for (id, key) in [("1", "a"), ("2", "b"), ("3", "a")] {
+            assert_eq!(
+                sent[&tids[id]]["metadata"],
+                json!({"category": key}),
+                "row {id}"
+            );
+        }
+        let _ = step_a_ids(&scan);
         let queries = mock.queries.lock().expect("queries lock");
-        assert_eq!(queries[0]["filter"], json!({"kind": {"$eq": "a"}}));
+        assert_eq!(queries[0]["filter"], json!({"category": {"$eq": "a"}}));
     }
 
     /// `ambuildempty` keeps the filter key: an UNLOGGED table's INIT fork is a v3 metapage naming
