@@ -630,8 +630,6 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
         from . import workloads as wl_mod
 
         if bg_load:
-            with pg.connect() as conn:
-                load_mod.setup_oltp(conn, bg_load["oltp_scale"])
             wl_mod.BACKGROUND_LOAD = dict(bg_load, n_rows=n_rows)
 
         hardness_check = {}
@@ -693,6 +691,9 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                 checkpoint(f"{system.name}/build")
                 continue
             hook_runs["before_measure"] = _run_hook(hooks.get("before_measure"), system.name)
+            if bg_load:
+                with pg.connect() as conn:
+                    load_mod.setup_oltp(conn, bg_load["oltp_scale"])
             if cfg.get("settle_after_build"):
                 with pg.connect() as conn:
                     conn.execute(f"VACUUM ANALYZE {table}")
