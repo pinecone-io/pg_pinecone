@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **`pinecone.mode_l_threshold` defaults to `0.01` (was `0.03`).** A native filtered scan whose key matches
+  1 to 3 % of rows now takes the IVF path (mode H) instead of the exact filter-first scan (mode L), whose cost
+  grows with the matching rows. On 1M x 768-d (GCP `n2-highmem-16`, PostgreSQL 17.12 release, Cohere and wiki_dpr)
+  a 2 % key fell from 96 to 143 ms p50 to 16 to 25 ms, at recall 0.994 to 1.000; the worst cell (a 1.02 %
+  correlated key queried from outside its region) reads 0.976. Mean p50 over the 18 cells per corpus fell from
+  57 / 45 ms to 27 / 22 ms. Keys at or below 1 % keep the exact scan (mode H fell to 0.914 at 0.5 %).
+  `SET pinecone.mode_l_threshold = 0.03` restores the old routing. No catalog change.
 - **Renaming a remote index's filter column no longer needs a `REINDEX`.** The metadata key in Pinecone is
   now the name the index was built with (`pinecone.tables.filter_column`), whatever the column is called
   later: writes, the backfill and scans all use it. Scans used to error after a rename until a `REINDEX`
