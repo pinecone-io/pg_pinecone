@@ -334,6 +334,17 @@ pub(crate) fn index_heap_relid(index_relid: pg_sys::Oid) -> Option<pg_sys::Oid> 
     .expect("pg_pinecone: index heap-relid query failed")
 }
 
+/// The heap attnum of key column `position` (0-based) of index `index_relid`, or `None` if the
+/// index is gone or has no such column.
+pub(crate) fn index_key_attnum(index_relid: pg_sys::Oid, position: i32) -> Option<i16> {
+    Spi::get_one_with_args::<i16>(
+        "SELECT (SELECT indkey[$2] FROM pg_catalog.pg_index \
+                 WHERE indexrelid = $1::oid AND $2 < indnkeyatts)",
+        &[index_relid.into(), position.into()],
+    )
+    .expect("pg_pinecone: index key attnum query failed")
+}
+
 /// The oid of `relid`'s pg_pinecone access-method index, if it has one — used by
 /// `lifecycle::set_engine` to find the physical index currently backing a
 /// table's vector column, regardless of whether the caller handed it the

@@ -9,6 +9,10 @@
   correlated key queried from outside its region) reads 0.976. Mean p50 over the 18 cells per corpus fell from
   57 / 45 ms to 27 / 22 ms. Keys at or below 1 % keep the exact scan (mode H fell to 0.914 at 0.5 %).
   `SET pinecone.mode_l_threshold = 0.03` restores the old routing. No catalog change.
+- **Renaming a remote index's filter column no longer needs a `REINDEX`.** The metadata key in Pinecone is
+  now the name the index was built with (`pinecone.tables.filter_column`), whatever the column is called
+  later: writes, the backfill and scans all use it. Scans used to error after a rename until a `REINDEX`
+  re-uploaded the table; a `REINDEX` now keeps the key too. No catalog change.
 - **The planner prices a native index's constant filter key by its selectivity.** It used to give a 1 %
   and a 10 % key the same cost, so it could pick the exact filter-first scan (mode L) where the sequential
   scan was faster (1M x 768-d, 1 % key: 33 to 34 ms against 17 to 20 ms). `amcostestimate` now reads the

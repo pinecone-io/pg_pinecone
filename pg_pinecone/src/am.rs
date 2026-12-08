@@ -1421,7 +1421,7 @@ unsafe extern "C-unwind" fn ambuild(
                 );
             }
             // A same-oid rebuild (REINDEX) can only see another filter-column NAME
-            // when the column was renamed: it follows the rename (REBUILD arm).
+            // when the column was renamed: it keeps the stored key (REBUILD arm).
             Some(existing)
                 if existing.vector_column != column.name
                     || existing.metric != metric
@@ -1509,8 +1509,8 @@ unsafe extern "C-unwind" fn ambuild(
                     // track the CURRENT `index_relid`, not whatever `existing`
                     // still held from before this rebuild.
                     am_index_relid: Some(index_relid),
-                    // Follows a rename of the filter column (see the mismatch arm).
-                    filter_column,
+                    // The stored key is the metadata name in Pinecone, not the column's.
+                    filter_column: existing.filter_column.clone().or(filter_column),
                     ..existing
                 });
                 enqueue_delete_all(heap_relid);
@@ -1811,18 +1811,17 @@ unsafe extern "C-unwind" fn aminsert(
         let id = tid_to_id(*heap_tid);
         let vector = parse_vector(*values);
         let key = filter_key(&meta, values, isnull);
-        let metadata = key.as_ref().map(|key| {
-            let column = heap_column_name(heap, meta.filter_heap_attnum);
-            am_filter::metadata(&column, key.to_json())
-        });
         let owner = am_handler_owner(index);
         let _guard = SecurityDefinerGuard::switch_to(owner);
-        let partition = if meta.has_filter() {
+        let (metadata, partition) = if meta.has_filter() {
             am_partition::with_writer_cache(index_info, relid, |cache| {
-                cache.route(relid, key.as_ref())
+                (
+                    cache.metadata(relid, key.as_ref()),
+                    cache.route(relid, key.as_ref()),
+                )
             })
         } else {
-            None
+            (None, None)
         };
         enqueue_upsert(relid, &id, &vector, metadata, partition.as_deref());
         false
@@ -1839,17 +1838,6 @@ unsafe fn tupdesc_attrs<'a>(tupdesc: pg_sys::TupleDesc) -> &'a [pg_sys::FormData
         let attrs =
             std::slice::from_raw_parts((*tupdesc).compact_attrs.as_ptr().add(natts).cast(), natts);
         attrs
-    }
-}
-
-/// The current name of heap column `attnum`.
-unsafe fn heap_column_name(heap: pg_sys::Relation, attnum: i16) -> String {
-    unsafe {
-        let tupdesc = (*heap).rd_att;
-        let attrs = tupdesc_attrs(tupdesc);
-        std::ffi::CStr::from_ptr(attrs[(attnum - 1) as usize].attname.data.as_ptr())
-            .to_string_lossy()
-            .into_owned()
     }
 }
 
@@ -2451,9 +2439,8 @@ struct RemoteScanState {
     metric: String,
     /// `strict_order`: distance of the last row served.
     last_dist: f64,
-    /// The index's filter key kind and heap column (`FilterKind::None`: unfiltered).
+    /// The index's filter key kind (`FilterKind::None`: unfiltered).
     filter_kind: crate::local::metapage::FilterKind,
-    filter_attnum: i16,
     /// The equality key of this scan, decoded once per [`amrescan`].
     key: KeyDecode,
     /// Whether the executor must recheck every row against the original quals (see
@@ -2530,7 +2517,6 @@ unsafe extern "C-unwind" fn ambeginscan(
                 metric: String::new(),
                 last_dist: f64::NEG_INFINITY,
                 filter_kind: meta.filter_kind,
-                filter_attnum: meta.filter_heap_attnum,
                 key: KeyDecode::Unkeyed,
                 recheck: false,
                 partitioned: false,
@@ -2614,7 +2600,7 @@ fn remote_query(
     heap_relid: pg_sys::Oid,
     vector: Vec<f32>,
     top_k: u32,
-    filter: Option<(&EqKey, &str)>,
+    filter: Option<&EqKey>,
 ) -> RemoteAnswer {
     let row = registry::lookup(heap_relid).unwrap_or_else(|| {
         error!(
@@ -2632,7 +2618,7 @@ fn remote_query(
             .namespace
             .as_deref()
             .expect("pg_pinecone: a partitioned row always has its namespace prefix");
-        let Some((key, _)) = filter else {
+        let Some(key) = filter else {
             error!(
                 "pg_pinecone: a scan of the partitioned index of relid {heap_relid:?} has no key — \
                  should be unreachable, ambeginscan refuses it"
@@ -2645,24 +2631,13 @@ fn remote_query(
         row.namespace.clone()
     };
     let metric = row.metric.clone();
-    // The key goes to Pinecone under the name the writers synced it with. A rename since the
-    // build leaves the metadata under the old name until a REINDEX: say so, don't miss rows.
-    let filter = filter.map(|(key, current)| {
+    let filter = filter.map(|key| {
         let registered = row.filter_column.as_deref().unwrap_or_else(|| {
             error!(
                 "pg_pinecone: index scan has a filter key but pinecone.tables has no filter column \
                  for relid {heap_relid:?} — should be unreachable"
             )
         });
-        if registered != current {
-            backend::error_with_hint(
-                format!(
-                    "pg_pinecone: filter column \"{current}\" was renamed — the index was built on \
-                     \"{registered}\" and Pinecone holds its metadata under that name"
-                ),
-                "REINDEX the index to resync the metadata under the new name".to_string(),
-            );
-        }
         am_filter::eq_filter(registered, key)
     });
 
@@ -2795,22 +2770,14 @@ unsafe fn amgettuple_remote(scan: pg_sys::IndexScanDesc, st: &mut RemoteScanStat
             let heap_relid = (*(*scan).heapRelation).rd_id;
 
             let filter = match &st.key {
-                KeyDecode::Eq(key) => {
-                    let heap = (*scan).heapRelation;
-                    Some((key, heap_column_name(heap, st.filter_attnum)))
-                }
+                KeyDecode::Eq(key) => Some(key),
                 _ => None,
             };
             let RemoteAnswer {
                 metric,
                 partitioned,
                 matches: results,
-            } = remote_query(
-                heap_relid,
-                query_vector,
-                st.current_topk,
-                filter.as_ref().map(|(key, name)| (*key, name.as_str())),
-            );
+            } = remote_query(heap_relid, query_vector, st.current_topk, filter);
             st.metric = metric;
             st.partitioned = partitioned;
             crate::local::scan::record_remote_query(u64::from(st.current_topk));
