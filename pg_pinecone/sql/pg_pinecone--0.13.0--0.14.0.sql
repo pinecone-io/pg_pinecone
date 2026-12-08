@@ -1,0 +1,3 @@
+-- 0.13.0 -> 0.14.0: no catalog change. The default of the `pinecone.mode_l_threshold` GUC
+-- (0.03 -> 0.01), planner costing, remote filter-key handling and dependency bumps are all
+-- library-side, so nothing SQL-visible changed.
