@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 — 2026-12-08
 
 - **`pinecone.mode_l_threshold` defaults to `0.01` (was `0.03`).** A native filtered scan whose key matches
   1 to 3 % of rows now takes the IVF path (mode H) instead of the exact filter-first scan (mode L), whose cost
@@ -18,6 +18,9 @@
   scan was faster (1M x 768-d, 1 % key: 33 to 34 ms against 17 to 20 ms). `amcostestimate` now reads the
   stats sketch the scan reads and prices the mode the scan will pick; a `$1` in a generic plan keeps the old
   price. No catalog or on-disk change.
+- **Dependency security fixes.** `serde_json` 1.0.157 fixes RUSTSEC-2026-0649, -0650 (parsing untrusted JSON could
+  overflow the stack; the extension parses Pinecone responses with it) and -0659. Also routine bumps:
+  `cosign-installer`, `cookie` (lockfile), `cargo-deny-action`, `url`.
 
 ## 0.13.0 — 2026-11-16
 
