@@ -55,8 +55,8 @@
 //!   residual average — itself an average of individually-bounded values —
 //!   inherits the same bound. This makes the misestimate unable to flip an
 //!   L-worthy (genuinely rare) query to H **only while
-//!   `pinecone.mode_l_threshold >= ~1/257`**; the documented default (0.03) and
-//!   the plan's 2-5% sweep band both clear it, but this is a property of
+//!   `pinecone.mode_l_threshold >= ~1/257`**; the documented default (0.01) clears it,
+//!   but this is a property of
 //!   that GUC's value, not an unconditional guarantee — a threshold set
 //!   below ~0.4% (it's a `Userset` GUC, range 0.0-1.0) moves outside it.
 //! - Text values are counted by their 64-bit hash; a build-time collision

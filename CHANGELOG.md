@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **`pinecone.mode_l_threshold` defaults to `0.01` (was `0.03`).** A native filtered scan whose key matches
+  1 to 3 % of rows now takes the IVF path (mode H) instead of the exact filter-first scan (mode L), whose cost
+  grows with the matching rows. On 1M x 768-d (GCP `n2-highmem-16`, PostgreSQL 17.12 release, Cohere and wiki_dpr)
+  a 2 % key fell from 96 to 143 ms p50 to 16 to 25 ms, at recall 0.994 to 1.000; the worst cell (a 1.02 %
+  correlated key queried from outside its region) reads 0.976. Mean p50 over the 18 cells per corpus fell from
+  57 / 45 ms to 27 / 22 ms. Keys at or below 1 % keep the exact scan (mode H fell to 0.914 at 0.5 %).
+  `SET pinecone.mode_l_threshold = 0.03` restores the old routing. No catalog change.
 - **The planner prices a native index's constant filter key by its selectivity.** It used to give a 1 %
   and a 10 % key the same cost, so it could pick the exact filter-first scan (mode L) where the sequential
   scan was faster (1M x 768-d, 1 % key: 33 to 34 ms against 17 to 20 ms). `amcostestimate` now reads the

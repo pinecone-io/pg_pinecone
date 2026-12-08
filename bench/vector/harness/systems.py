@@ -393,11 +393,13 @@ class System:
         if self.sweep_param == "mode_l_threshold" and sweep_value is not None:
             threshold = float(sweep_value)
         else:
-            threshold = self.build_params.get("mode_l_threshold", 0.03)
+            threshold = self.build_params.get("mode_l_threshold", 0.01)
         assert realized_selectivity is not None, (
             "pg_pinecone_native_expected_mode(filtered=True) needs realized_selectivity "
             "to predict L vs H when force_scan_mode isn't pinned to 'l'/'h'"
         )
+        if threshold > 0 and abs(realized_selectivity - threshold) <= 0.05 * threshold:
+            return None
         return "l" if realized_selectivity <= threshold else "h"
 
 

@@ -21885,7 +21885,7 @@ mod tests {
         let table = "am_insert_filtered";
         let dim = 16;
         let n = 4_000;
-        let n_tenants = 50; // 2% -> mode L by default
+        let n_tenants = 50; // 2% each
         Spi::run(&format!(
             "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}), tenant int4)"
         ))
@@ -22061,8 +22061,8 @@ mod tests {
             "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}), tenant int8)"
         ))
         .expect("create table");
-        // Tenant 0: exactly 120 rows = 4% of 3000 (> the 3% default
-        // threshold -> mode H); everyone else spread over tenants 1..=28.
+        // Tenant 0: exactly 120 rows = 4% of 3000 (> the 3% threshold set
+        // below -> mode H); everyone else spread over tenants 1..=28.
         let vectors = deterministic_clustered_vectors(67, n + 1_500, dim, 30);
         bulk_insert_vectors_with_tenant(table, &vectors[..n], |i| {
             if i < 120 { 0 } else { 1 + (i % 28) }.to_string()
@@ -22072,6 +22072,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 67)"
         ))
         .expect("create filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("3% threshold");
 
         let query = &vectors[0];
         let _ = filtered_nearest_ids(table, "tenant = 0", query, 10, false);
@@ -22483,6 +22484,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 21)"
         ))
         .expect("create filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("1-2% keys: mode L");
 
         assert_filtered_plan_uses_index(table, "tenant = 7", &vectors[7], 10);
 
@@ -22726,7 +22728,7 @@ mod tests {
             let _ = filtered_nearest_ids(table, "tenant = 3", query, k, false);
         };
 
-        // Default threshold (0.03) vs a 20% tenant: mode H.
+        // Default threshold (0.01) vs a 20% tenant: mode H.
         run(10);
         assert_eq!(last_scan_mode(), "h");
 
@@ -22738,7 +22740,7 @@ mod tests {
             "l",
             "raising the threshold must flip to L"
         );
-        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("restore threshold");
+        Spi::run("RESET pinecone.mode_l_threshold").expect("restore threshold");
 
         // Forced modes win regardless of the estimate/threshold.
         Spi::run("SET pinecone.force_scan_mode = 'l'").expect("force l");
@@ -22760,7 +22762,7 @@ mod tests {
             "force_scan_mode must beat the threshold"
         );
         Spi::run("SET pinecone.force_scan_mode = 'auto'").expect("restore force");
-        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("restore threshold");
+        Spi::run("RESET pinecone.mode_l_threshold").expect("restore threshold");
     }
 
     /// Text filter columns: values are stored as 64-bit hashes, so matches
@@ -22776,7 +22778,7 @@ mod tests {
         let table = "am_filtered_text";
         let dim = 16;
         let n = 4_000;
-        let n_tenants = 50; // 2% each -> mode L by default
+        let n_tenants = 50; // 2% each
 
         Spi::run(&format!(
             "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}), tenant text)"
@@ -22789,6 +22791,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 55)"
         ))
         .expect("create text-filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("1-2% keys: mode L");
 
         assert_filtered_plan_uses_index(table, "tenant = 'tenant-7'", &vectors[7], 10);
 
@@ -22848,6 +22851,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 66)"
         ))
         .expect("create filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("1-2% keys: mode L");
 
         // Filtered: exact match against ground truth (which excludes NULLs
         // by SQL semantics) in both modes.
@@ -22944,6 +22948,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 88)"
         ))
         .expect("create filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("1-2% keys: mode L");
 
         // Mark every 100th row dead (ids 1, 101, ...), WITHOUT deleting the
         // heap rows — isolating the index's own purge exactly like
@@ -26775,6 +26780,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 23)"
         ))
         .expect("create filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("1-2% keys: mode L");
 
         let lists = Spi::get_one::<i64>(&format!(
             "SELECT count(DISTINCT list_idx) \
@@ -27106,6 +27112,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 205)"
         ))
         .expect("create filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("1-2% keys: mode L");
         set_iterative_scan("relaxed_order");
 
         let query = &vectors[42];
@@ -27299,6 +27306,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 21)"
         ))
         .expect("create filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("1-2% keys: mode L");
         for tenant in [0usize, 42, 99] {
             let where_sql = format!("tenant = {tenant}");
             let query = &vectors[tenant + n_tenants];
