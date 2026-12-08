@@ -20,6 +20,8 @@ Write-ups:
   box facts `box/BOX-2026-10-22-hvfilt.md`).
 - `REPORT-overram.md`: FP32 / FP16 hnsw and native under a 4 GB memory cap, 2026-10-23 (`configs/overram_1m.yaml`; box facts
   `box/BOX-2026-10-22-overram.md`).
+- `REPORT-mixed.md`: hnsw and pg_pinecone native 0.13.0 searched while OLTP and vector updates share the Postgres, 1M x 768d, two AWS boxes,
+  2026-12-08 (`configs/mixed_1m.yaml`; box facts `box/settings-2026-12-08-split-{server,client}.json`).
 
 **Last verified:** 2026-10-14 on an AWS `r6id.4xlarge` (PostgreSQL 17.11 PGDG, pgvector 0.8.7, the pg_pinecone 0.9.0 release tarball, Python 3.12.3):
 `local_1m`, `residual-c1`, `residual-c2`, `residual-ext` (its mode-L system re-run as `residual-ext-model`), `remote_1m`, `remote_filtered`,
@@ -123,7 +125,7 @@ OS-assigned; see `harness/util.free_port`). Pass an absolute path (the socket di
 | `smoke-overram`, `overram_1m` | 50k synthetic / wiki_dpr 1M x 768d | FP32 hnsw, FP16 hnsw and native on an external Postgres under a cgroup memory cap (`box/overram-pg.sh`), uncapped and 4 GB | box run 2026-10-23 (`REPORT-overram.md`) |
 | `residual-cohere-c1`, `residual-cohere-c2` | Cohere wikipedia-22-12 1M x 768d, cosine | the residual-filter cells of `residual-c1/c2` on Cohere: pushed 1% / 10% key plus a 0.3% / 1% residual, hnsw and native against the exact scan | box run 2026-10-24 |
 | `smoke-mixed` | 20k x 128d synthetic | hnsw and native searched under `background_load` on the release Docker image (durable settings); compare with `--set background_load=null` | ~2 min (2026-12-07, laptop) |
-| `mixed_1m` | wiki_dpr 1M x 768d | hnsw (ef 80 / 160) and native (`target_recall` 0.95, 12 and 25 lists) at 1 / 4 / 16 clients, durable settings, run by `phase.sh mixed_1m` with no load, 500 TPS + 50 updates/s, and 4x that | not run |
+| `mixed_1m` | wiki_dpr 1M x 768d | hnsw (ef 80 / 160) and native (`target_recall` 0.95, defaults and 25 lists) at 1 / 4 / 16 clients, durable settings, no load, 500 TPS + 50 updates/s, and 4x that: `phase.sh mixed_1m` on one box, `mixed_split` from a client box, three times (`REPORT-mixed.md`) | about 50 min split, three repeats (2026-12-08) |
 | `remote-smoke`, `remote-smoke-lanes` | 5k x 768d synthetic | rehearsals of the Pinecone lanes against a real index: AM with a filter key and residuals, direct REST, a partitioned AM index, the trigger lane | 3 to 5 min, about 15 to 30k write units each |
 | `remote_1m`, `remote_filtered`, `remote_partition`, `remote_lanes_am_100k`, `remote_lanes_topk_100k` | wiki_dpr 1M / 500k / 100k x 768d | the Pinecone-backed leg (staged: `--stage build`, then `--stage measure`); real money, see below | hours (backfill) plus about 1 h of queries |
 | `baselines_exact`, `baselines_exact_real`, `baselines_exact_real_r50` | synthetic / wiki_dpr | forced-seqscan exact baselines (recall asserted == 1.0) | hours |
