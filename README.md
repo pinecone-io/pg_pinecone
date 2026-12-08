@@ -53,6 +53,8 @@ Install it one of four ways:
   `pg17`, `pg18`, and `latest` track the current release (`latest` is Postgres 18):
   `docker run -d -e POSTGRES_PASSWORD=secret pineconeteam/pg_pinecone:pg17`
   (add `-c shared_preload_libraries=pg_pinecone` for the `remote` engine).
+  The same images, with their signatures, are on Hugging Face as
+  [`cr.hf.co/pinecone/pg_pinecone`](https://huggingface.co/containers/pinecone/pg_pinecone).
 - **PGXN**: with Rust, cargo-pgrx 0.19.2, and the [PGXN client](https://pgxn.github.io/pgxnclient/),
   `pgxn install pg_pinecone` builds the [PGXN release](https://pgxn.org/dist/pg_pinecone/) for the
   `pg_config` on your `PATH`.
