@@ -9,6 +9,7 @@
 #         overram_prep overram_smoke overram_1m   (search under a memory cap: box/overram-pg.sh, PostgreSQL 17, no Pinecone)
 #         data_wikidpr10m local_10m_prep local_10m   (wiki_dpr 10M unfiltered and 1%/10% filtered: configs/local_10m.yaml)
 #         mixed_prep mixed_smoke mixed_1m   (search under background OLTP and vector updates: configs/mixed_1m.yaml, PostgreSQL 17, no Pinecone)
+#         mixed_split_smoke mixed_split   (the same from a client box against box/mixed-pg.sh on MIXED_PG_HOST; MIXED_REPEATS, default 3)
 #         settings   (settings-<label>.json of the run; BOX_LABEL required)
 # local_1m, c1, c2 and ext run the configs/*-0.10.yaml variants; remote_filtered keeps its index (remote_filtered_keep.yaml).
 # No key sits in any environment: remote legs read it from the file $EE_ENV. Finished phases leave $STATE/done-<phase>.
@@ -21,6 +22,7 @@ PY=$VENV/bin/python
 mkdir -p "$BENCH_RESULTS_DIR"
 
 run() { local name=$1 cfg=$2; shift 2; env -u PINECONE_API_KEY "$PY" run.py --config "configs/$cfg.yaml" --data-dir "$CL/pgdata-$name" -v "$@"; }
+split_pg() { echo "external_pg={host: ${MIXED_PG_HOST:?set MIXED_PG_HOST}, port: 55434, user: ubuntu, admin_dbname: postgres}"; }
 run18() { PG_PINECONE_BENCH_PG=/usr/lib/postgresql/18 run "$@"; }
 
 phase() {
@@ -105,6 +107,16 @@ phase() {
             run mixed1m mixed_1m --set name=mixed_1m_load1x
             run mixed1m mixed_1m --set name=mixed_1m_load4x --set background_load/oltp_tps=2000 --set background_load/oltp_clients=8 \
                 --set background_load/vector_updates_per_sec=200 --set background_load/vector_writers=4
+            ;;
+        mixed_split_smoke) "$PY" run.py --config configs/smoke-mixed.yaml -v --set "$(split_pg)" ;;
+        mixed_split)
+            for r in $(seq 1 "${MIXED_REPEATS:-3}"); do
+                "$PY" run.py --config configs/mixed_1m.yaml -v --set "$(split_pg)" --set name=mixed_split_r${r}_none --set background_load=null
+                "$PY" run.py --config configs/mixed_1m.yaml -v --set "$(split_pg)" --set name=mixed_split_r${r}_load1x
+                "$PY" run.py --config configs/mixed_1m.yaml -v --set "$(split_pg)" --set name=mixed_split_r${r}_load4x \
+                    --set background_load/oltp_tps=2000 --set background_load/oltp_clients=8 \
+                    --set background_load/vector_updates_per_sec=200 --set background_load/vector_writers=4
+            done
             ;;
         settings) "$PY" "$V/box/settings.py" "${BOX_LABEL:?set BOX_LABEL}" ;;
         *) echo "unknown phase $1" >&2; return 2 ;;

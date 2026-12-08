@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# usage: provision.sh   (env: AWS_PROFILE and BOX_OWNER required; BOX_DATE, AZ, AMI_ID=<id>|latest, BOX_JSON, KEY_PATH)
+# usage: provision.sh   (env: AWS_PROFILE and BOX_OWNER required; BOX_DATE, AZ, AMI_ID=<id>|latest, BOX_JSON, KEY_PATH, INSTANCE_TYPE with an instance-store NVMe)
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PROFILE=${AWS_PROFILE:?set AWS_PROFILE}
@@ -7,7 +7,7 @@ REGION=us-east-1
 AZ=${AZ:-us-east-1a}
 DATE=${BOX_DATE:-$(date +%F)}
 NAME=pg_pinecone-bench-$DATE
-INSTANCE_TYPE=r6id.4xlarge
+INSTANCE_TYPE=${INSTANCE_TYPE:-r6id.4xlarge}
 ROOT_GB=100
 AMI_PINNED=ami-0fa5967347d08d2df
 AMI_ID=${AMI_ID:-$AMI_PINNED}

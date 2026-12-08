@@ -27,7 +27,7 @@ from . import metrics as metrics_mod
 from . import remote as remote_mod
 from .groundtruth import recall_at_k
 from .systems import System, distance_operator
-from .util import RssSampler, timed
+from .util import RssSampler, local_backend_pid, timed
 
 BACKGROUND_LOAD: dict | None = None
 
@@ -131,7 +131,7 @@ def build_index(pg, table: str, column: str, metric: str, system: System, n_rows
             conn.execute(stmt)
         if system.kind == "pg_pinecone_native":
             _assert_phase_b_pg_pinecone_installed(conn, system)
-        pid = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+        pid = local_backend_pid(conn)
         sql = system.build_sql(table, column, metric, n_rows)
         notices: list[str] = []
         conn.add_notice_handler(lambda diag: notices.append(diag.message_primary))
@@ -402,7 +402,7 @@ def _pool_worker_run(table, column, op, system: System, sweep_value, iterative_s
         conn.execute("SET enable_indexscan = off")
         conn.execute("SET enable_bitmapscan = off")
     system.set_session_params(conn, sweep_value, iterative_scan, scan_budget, scan_fraction)
-    backend_pid = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+    backend_pid = local_backend_pid(conn)
     budget = system.point_budget_seconds
     warm_end = time.perf_counter() + budget / 5 if budget else None
     for q in warmup_queries:
