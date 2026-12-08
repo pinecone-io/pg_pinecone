@@ -2,7 +2,7 @@
 # against pgvector hnsw, plus a 50-query exact scan. No ivfflat, no k = 100, no 0.9.0 replay.
 # Queries are the 500 held-out passages (out_region). No in-region set.
 #
-# pinecone.mode_l_threshold is left unset, so the engine default 0.03 stands. A 1% key (about
+# pinecone.mode_l_threshold is pinned at 0.03 (the default through 0.13.0). A 1% key (about
 # 100,000 rows) is mode L, an exact scan of the matching rows: one sweep point, the recall grid
 # does not apply. A 10% key is mode H. Its rescore sweep is the 1M pushed-key grid (0, 2, 4) at
 # the filtered ramp (scan_fraction unset). pinecone.max_scan_tuples is the table-scaled auto
@@ -71,7 +71,7 @@ systems:
     type: pg_pinecone_native
     skip_unfiltered: true
     record_scan_stats: true
-    build_params: {seed: 42, filter_column: filt_correlated_0010_eq}
+    build_params: {seed: 42, mode_l_threshold: 0.03, filter_column: filt_correlated_0010_eq}
     sweep_param: rescore_multiplier
     sweep_values: [0]
 

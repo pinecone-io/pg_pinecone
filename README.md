@@ -84,6 +84,15 @@ One-click Postgres 18 with pg_pinecone already installed:
   a private service. Other services in the same workspace and region connect over the private
   network.
 
+## Examples
+
+| Project | What it shows |
+|---|---|
+| [Filtered search on the Met collection](https://github.com/pinecone-io/pg-pinecone-examples/tree/main/filtered-search-with-pg-pinecone) | The same filtered SQL on pgvector HNSW and pg_pinecone over 503,480 artworks. pg_pinecone returns a full, accurate page on 93% of searches; default HNSW on 7%. Runs locally with no API key. |
+| [pg-pinecone-search](https://github.com/pinecone-io/pg-pinecone-search) | A CLI that searches any docs site with an `llms.txt`, or a folder of markdown, for you and your coding agent. Hybrid vector and full-text search in one SQL statement. |
+
+More sample apps: [pg-pinecone-examples](https://github.com/pinecone-io/pg-pinecone-examples).
+
 ## Build from source
 
 pg_pinecone is built with [pgrx](https://github.com/pgcentralfoundation/pgrx). You need a Rust
