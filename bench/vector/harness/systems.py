@@ -102,6 +102,9 @@ class System:
     # identically on two corpora) and re-measuring it costs ~2.5h of a
     # record run for a number that's already on record.
     skip_unfiltered: bool = False
+    # Run the filtered sweep with `enable_seqscan = off` (config key `force_index`), so a forced scan mode (`force_scan_mode`
+    # l|h) is measured on the index even where the planner would pick a seqscan.
+    force_index: bool = False
     # pg_pinecone_native only: extra grid axis over `pinecone.scan_fraction`
     # (0 = no override = the engine's own auto ramp), alongside `sweep_param`.
     # None = not an axis (no stamping, no extra points).
@@ -434,6 +437,7 @@ def default_systems(cfg_systems: list[dict]) -> list[System]:
                     scan_budget_param=s.get("scan_budget_param"),
                     filtered_scan_budget_values=s.get("filtered_scan_budget_values"),
                     skip_unfiltered=s.get("skip_unfiltered", False),
+                    force_index=s.get("force_index", False),
                     scan_fraction_values=s.get("scan_fraction_values"),
                     record_scan_stats=s.get("record_scan_stats", False),
                     explain_probe=s.get("explain_probe", False),

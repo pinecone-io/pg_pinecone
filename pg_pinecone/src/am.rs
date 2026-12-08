@@ -2289,10 +2289,18 @@ unsafe extern "C-unwind" fn amcostestimate(
             *index_total_cost = pg_sys::disable_cost;
             return;
         }
+        use crate::local::metapage::Mode;
+        let pushed_key = !(*path).indexclauses.is_null();
+        let planned = (pushed_key
+            && meta.has_filter()
+            && !meta.is_flat
+            && matches!(meta.mode, Mode::Local | Mode::Promoting))
+        .then(|| planned_key_value(path))
+        .flatten()
+        .map(|value| crate::local::scan::planned_filtered_mode(index_rel, &meta, value));
         pg_sys::index_close(index_rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
 
         let costs = crate::local::cost::PlannerCosts::current();
-        use crate::local::metapage::Mode;
         match meta.mode {
             Mode::Local | Mode::Promoting => {
                 let rel = (*indexinfo).rel;
@@ -2303,10 +2311,14 @@ unsafe extern "C-unwind" fn amcostestimate(
                 } else {
                     meta.total_vectors as f64 + meta.inserted_since_build as f64
                 };
-                // A pushed key (an `indexclauses` entry) scans with the 0.9.0 pool and the ramped lists.
-                let pushed_key = !(*path).indexclauses.is_null();
-                let (pool_rows, nprobe) =
-                    crate::local::scan::planned_pool_and_nprobe(&meta, pushed_key);
+                // Mode L reads every list and rescores every match.
+                let (pool_rows, nprobe) = match planned {
+                    Some((true, fraction)) => ((fraction * rows).ceil() as u32, meta.n_lists),
+                    _ => crate::local::scan::planned_pool_and_nprobe(&meta, pushed_key),
+                };
+                if let Some((_, fraction)) = planned {
+                    *index_selectivity = fraction.clamp(0.0, 1.0);
+                }
                 let pool = crate::local::cost::rescore_pool(pool_rows, rows);
                 // The planner's own Mackert–Lohman estimator — how many
                 // physical page reads `pool` random heap fetches actually
@@ -2338,6 +2350,49 @@ unsafe extern "C-unwind" fn amcostestimate(
                 *index_total_cost = total;
             }
         }
+    }
+}
+
+/// The sketch value of a pushed key the planner can see: every index clause compares the filter
+/// column with a non-NULL `Const` of one value. `None` otherwise (a `Param` in a generic plan,
+/// two different values), which keeps the key-blind price.
+unsafe fn planned_key_value(path: *mut pg_sys::IndexPath) -> Option<i64> {
+    use crate::local::metapage::FilterKind;
+    use pg_sys::NodeTag::{T_Const, T_OpExpr, T_RelabelType};
+    use pgrx::{PgList, is_a};
+    unsafe {
+        let mut value = None;
+        for clause in PgList::<pg_sys::IndexClause>::from_pg((*path).indexclauses).iter_ptr() {
+            for rinfo in PgList::<pg_sys::RestrictInfo>::from_pg((*clause).indexquals).iter_ptr() {
+                let expr = (*rinfo).clause.cast::<pg_sys::Node>();
+                if !is_a(expr, T_OpExpr) {
+                    return None;
+                }
+                let args = PgList::<pg_sys::Node>::from_pg((*expr.cast::<pg_sys::OpExpr>()).args);
+                let konst = args.iter_ptr().find_map(|mut arg| {
+                    while is_a(arg, T_RelabelType) {
+                        arg = (*arg.cast::<pg_sys::RelabelType>()).arg.cast();
+                    }
+                    is_a(arg, T_Const).then(|| arg.cast::<pg_sys::Const>())
+                })?;
+                if (*konst).constisnull {
+                    return None;
+                }
+                let kind = match (*konst).consttype {
+                    pg_sys::INT2OID => FilterKind::Int2,
+                    pg_sys::INT4OID => FilterKind::Int4,
+                    pg_sys::INT8OID => FilterKind::Int8,
+                    pg_sys::TEXTOID | pg_sys::VARCHAROID => FilterKind::Text,
+                    _ => return None,
+                };
+                let v = kind.datum_to_value((*konst).constvalue);
+                match value {
+                    Some(prev) if prev != v => return None,
+                    _ => value = Some(v),
+                }
+            }
+        }
+        value
     }
 }
 

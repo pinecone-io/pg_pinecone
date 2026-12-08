@@ -6,6 +6,7 @@
 #         data_cohere residual_cohere_c1_prep residual_cohere_c1 residual_cohere_c2_prep residual_cohere_c2   (residual cells on Cohere 1M, cosine; PostgreSQL 18 after pg18_install, no Pinecone)
 #         hv_install hv_prep hv_smoke hv_1m   (the halfvec session: pg_pinecone built from main, no Pinecone, no key file)
 #         hvf_prep hvf_smoke hvf_1m   (filtered halfvec: PostgreSQL 18 and the 0.10.0 pg18 tarball after pg18_install, no Pinecone)
+#         cost_prep cost_smoke cost_1m   (native cost model vs filter selectivity: PostgreSQL 18 after pg18_install, no Pinecone)
 #         overram_prep overram_smoke overram_1m   (search under a memory cap: box/overram-pg.sh, PostgreSQL 17, no Pinecone)
 #         data_wikidpr10m local_10m_prep local_10m   (wiki_dpr 10M unfiltered and 1%/10% filtered: configs/local_10m.yaml)
 #         settings   (settings-<label>.json of the run; BOX_LABEL required)
@@ -82,6 +83,9 @@ phase() {
         hvf_prep) env -u PINECONE_API_KEY "$PY" run.py --config configs/halfvec_filtered_1m_0.10.yaml --prep-only -v ;;
         hvf_smoke) run18 hvfsmoke smoke-halfvec-filtered ;;
         hvf_1m) run18 hvf1m halfvec_filtered_1m_0.10 ;;
+        cost_prep) env -u PINECONE_API_KEY "$PY" run.py --config configs/native_cost_selectivity_wikidpr.yaml --prep-only -v ;;
+        cost_smoke) run18 costsmoke smoke-native-cost ;;
+        cost_1m) run18 cost1m native_cost_selectivity_wikidpr ;;
         overram_prep) env -u PINECONE_API_KEY "$PY" run.py --config configs/overram_1m.yaml --prep-only -v ;;
         overram_smoke) OVERRAM_SHARED_BUFFERS=64MB "$V/box/overram-pg.sh" start && env -u PINECONE_API_KEY "$PY" run.py --config configs/smoke-overram.yaml -v ;;
         overram_1m)

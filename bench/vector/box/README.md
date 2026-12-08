@@ -37,6 +37,7 @@ $B/vector/box/step.sh smoke  $B/vector/box/phase.sh smoke    # 5k-row rehearsal 
 | `remote_1m_build`, `remote_1m`, `remote_filtered` | `remote_1m.yaml` (build, then measure) and `remote_filtered_keep.yaml` on the same index | one 1M-row index |
 | `lane_am_build`, `lane_am`, `lane_topk_build`, `lane_topk` | the two 100k lane configs | two 100k-row indexes |
 | `partition_build`, `partition` | `remote_partition.yaml`, 100 tenants on 500k rows | one index, 100 namespaces |
+| `cost_prep`, `cost_smoke`, `cost_1m` | `native_cost_selectivity_wikidpr.yaml` (planner vs forced L/H native scan per key fraction; PostgreSQL 18 after `pg18_install`) and its rehearsal `smoke-native-cost.yaml` | no |
 | `cleanup` | `pc_indexes.py delete-all --yes`: every index whose name contains `pg-pinecone-bench-vec` | deletes |
 
 A `*_build` phase loads the table, creates the index, waits for the backfill and the gate and stops, leaving the cluster under `/data/cl/pgdata-<name>` and the index in place; the matching measure phase reuses both (`run.py --stage measure`). Backfills take hours at the default worker settings, so the build phases run beside leg A (a backfill is network-bound and uses well under one core); the measure phases run after it.

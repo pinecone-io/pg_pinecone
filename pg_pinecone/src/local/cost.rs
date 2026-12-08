@@ -281,6 +281,19 @@ mod tests {
             + 2.0 * costs.cpu_operator * rows * (2.0f64 * 10.0).log2() // top-10 sort comparisons
     }
 
+    /// A filtered seqscan + top-N: the planner scans and quals every row but sorts only the
+    /// `matches`.
+    fn filtered_seqscan_equivalent(
+        rows: f64,
+        heap_pages: f64,
+        matches: f64,
+        costs: &PlannerCosts,
+    ) -> f64 {
+        heap_pages * costs.seq_page
+            + rows * (costs.cpu_tuple + costs.cpu_operator)
+            + 2.0 * costs.cpu_operator * matches * (2.0f64 * 10.0).log2()
+    }
+
     #[test]
     fn clustered_index_beats_seqscan_on_a_realistic_table() {
         // 50k rows x 16d, rm=2 — the planner test's own fixture shape.
@@ -394,6 +407,24 @@ mod tests {
         );
         assert!(new_startup < old_startup);
         assert!(new_pages < old_pages, "new={new_pages} old={old_pages}");
+    }
+
+    /// What `amcostestimate` prices a mode-L key at 1M x 768-d: it reads every list and rescores
+    /// every match, so a 1 % key (10,000 TOASTed fetches) costs more than the filtered seqscan, as
+    /// measured (33 ms against 17 to 20 ms).
+    #[test]
+    fn a_one_percent_mode_l_key_loses_to_the_filtered_seqscan_at_1m_x_768d() {
+        let costs = default_costs();
+        let heap_pages: f64 = 7_600.0;
+        let fetched = |n: f64| (2.0 * heap_pages * n / (2.0 * heap_pages + n)).min(heap_pages);
+        let keyed = LocalCostInputs {
+            has_filter: true,
+            rescore_pages_fetched: fetched(10_000.0),
+            ..million_by_768(1000, 10_000)
+        };
+        let seqscan = filtered_seqscan_equivalent(1_000_000.0, heap_pages, 10_000.0, &costs);
+        let mode_l = local_cost(&keyed, &costs).1;
+        assert!(mode_l > seqscan, "mode L {mode_l:.0}, seqscan {seqscan:.0}");
     }
 
     #[test]

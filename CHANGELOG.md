@@ -13,6 +13,11 @@
   now the name the index was built with (`pinecone.tables.filter_column`), whatever the column is called
   later: writes, the backfill and scans all use it. Scans used to error after a rename until a `REINDEX`
   re-uploaded the table; a `REINDEX` now keeps the key too. No catalog change.
+- **The planner prices a native index's constant filter key by its selectivity.** It used to give a 1 %
+  and a 10 % key the same cost, so it could pick the exact filter-first scan (mode L) where the sequential
+  scan was faster (1M x 768-d, 1 % key: 33 to 34 ms against 17 to 20 ms). `amcostestimate` now reads the
+  stats sketch the scan reads and prices the mode the scan will pick; a `$1` in a generic plan keeps the old
+  price. No catalog or on-disk change.
 
 ## 0.13.0 — 2026-11-16
 
