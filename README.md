@@ -145,6 +145,10 @@ In this repository:
 - [Disaster recovery](docs/disaster-recovery.md): restoring a `remote` table
 - [Changelog](CHANGELOG.md)
 
+## Using with AI agents
+
+- [Postgres MCP recipe](docs/mcp.md): connect Claude Code or any MCP client to a pg_pinecone database through a read-only Postgres MCP server
+
 ## Support
 
 - **Questions and feedback**: the [Pinecone Discord community](https://discord.gg/tJ8V62S3sH)
