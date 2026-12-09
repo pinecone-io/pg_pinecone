@@ -8691,17 +8691,21 @@ mod tests {
         Spi::run("CREATE TABLE promote_bad_sync_mode (id bigint PRIMARY KEY, embedding vector(2))")
             .expect("create table");
 
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
+        let outcome: Result<(), (String, Option<String>)> = PgTryBuilder::new(|| {
             Spi::run("SELECT pinecone.promote('promote_bad_sync_mode', sync_mode => 'whenever')")
                 .expect("statement should raise a Postgres ERROR, not an SpiError");
             Ok(())
         })
-        .catch_others(|caught| Err(error_message(caught)))
+        .catch_others(|caught| Err(error_message_and_hint(caught)))
         .execute();
 
-        let message = outcome.expect_err("invalid sync_mode must error");
-        assert!(message.contains("async"), "message = {message}");
-        assert!(message.contains("sync"), "message = {message}");
+        let (message, hint) = outcome.expect_err("invalid sync_mode must error");
+        assert!(message.contains("whenever"), "message = {message}");
+        let hint = hint.unwrap_or_default();
+        assert!(
+            hint.contains("'async'") && hint.contains("'sync'"),
+            "hint = {hint}"
+        );
     }
 
     /// `pinecone.sync_mode`'s current value is the default for a genuinely
@@ -20358,19 +20362,11 @@ mod tests {
         ))
         .expect("promote via the trigger path");
 
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
-            Spi::run(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_cosine_ops)"
-            ))
-            .expect("should raise ERROR");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-
-        let message = outcome.expect_err("expected a promote()-managed error");
-        assert!(message.contains("promote()-managed"), "message = {message}");
-        assert!(message.contains("pinecone.demote"), "message = {message}");
+        let error = fts_sql_error(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_cosine_ops)"
+        ));
+        fts_assert_error(&error, "55000", &["promote()-managed"]);
+        fts_assert_hint(&error, "pinecone.demote");
     }
 
     // =========================================================================
@@ -22108,14 +22104,17 @@ mod tests {
     /// EXCEPTION` (errcode `raise_exception`, which no real DDL failure
     /// uses) distinguishes "didn't error at all" from "errored wrong".
     fn expect_ddl_error(sql: &str, needle: &str) {
+        // The needle may sit in the message or the HINT.
         Spi::run(&format!(
-            "DO $pg_pinecone_ddl$ BEGIN \
+            "DO $pg_pinecone_ddl$ DECLARE hint text; BEGIN \
                {sql}; \
                RAISE EXCEPTION 'pg_pinecone-test: statement did not error'; \
              EXCEPTION \
                WHEN raise_exception THEN RAISE; \
                WHEN others THEN \
-                 IF position($pg_pinecone_needle${needle}$pg_pinecone_needle$ IN SQLERRM) = 0 THEN \
+                 GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_HINT; \
+                 IF position($pg_pinecone_needle${needle}$pg_pinecone_needle$ \
+                             IN SQLERRM || ' ' || coalesce(hint, '')) = 0 THEN \
                    RAISE; \
                  END IF; \
              END $pg_pinecone_ddl$"
@@ -51928,7 +51927,7 @@ mod tests {
 
         let error = fts_sql_error(
             "CREATE INDEX err_am_nopk_idx ON err_am_nopk USING pinecone \
-             (embedding vector_l2_ops) WITH (mode = 'local')",
+             (embedding vector_l2_ops) WITH (mode = 'remote')",
         );
         fts_assert_error(&error, "0A000", &["no primary key"]);
         fts_assert_hint(&error, "PRIMARY KEY");
