@@ -14,6 +14,7 @@ seqscan), that's recorded on the point instead of silently blended into
 """
 from __future__ import annotations
 
+import contextlib
 import multiprocessing as mp
 import time
 
@@ -21,11 +22,14 @@ import numpy as np
 import psycopg
 from pgvector.psycopg import register_vector
 
+from . import load as load_mod
 from . import metrics as metrics_mod
 from . import remote as remote_mod
 from .groundtruth import recall_at_k
 from .systems import System, distance_operator
-from .util import RssSampler, timed
+from .util import RssSampler, local_backend_pid, timed
+
+BACKGROUND_LOAD: dict | None = None
 
 
 def _assert_phase_b_pg_pinecone_installed(conn, system: System | None = None) -> None:
@@ -127,7 +131,7 @@ def build_index(pg, table: str, column: str, metric: str, system: System, n_rows
             conn.execute(stmt)
         if system.kind == "pg_pinecone_native":
             _assert_phase_b_pg_pinecone_installed(conn, system)
-        pid = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+        pid = local_backend_pid(conn)
         sql = system.build_sql(table, column, metric, n_rows)
         notices: list[str] = []
         conn.add_notice_handler(lambda diag: notices.append(diag.message_primary))
@@ -398,7 +402,7 @@ def _pool_worker_run(table, column, op, system: System, sweep_value, iterative_s
         conn.execute("SET enable_indexscan = off")
         conn.execute("SET enable_bitmapscan = off")
     system.set_session_params(conn, sweep_value, iterative_scan, scan_budget, scan_fraction)
-    backend_pid = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+    backend_pid = local_backend_pid(conn)
     budget = system.point_budget_seconds
     warm_end = time.perf_counter() + budget / 5 if budget else None
     for q in warmup_queries:
@@ -559,12 +563,17 @@ def run_sweep_point(pool, manager, dsn: str, table: str, column: str, metric: st
 
     recall_barrier = manager.Barrier(n_conns)
     throughput_barrier = manager.Barrier(n_conns)
-    futures = [pool.submit(_pool_worker_run, table, column, op, system, sweep_value,
-                            iterative_scan, scan_budget, force_index, force_seqscan, w_slices[i],
-                            m_slices[i], k, where_clause, recall_barrier, throughput_barrier,
-                            min_throughput_seconds, pg_pinecone_expected_mode, scan_fraction)
-               for i in range(n_conns)]
-    per_proc = [f.result() for f in futures]
+    load_ctx = (load_mod.BackgroundLoad(BACKGROUND_LOAD, dsn, table, column, BACKGROUND_LOAD["n_rows"])
+                if BACKGROUND_LOAD else contextlib.nullcontext())
+    with load_ctx as load:
+        t0 = time.perf_counter()
+        futures = [pool.submit(_pool_worker_run, table, column, op, system, sweep_value,
+                                iterative_scan, scan_budget, force_index, force_seqscan, w_slices[i],
+                                m_slices[i], k, where_clause, recall_barrier, throughput_barrier,
+                                min_throughput_seconds, pg_pinecone_expected_mode, scan_fraction)
+                   for i in range(n_conns)]
+        per_proc = [f.result() for f in futures]
+        load_stats = load.stats(t0, time.perf_counter()) if load else None
 
     latencies = []
     recalls = []
@@ -629,6 +638,8 @@ def run_sweep_point(pool, manager, dsn: str, table: str, column: str, metric: st
         stats.update(explain_cost_probe(dsn, table, column, op, system, sweep_value, iterative_scan,
                                         where_clause, probe_q, k, scan_budget=scan_budget,
                                         force_index=force_index, scan_fraction=scan_fraction))
+    if load_stats is not None:
+        stats["load"] = load_stats
     stats.update(base, valid=True, abort_reason=None)
     return stats
 
