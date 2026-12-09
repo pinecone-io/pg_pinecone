@@ -15,6 +15,9 @@
 - **Every public function and table in schema `pinecone` carries a `COMMENT`.** `\df+ pinecone.*`, `\dt+ pinecone.*`
   and `obj_description()` describe each in one line with an example call, for people and agents exploring the
   catalog. The `0.14.0`→`0.15.0` upgrade script adds them; a test keeps a new object from shipping without one.
+- **A native build logs its phases at `DEBUG1`.** With `client_min_messages = debug1`, `CREATE INDEX` and `REINDEX`
+  print one line with each phase's wall time (scan, k-means, assign, calibrate, write; a flat index: scan, write)
+  and, on Linux, the backend's `RssAnon` after it, to size build memory. Nothing new at the default level.
 
 ## 0.14.0 — 2026-12-08
 

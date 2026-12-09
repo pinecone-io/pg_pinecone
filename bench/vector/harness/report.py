@@ -188,6 +188,10 @@ def render(results: dict) -> str:
                       f"dropped other indexes first: {b.get('dropped_indexes')}")
         if "calibration" in b:
             lines.append(f"- calibration (`pinecone.index_calibration`): {_fmt_calibration(b['calibration'])}")
+        phases = next((n for n in b.get("build_notices") or []
+                       if n and n.startswith("pg_pinecone: build phases: ")), None)
+        if phases:
+            lines.append(f"- build phases: {phases.removeprefix('pg_pinecone: build phases: ')}")
         if "heap_size_bytes" in b:
             storage = (f" (column storage {b['column_storage']}, TOAST {b['toast_size_bytes']/1e6:.1f} MB)"
                        if "column_storage" in b else "")
