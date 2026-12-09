@@ -50,6 +50,8 @@ cd pg_pinecone && cargo pgrx test pg17      # extension tests (pg18 likewise)
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+If you changed `README.md` or anything in `docs/`, run `./scripts/gen-llms-full.sh` and commit `llms-full.txt`; the `lint` job checks it.
+
 When you open the pull request:
 
 - Target `main`, link the issue, and keep the title and description short.

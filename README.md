@@ -144,6 +144,7 @@ In this repository:
 - [Operator runbook](docs/runbook.md): monitoring, upgrades, and maintenance; start with `SELECT * FROM pinecone.doctor()`
 - [Disaster recovery](docs/disaster-recovery.md): restoring a `remote` table
 - [Changelog](CHANGELOG.md)
+- [llms.txt](llms.txt): index of these docs for AI agents; [llms-full.txt](llms-full.txt) is all of them in one file
 
 ## Using with AI agents
 
