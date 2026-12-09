@@ -9,14 +9,14 @@ SQL the agent writes. pg_pinecone adds nothing to that path. Everything the agen
 This recipe uses [DBHub](https://github.com/bytebase/dbhub) (`@bytebase/dbhub`, MIT), the server
 Claude Code's own [MCP docs](https://code.claude.com/docs/en/mcp) use for Postgres and the maintained
 replacement for the archived `@modelcontextprotocol/server-postgres`. Its read-only mode accepts only
-`SELECT`, `WITH`, `EXPLAIN` and `SHOW` and runs them in a `BEGIN READ ONLY` transaction, so
+read-only statements (`SELECT`, `WITH`, `VALUES`, `TABLE`, `EXPLAIN`, `SHOW`) and runs them in a `BEGIN READ ONLY` transaction, so
 `pinecone.search_docs(...)` and `pinecone.doctor()` are allowed and nothing is written. Alternatives:
 [MCP Toolbox for Databases](https://github.com/googleapis/genai-toolbox) (Google, Apache-2.0,
 `--prebuilt postgres`; read-only only through the database role) and
 [Postgres MCP Pro](https://github.com/crystaldba/postgres-mcp), whose `--access-mode=restricted`
 checks function names against an allow-list that does not include `pinecone.*`, so it refuses
-`pinecone.doctor()` and `pinecone.search_docs()` (its unrestricted mode works, with no guard; the
-project has had no release since May 2025). Do not use `@modelcontextprotocol/server-postgres`: it is
+`pinecone.doctor()` and `pinecone.search_docs()` (its unrestricted mode works, with no guard; it
+has had no tagged release since May 2025). Do not use `@modelcontextprotocol/server-postgres`: it is
 archived, and its read-only mode accepted `COMMIT; DROP ...`.
 
 ## 1. A read-only role
@@ -117,10 +117,10 @@ SELECT table_name, mode, local_rows, queue_state, docs_queue_state, last_error F
 key):
 
 ```sql
-SELECT b.id, b.title, b.embedding <=> a.embedding AS distance
-FROM articles a JOIN articles b ON b.id <> a.id
-WHERE a.id = 42
-ORDER BY b.embedding <=> a.embedding
+SELECT id, title, embedding <=> (SELECT embedding FROM articles WHERE id = 42) AS distance
+FROM articles
+WHERE id <> 42
+ORDER BY embedding <=> (SELECT embedding FROM articles WHERE id = 42)
 LIMIT 5;
 ```
 
@@ -128,10 +128,10 @@ LIMIT 5;
 scan when the index was built with `filter_column`):
 
 ```sql
-SELECT b.id, b.title
-FROM articles a JOIN articles b ON b.id <> a.id
-WHERE a.id = 42 AND b.tenant_id = 7
-ORDER BY b.embedding <=> a.embedding
+SELECT id, title
+FROM articles
+WHERE id <> 42 AND tenant_id = 7
+ORDER BY embedding <=> (SELECT embedding FROM articles WHERE id = 42)
 LIMIT 10;
 ```
 
@@ -181,7 +181,7 @@ account; keep `k` small and the `statement_timeout` from section 1.
   (a DML grant there lets a hand-inserted row empty a remote namespace, see the
   [warning](reference.md#grant-bundles-per-verb)).
 - DBHub's read-only mode (`readonly = true` on `execute_sql`) rejects anything but `SELECT`, `WITH`,
-  `EXPLAIN` and `SHOW`, so the agent cannot `SET pinecone.api_key`, `SET ROLE` or raise
+  `VALUES`, `TABLE`, `EXPLAIN` and `SHOW`, so the agent cannot `SET pinecone.api_key`, `SET ROLE` or raise
   `statement_timeout` with `SET`. Treat it as a second layer, not the first.
 - `statement_timeout` on the role bounds a scan behind a selective `WHERE`, which can fetch up to
   `pinecone.max_scan_tuples` rows (20,000 by default); `ALTER ROLE pg_pinecone_agent SET
