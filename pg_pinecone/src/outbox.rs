@@ -522,6 +522,7 @@ fn fold_upsert_payload(
         Some(JsonB(Value::Array(items))) => items,
         None | Some(JsonB(Value::Null)) => return,
         Some(JsonB(other)) => {
+            // internal
             error!("pinecone._drain_relid: 'upsert' row payload must be a JSON array, got {other}")
         }
     };
@@ -1951,7 +1952,11 @@ pub(crate) fn discard(relid: pg_sys::Oid, display: &str, through_id: i64) {
 
 fn require_tracked(relid: pg_sys::Oid, display: &str, func: &str) {
     if registry::lookup(relid).is_none() {
-        error!("{func}: {display} is not tracked");
+        backend::undefined(format!("{func}: {display} is not tracked"))
+            .hint(format!(
+                "SELECT pinecone.promote('{display}', ...) or pinecone.track('{display}') first"
+            ))
+            .raise();
     }
 }
 

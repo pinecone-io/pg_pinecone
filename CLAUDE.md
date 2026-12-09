@@ -36,6 +36,9 @@ error about setup, credentials or reachability should point at it.
   upgrade script drops it. New SQL signature = new Rust function, not a changed one.
 - **The restart precedes the update**, so the new library serves the old catalog for a
   window. Code that runs before `ALTER EXTENSION UPDATE` must work without new columns/kinds.
+- **User-facing errors are `backend::SqlError` with a real SQLSTATE and a HINT naming the next SQL to run**
+  (`pinecone.doctor()` for setup, credentials, reachability). `error!()` is XX000: only for can't-happen
+  internals, marked `// internal`; `scripts/check-error-macros.py` enforces it. Codes: docs/contributing.md#errors.
 - **On-disk layout changes bump the index format version** (`FORMAT_VERSION` in
   `local/metapage.rs`) and add a reader branch or a refusal.
 - **Clean-room provenance.** Algorithm modules are implemented from published papers only —

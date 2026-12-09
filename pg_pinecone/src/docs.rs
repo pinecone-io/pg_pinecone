@@ -9,7 +9,7 @@ use std::time::Duration;
 use pg_pinecone_client::{
     CreateDocIndexRequest, Error as ClientError, SearchDocsRequest, UpsertDocsRequest,
 };
-use pgrx::{JsonB, prelude::*};
+use pgrx::JsonB;
 use serde_json::Value;
 
 use crate::backend::{self, raise, require_non_negative_u32, require_text};
@@ -55,11 +55,16 @@ pub(crate) fn create_doc_index(
             // wait is bounded by `WAIT_READY_DEADLINE`, not the per-request
             // HTTP timeout (mirrors `pinecone.promote`'s own readiness wait).
             ClientError::Timeout { .. } => {
-                error!("{}", wait_ready_timeout_message(&request.name))
+                backend::wrong_state(wait_ready_timeout_message(&request.name))
+                    .hint("check the index status in the Pinecone console and retry")
+                    .raise()
             }
             other => backend::raise(other),
         });
 }
+
+const CLAUSE_EXAMPLE: &str =
+    "e.g. '{\"type\": \"text\", \"fields\": [\"body\"], \"query\": \"...\"}'";
 
 /// The message for a `wait_doc_index_ready` timeout: names the deadline and
 /// the index, and deliberately never mentions `pinecone.timeout_ms` (that
@@ -68,7 +73,7 @@ pub(crate) fn create_doc_index(
 fn wait_ready_timeout_message(index_name: &str) -> String {
     format!(
         "pinecone.create_doc_index: index '{index_name}' did not become ready within the {}s \
-         readiness deadline — check the index status in the Pinecone console and retry",
+         readiness deadline",
         WAIT_READY_DEADLINE.as_secs()
     )
 }
@@ -77,22 +82,24 @@ fn wait_ready_timeout_message(index_name: &str) -> String {
 /// minimum shape `pinecone.create_doc_index` requires before sending it on.
 fn require_doc_schema(schema: Option<JsonB>) -> Value {
     let Some(schema) = schema else {
-        error!(
-            "pinecone.create_doc_index: schema must not be NULL — pass a jsonb object with a \
-             \"fields\" object, e.g. '{{\"fields\": {{\"title\": {{\"type\": \"string\"}}}}}}'"
-        )
+        backend::null_arg("pinecone.create_doc_index: schema must not be NULL")
+            .hint(
+                "pass a jsonb object with a \"fields\" object, e.g. \
+                 '{\"fields\": {\"title\": {\"type\": \"string\"}}}'",
+            )
+            .raise()
     };
     let Value::Object(map) = &schema.0 else {
-        error!(
-            "pinecone.create_doc_index: schema must be a JSON object with a \"fields\" object, \
-             e.g. '{{\"fields\": {{\"title\": {{\"type\": \"string\"}}}}}}'"
+        backend::invalid(
+            "pinecone.create_doc_index: schema must be a JSON object with a \"fields\" object",
         )
+        .hint("e.g. '{\"fields\": {\"title\": {\"type\": \"string\"}}}'")
+        .raise()
     };
     if !matches!(map.get("fields"), Some(Value::Object(_))) {
-        error!(
-            "pinecone.create_doc_index: schema must have a \"fields\" object, e.g. \
-             '{{\"fields\": {{\"title\": {{\"type\": \"string\"}}}}}}'"
-        )
+        backend::invalid("pinecone.create_doc_index: schema must have a \"fields\" object")
+            .hint("e.g. '{\"fields\": {\"title\": {\"type\": \"string\"}}}'")
+            .raise()
     }
     schema.0
 }
@@ -140,29 +147,31 @@ pub(crate) fn upsert_docs(
 /// position) rather than a malformed batch forwarded to Pinecone.
 fn require_doc_objects(docs: Option<JsonB>) -> Vec<Value> {
     let Some(docs) = docs else {
-        error!(
-            "pinecone.upsert_docs: docs must not be NULL — pass a jsonb array of document \
-             objects, e.g. '[{{\"_id\": \"a\", \"title\": \"…\"}}]'"
-        )
+        backend::null_arg("pinecone.upsert_docs: docs must not be NULL")
+            .hint("pass a jsonb array of document objects, e.g. '[{\"_id\": \"a\", \"title\": \"…\"}]'")
+            .raise()
     };
     let Value::Array(elements) = docs.0 else {
-        error!(
-            "pinecone.upsert_docs: docs must be a JSON array of document objects, e.g. \
-             '[{{\"_id\": \"a\", \"title\": \"…\"}}]'"
-        )
+        backend::invalid("pinecone.upsert_docs: docs must be a JSON array of document objects")
+            .hint("e.g. '[{\"_id\": \"a\", \"title\": \"…\"}]'")
+            .raise()
     };
     for (i, element) in elements.iter().enumerate() {
         let Value::Object(fields) = element else {
-            error!(
+            backend::invalid(format!(
                 "pinecone.upsert_docs: docs[{}] must be a JSON object",
                 i + 1
-            )
+            ))
+            .hint("every element needs a string \"_id\" and its fields")
+            .raise()
         };
         if !matches!(fields.get("_id"), Some(Value::String(_))) {
-            error!(
+            backend::invalid(format!(
                 "pinecone.upsert_docs: docs[{}] is missing a string \"_id\" field",
                 i + 1
-            )
+            ))
+            .hint("add an \"_id\" string to every document")
+            .raise()
         }
     }
     elements
@@ -215,36 +224,39 @@ pub(crate) fn search_doc_index(
 /// field.
 fn require_score_by(query: Option<JsonB>) -> Value {
     let Some(query) = query else {
-        error!(
-            "pinecone.search_doc_index: query must not be NULL — pass a score_by clause object or \
-             an array of them, e.g. '{{\"type\": \"text\", \"fields\": [\"body\"], \"query\": \
-             \"...\"}}'"
-        )
+        backend::null_arg("pinecone.search_doc_index: query must not be NULL")
+            .hint(format!(
+                "pass a score_by clause object or an array of them, {CLAUSE_EXAMPLE}"
+            ))
+            .raise()
     };
     let clauses: Vec<Value> = match query.0 {
         Value::Array(elements) => elements,
         object @ Value::Object(_) => vec![object],
-        _ => error!(
+        _ => backend::invalid(
             "pinecone.search_doc_index: query must be a score_by clause object or an array of \
-             clause objects, e.g. '{{\"type\": \"text\", \"fields\": [\"body\"], \"query\": \
-             \"...\"}}'"
-        ),
+             clause objects",
+        )
+        .hint(CLAUSE_EXAMPLE)
+        .raise(),
     };
     if clauses.is_empty() {
-        error!(
-            "pinecone.search_doc_index: query must not be an empty array — pass a score_by clause \
-             object or a non-empty array of them, e.g. '{{\"type\": \"text\", \"fields\": \
-             [\"body\"], \"query\": \"...\"}}'"
-        )
+        backend::invalid("pinecone.search_doc_index: query must not be an empty array")
+            .hint(format!(
+                "pass a score_by clause object or a non-empty array of them, {CLAUSE_EXAMPLE}"
+            ))
+            .raise()
     }
     for (i, clause) in clauses.iter().enumerate() {
         let has_type_string = matches!(clause, Value::Object(map) if matches!(map.get("type"), Some(Value::String(_))));
         if !has_type_string {
-            error!(
+            backend::invalid(format!(
                 "pinecone.search_doc_index: query[{}] must be a JSON object with a \"type\" string \
-                 field, e.g. '{{\"type\": \"text\", \"fields\": [\"body\"], \"query\": \"...\"}}'",
+                 field",
                 i + 1
-            )
+            ))
+            .hint(CLAUSE_EXAMPLE)
+            .raise()
         }
     }
     Value::Array(clauses)
@@ -260,11 +272,12 @@ fn require_fields_or_wildcard(fields: Option<Vec<Option<String>>>) -> Vec<String
             .enumerate()
             .map(|(i, v)| {
                 v.unwrap_or_else(|| {
-                    error!(
-                        "pinecone.search_doc_index: fields[{}] is NULL — all field names must be \
-                         non-NULL",
+                    backend::null_arg(format!(
+                        "pinecone.search_doc_index: fields[{}] is NULL",
                         i + 1
-                    )
+                    ))
+                    .hint("all field names must be non-NULL")
+                    .raise()
                 })
             })
             .collect(),

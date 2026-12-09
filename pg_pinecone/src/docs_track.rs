@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use crate::{
     backend, catalog, docs, docs_backfill, docs_drain, docs_outbox,
     docs_registry::{self, DocRegistryRow, DocState},
-    docs_schema::{self, DocsError, TextColumn, VectorField},
+    docs_schema::{self, TextColumn, VectorField, docs_error},
     docs_sync, outbox,
     partition::{Claim, Lane, PartitionKind, PartitionSpec},
     partition_lane, partition_ops, partition_registry, promote,
@@ -23,11 +23,11 @@ const REGION: &str = "us-east-1";
 const MAX_INDEX_NAME_LEN: usize = 45;
 
 fn fail(code: Code, message: impl Into<String>) -> ! {
-    DocsError::new(code, message).raise()
+    docs_error(code, message).raise()
 }
 
 fn fail_hint(code: Code, message: impl Into<String>, hint: impl Into<String>) -> ! {
-    DocsError::new(code, message).hint(hint).raise()
+    docs_error(code, message).hint(hint).raise()
 }
 
 /// Pinecone's index name rule: 1 to 45 lowercase letters, digits and hyphens, starting and

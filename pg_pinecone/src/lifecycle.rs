@@ -94,7 +94,12 @@
 use pgrx::{PgRelation, prelude::*, spi::Spi};
 
 use crate::{
-    am, am_partition, backend, catalog,
+    am, am_partition,
+    backend::{
+        self, DOCTOR_HINT, SqlError, duplicate, invalid, no_credentials, no_privilege, unsupported,
+        wrong_state,
+    },
+    catalog,
     local::metapage::{self, Mode},
     outbox,
     partition::{Claim, Lane, PartitionSpec},
@@ -239,7 +244,11 @@ fn require_table_owner(heap_relid: pg_sys::Oid, display: &str, func: &str) {
     let caller = unsafe { pg_sys::GetUserId() };
     let owns = unsafe { pg_sys::object_ownercheck(pg_sys::RelationRelationId, heap_relid, caller) };
     if !owns {
-        error!("{func}: must own {display} (or be superuser) to change its engine");
+        no_privilege(format!(
+            "{func}: must own {display} (or be superuser) to change its engine"
+        ))
+        .hint("run it as the table's owner or a superuser")
+        .raise();
     }
 }
 
@@ -247,11 +256,15 @@ fn require_table_owner(heap_relid: pg_sys::Oid, display: &str, func: &str) {
 /// precondition [`promote_index`]/[`demote_index`] both start with.
 fn require_pg_pinecone_am_index(idx: &PgRelation, func: &str) -> metapage::MetaPage {
     if !idx.is_index() || !crate::maintain::is_pg_pinecone_am_index(idx) {
-        error!(
-            "{func}: \"{}\" is not a pg_pinecone access-method index — CREATE INDEX ... USING pinecone \
-             first (or pinecone.create_index(...))",
-            idx.name()
-        );
+        SqlError::new(
+            PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
+            format!(
+                "{func}: \"{}\" is not a pg_pinecone access-method index",
+                idx.name()
+            ),
+        )
+        .hint("CREATE INDEX ... USING pinecone, or SELECT pinecone.create_index(...)")
+        .raise();
     }
     metapage::read(idx.as_ptr())
 }
@@ -332,6 +345,7 @@ pub(crate) fn promote_index(
     let meta = require_pg_pinecone_am_index(&idx, "pinecone.promote_index");
     let index_relid = idx.oid();
     let heap_relid = catalog::index_heap_relid(index_relid)
+        // internal
         .unwrap_or_else(|| error!("pinecone.promote_index: could not resolve the indexed table"));
     require_table_owner(
         heap_relid,
@@ -366,24 +380,31 @@ pub(crate) fn promote_index(
             );
             true
         }
-        Mode::Promoting => error!(
+        Mode::Promoting => wrong_state(format!(
             "pinecone.promote_index: \"{}\" already has a promotion in progress",
             idx.name()
-        ),
-        other => error!(
-            "pinecone.promote_index: \"{}\" is not local-mode (mode = {other:?}) — only a \
-             local-mode pg_pinecone index can be promoted",
+        ))
+        .hint("wait for it (SELECT * FROM pinecone.status())")
+        .raise(),
+        other => wrong_state(format!(
+            "pinecone.promote_index: \"{}\" is not local-mode (mode = {other:?})",
             idx.name()
-        ),
+        ))
+        .hint("only a local-mode pg_pinecone index can be promoted")
+        .raise(),
     };
     if already_flipped && pinecone_index.is_some() {
-        error!(
-            "pinecone.promote_index: \"{}\" is mid-promotion from an earlier (non-attach) call — \
-             re-run pinecone.promote_index/set_engine without pinecone_index to finish that first",
+        wrong_state(format!(
+            "pinecone.promote_index: \"{}\" is mid-promotion from an earlier (non-attach) call",
             idx.name()
-        );
+        ))
+        .hint(
+            "re-run pinecone.promote_index/set_engine without pinecone_index to finish that first",
+        )
+        .raise();
     }
     if !already_flipped && registry::lookup(heap_relid).is_some() {
+        // internal
         error!(
             "pinecone.promote_index: \"{}\"'s table already has a pinecone.tables row — should be \
              unreachable for a genuinely local-mode pg_pinecone-AM index",
@@ -391,14 +412,17 @@ pub(crate) fn promote_index(
         );
     }
     if !secret::has_stored_api_key() {
-        error!(
-            "pinecone.promote_index: needs a stored API key — run pinecone.set_api_key(...) first"
-        );
+        no_credentials("pinecone.promote_index: needs a stored API key")
+            .hint(format!(
+                "SELECT pinecone.set_api_key('<your key>'); {DOCTOR_HINT}"
+            ))
+            .raise();
     }
     warn_if_unlogged(&idx, "pinecone.promote_index");
     warn_if_in_transaction_block("pinecone.promote_index");
 
     let (schema, table) = catalog::resolve_table_name(heap_relid)
+        // internal
         .unwrap_or_else(|| error!("pinecone.promote_index: could not resolve the indexed table"));
     let display = format!("{schema}.{table}");
     let id_column = am::single_primary_key_column(heap_relid, &display);
@@ -407,6 +431,7 @@ pub(crate) fn promote_index(
         columns
             .iter()
             .find(|c| c.attnum == attnum)
+            // internal
             .unwrap_or_else(|| error!("pinecone.promote_index: {what} not found on {display}"))
             .name
             .clone()
@@ -467,10 +492,12 @@ pub(crate) fn promote_index(
                 &owner,
             );
             let owner_display = catalog::display_name_of(owner.relid);
-            error!(
+            duplicate(format!(
                 "pinecone.promote_index: index '{pinecone_index}' namespace '{namespace}' is \
                  already owned by {owner_display}"
-            );
+            ))
+            .hint("pass a different pinecone_index or namespace")
+            .raise();
         }
         let mapped_metric = promote::map_metric(metric);
         let local_row_count = Spi::get_one::<i64>(&format!(
@@ -504,10 +531,12 @@ pub(crate) fn promote_index(
                 &owner,
             );
             let owner_display = catalog::display_name_of(owner.relid);
-            error!(
+            duplicate(format!(
                 "pinecone.promote_index: index '{index_name}' namespace '{namespace}' is already \
                  owned by {owner_display}"
-            );
+            ))
+            .hint("pass a different index_name or namespace")
+            .raise();
         }
         let mapped_metric = promote::map_metric(metric);
         let (cloud, region) = am::am_cloud_region();
@@ -620,6 +649,7 @@ pub(crate) fn demote_index(idx: PgRelation) {
     let meta = require_pg_pinecone_am_index(&idx, "pinecone.demote_index");
     let index_relid = idx.oid();
     let heap_relid = catalog::index_heap_relid(index_relid)
+        // internal
         .unwrap_or_else(|| error!("pinecone.demote_index: could not resolve the indexed table"));
     require_table_owner(
         heap_relid,
@@ -665,18 +695,22 @@ pub(crate) fn demote_index(idx: PgRelation) {
                 );
                 return;
             }
-            error!(
+            wrong_state(format!(
                 "pinecone.demote_index: \"{}\" already has a demote in progress",
                 idx.name()
-            )
+            ))
+            .hint("wait for it (SELECT * FROM pinecone.status())")
+            .raise()
         }
-        other => error!(
-            "pinecone.demote_index: \"{}\" is not remote-mode (mode = {other:?}) — only a \
-             remote-mode pg_pinecone index can be demoted",
+        other => wrong_state(format!(
+            "pinecone.demote_index: \"{}\" is not remote-mode (mode = {other:?})",
             idx.name()
-        ),
+        ))
+        .hint("only a remote-mode pg_pinecone index can be demoted")
+        .raise(),
     };
     if registry::lookup(heap_relid).is_none() {
+        // internal
         error!(
             "pinecone.demote_index: \"{}\"'s table has no pinecone.tables row — should be unreachable \
              for a remote-mode pg_pinecone-AM index",
@@ -1113,9 +1147,9 @@ pub(crate) fn run_round() -> u32 {
 
 fn validate_engine(engine: &str, func: &str) {
     if !matches!(engine, "pgvector" | "native" | "remote") {
-        error!(
-            "{func}: engine '{engine}' is not supported — must be 'pgvector', 'native', or 'remote'"
-        );
+        invalid(format!("{func}: engine '{engine}' is not supported"))
+            .hint("pass engine => 'pgvector', 'native', or 'remote'")
+            .raise();
     }
 }
 
@@ -1124,9 +1158,9 @@ fn opclass_for_metric(metric: &str, func: &str) -> &'static str {
         "cosine" => "vector_cosine_ops",
         "l2" => "vector_l2_ops",
         "ip" => "vector_ip_ops",
-        other => {
-            error!("{func}: metric '{other}' is not supported — must be 'cosine', 'l2', or 'ip'")
-        }
+        other => invalid(format!("{func}: metric '{other}' is not supported"))
+            .hint("pass metric => 'cosine', 'l2', or 'ip'")
+            .raise(),
     }
 }
 
@@ -1134,19 +1168,30 @@ fn opclass_for_metric(metric: &str, func: &str) -> &'static str {
 /// and an equality operator class has to exist for its type.
 fn require_filter_column(relid: pg_sys::Oid, display: &str, engine: &str, column: &str) {
     if engine == "pgvector" {
-        error!(
+        invalid(format!(
             "pinecone.create_index: filter_column only applies to engine 'native' or 'remote', got \
-             '{engine}' — an hnsw index takes one vector column"
-        );
+             '{engine}'"
+        ))
+        .hint("an hnsw index takes one vector column; drop filter_column or pick another engine")
+        .raise();
     }
     let column_type = catalog::column_type(relid, column).unwrap_or_else(|| {
-        error!("pinecone.create_index: filter column \"{column}\" not found on {display}")
+        SqlError::new(
+            PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
+            format!("pinecone.create_index: filter column \"{column}\" not found on {display}"),
+        )
+        .raise()
     });
     if metapage::FilterKind::from_typname(&column_type).is_none() {
-        error!(
-            "pinecone.create_index: filter column \"{column}\" of {display} has type {column_type} \
-             — a pg_pinecone filter column must be smallint, integer, bigint, text, or varchar"
-        );
+        SqlError::new(
+            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+            format!(
+                "pinecone.create_index: filter column \"{column}\" of {display} has type \
+                 {column_type}"
+            ),
+        )
+        .hint("a pg_pinecone filter column must be smallint, integer, bigint, text, or varchar")
+        .raise();
     }
 }
 
@@ -1219,9 +1264,11 @@ pub(crate) fn create_index(
     let display = catalog::display_name(&tbl);
 
     if pinecone_index.is_some() && engine != "remote" {
-        error!(
+        invalid(format!(
             "pinecone.create_index: pinecone_index only applies to engine 'remote', got '{engine}'"
-        );
+        ))
+        .hint("pass engine => 'remote', or drop pinecone_index")
+        .raise();
     }
 
     // One engine-surface-managed index per table — a
@@ -1230,20 +1277,32 @@ pub(crate) fn create_index(
     // reject clearly, naming the switch verb, rather than stacking a second
     // physical index whose bookkeeping would fight the first's.
     if let Some(current) = current_engine(relid) {
-        error!(
-            "pinecone.create_index: {display} is already managed with engine '{current}' — use \
-             pinecone.set_engine('{display}', '{engine}') to switch, or DROP the existing index \
-             first"
-        );
+        duplicate(format!(
+            "pinecone.create_index: {display} is already managed with engine '{current}'"
+        ))
+        .hint(format!(
+            "SELECT pinecone.set_engine('{display}', '{engine}') to switch, or DROP INDEX the \
+             existing index first"
+        ))
+        .raise();
     }
 
     let column_type = catalog::column_type(relid, col).unwrap_or_else(|| {
-        error!("pinecone.create_index: column \"{col}\" not found on {display}")
+        SqlError::new(
+            PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
+            format!("pinecone.create_index: column \"{col}\" not found on {display}"),
+        )
+        .raise()
     });
     if column_type != "vector" {
-        error!(
-            "pinecone.create_index: column \"{col}\" of {display} has type {column_type}, not vector"
-        );
+        SqlError::new(
+            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+            format!(
+                "pinecone.create_index: column \"{col}\" of {display} has type {column_type}, not vector"
+            ),
+        )
+        .hint("pass a vector(n) column")
+        .raise();
     }
 
     let schema = tbl.namespace().to_string();
@@ -1324,12 +1383,17 @@ pub(crate) fn create_index(
     match engine {
         "pgvector" => {
             let ns = catalog::pgvector_namespace().unwrap_or_else(|e| {
-                error!("pinecone.create_index: engine 'pgvector' requires pgvector — {e}")
+                wrong_state(format!(
+                    "pinecone.create_index: engine 'pgvector' requires pgvector: {e}"
+                ))
+                .hint("CREATE EXTENSION vector")
+                .raise()
             });
             let opclass_ident = pgrx::spi::quote_qualified_identifier(ns.as_str(), opclass);
             Spi::run(&format!(
                 "CREATE INDEX {name_ident} ON {table_ident} USING hnsw ({col_ident} {opclass_ident})"
             ))
+            // internal
             .unwrap_or_else(|e| error!("pinecone.create_index: {e}"));
         }
         "native" => {
@@ -1337,19 +1401,22 @@ pub(crate) fn create_index(
                 "CREATE INDEX {name_ident} ON {table_ident} USING pinecone \
                  ({col_ident} {opclass}{filter_key}) WITH (mode = 'local')"
             ))
+            // internal
             .unwrap_or_else(|e| error!("pinecone.create_index: {e}"));
         }
         "remote" => {
             if !secret::has_stored_api_key() {
-                error!(
-                    "pinecone.create_index: engine 'remote' needs a stored API key — run \
-                     pinecone.set_api_key(...) first"
-                );
+                no_credentials("pinecone.create_index: engine 'remote' needs a stored API key")
+                    .hint(format!(
+                        "SELECT pinecone.set_api_key('<your key>'); {DOCTOR_HINT}"
+                    ))
+                    .raise();
             }
             Spi::run(&format!(
                 "CREATE INDEX {name_ident} ON {table_ident} USING pinecone \
                  ({col_ident} {opclass}{filter_key}) WITH (mode = 'remote')"
             ))
+            // internal
             .unwrap_or_else(|e| error!("pinecone.create_index: {e}"));
             if let Some(spec) = &partition {
                 declare_partition(relid, spec);
@@ -1376,6 +1443,7 @@ pub(crate) fn create_index(
 /// Stores the partition of the registry row `ambuild` just made for `relid`.
 fn declare_partition(relid: pg_sys::Oid, spec: &PartitionSpec) {
     if registry::lookup(relid).is_none() {
+        // internal
         error!(
             "pinecone.create_index: CREATE INDEX left no pinecone.tables row for relid {relid:?} \
              — should be unreachable"
@@ -1405,10 +1473,11 @@ fn attach_remote(
     filter_column: Option<&str>,
 ) {
     if !secret::has_stored_api_key() {
-        error!(
-            "pinecone.create_index: attaching an existing index needs a stored API key — run \
-             pinecone.set_api_key(...) first"
-        );
+        no_credentials("pinecone.create_index: attaching an existing index needs a stored API key")
+            .hint(format!(
+                "SELECT pinecone.set_api_key('<your key>'); {DOCTOR_HINT}"
+            ))
+            .raise();
     }
     let namespace = pinecone_namespace
         .map(str::to_string)
@@ -1423,10 +1492,12 @@ fn attach_remote(
             &owner,
         );
         let owner_display = catalog::display_name_of(owner.relid);
-        error!(
+        duplicate(format!(
             "pinecone.create_index: index '{pinecone_index}' namespace '{namespace}' is already \
-             owned by {owner_display} — pass a different pinecone_namespace"
-        );
+             owned by {owner_display}"
+        ))
+        .hint("pass a different pinecone_namespace")
+        .raise();
     }
 
     let id_column = am::single_primary_key_column(relid, display);
@@ -1585,6 +1656,7 @@ pub(crate) fn set_engine(
     validate_engine(engine, "pinecone.set_engine");
     let heap_relid = if target.is_index() {
         catalog::index_heap_relid(target.oid())
+            // internal
             .unwrap_or_else(|| error!("pinecone.set_engine: could not resolve the indexed table"))
     } else {
         target.oid()
@@ -1597,10 +1669,11 @@ pub(crate) fn set_engine(
     require_table_owner(heap_relid, &display, "pinecone.set_engine");
 
     let Some(current) = current_engine(heap_relid) else {
-        error!(
-            "pinecone.set_engine: {display} has no engine-surface-managed index yet — run \
-             pinecone.create_index(...) first"
-        );
+        wrong_state(format!(
+            "pinecone.set_engine: {display} has no engine-surface-managed index yet"
+        ))
+        .hint("SELECT pinecone.create_index(...) first")
+        .raise();
     };
     if current == engine {
         if partition_column.is_some() {
@@ -1620,10 +1693,12 @@ pub(crate) fn set_engine(
         );
     }
     if pinecone_index.is_some() && (current, engine) != ("native", "remote") {
-        error!(
+        invalid(format!(
             "pinecone.set_engine: pinecone_index only applies to a 'native' -> 'remote' \
              transition, got '{current}' -> '{engine}'"
-        );
+        ))
+        .hint("drop pinecone_index, or switch from 'native' to 'remote'")
+        .raise();
     }
 
     match (current, engine) {
@@ -1654,15 +1729,23 @@ pub(crate) fn set_engine(
             drop(target);
             pgvector_to_native(heap_relid, &display);
         }
-        ("pgvector", "remote") | ("remote", "pgvector") => error!(
+        ("pgvector", "remote") | ("remote", "pgvector") => unsupported(format!(
             "pinecone.set_engine: switching {display} from '{current}' to '{engine}' is not \
-             supported yet — set_engine('{display}', 'native') first"
-        ),
-        _ => error!(
+             supported yet"
+        ))
+        .hint(format!(
+            "SELECT pinecone.set_engine('{display}', 'native') first"
+        ))
+        .raise(),
+        _ => unsupported(format!(
             "pinecone.set_engine: switching {display} from '{current}' to '{engine}' is not \
-             supported yet — DROP INDEX the native index, then pinecone.create_index(.., engine \
-             => '{engine}')"
-        ),
+             supported yet"
+        ))
+        .hint(format!(
+            "DROP INDEX the native index, then SELECT pinecone.create_index('{display}', ..., \
+             engine => '{engine}')"
+        ))
+        .raise(),
     }
 }
 
@@ -1682,40 +1765,55 @@ fn pgvector_to_native(heap_relid: pg_sys::Oid, display: &str) {
     let Some(row) =
         registry::lookup(heap_relid).filter(|r| r.engine.as_deref() == Some("pgvector"))
     else {
-        error!("pinecone.set_engine: {display} changed meanwhile — run it again");
+        wrong_state(format!("pinecone.set_engine: {display} changed meanwhile"))
+            .hint("run it again")
+            .raise();
     };
     if row.synced_by != "engine" || row.mode != "local" || row.index_name.is_some() {
-        error!(
+        wrong_state(format!(
             "pinecone.set_engine: {display} is also registered by pinecone.track or promote \
-             (synced_by '{}', mode '{}') — demote and untrack it, DROP INDEX the hnsw index, then \
-             pinecone.create_index(..)",
+             (synced_by '{}', mode '{}')",
             row.synced_by, row.mode
-        );
+        ))
+        .hint(format!(
+            "demote and untrack it, DROP INDEX the hnsw index, then \
+             SELECT pinecone.create_index('{display}', ...)"
+        ))
+        .raise();
     }
     if catalog::relkind(heap_relid) == Some('p') {
-        error!(
+        unsupported(format!(
             "pinecone.set_engine: {display} is partitioned — moving its hnsw index is not supported"
-        );
+        ))
+        .hint("create the index on each leaf partition")
+        .raise();
     }
     if catalog::column_type(heap_relid, &row.vector_column).is_none() {
-        error!(
-            "pinecone.set_engine: column \"{}\" not found on {display}",
-            row.vector_column
-        );
+        SqlError::new(
+            PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
+            format!(
+                "pinecone.set_engine: column \"{}\" not found on {display}",
+                row.vector_column
+            ),
+        )
+        .raise();
     }
     let (schema, table) = catalog::resolve_table_name(heap_relid)
+        // internal
         .unwrap_or_else(|| error!("pinecone.set_engine: could not resolve {display}"));
     let hnsw = catalog::hnsw_index_names(heap_relid, &row.vector_column);
     if hnsw.len() > 1 {
-        error!(
-            "pinecone.set_engine: {display} has {} hnsw indexes on \"{}\" ({}) — drop all but one \
-             first",
+        invalid(format!(
+            "pinecone.set_engine: {display} has {} hnsw indexes on \"{}\" ({})",
             hnsw.len(),
             row.vector_column,
             hnsw.join(", ")
-        );
+        ))
+        .hint("drop all but one first")
+        .raise();
     }
     let opclass = opclass_for_metric(&row.metric, "pinecone.set_engine");
+    // internal
     let run = |sql: String| Spi::run(&sql).unwrap_or_else(|e| error!("pinecone.set_engine: {e}"));
     run(format!(
         "CREATE INDEX ON {} USING pinecone ({} {opclass}) WITH (mode = 'local')",

@@ -105,6 +105,7 @@ impl Mode {
 
     fn from_u8(v: u8) -> Self {
         Self::try_from_u8(v)
+            // internal
             .unwrap_or_else(|| error!("pg_pinecone: corrupt metapage — unknown mode code {v}"))
     }
 
@@ -140,6 +141,7 @@ impl FilterKind {
             2 => FilterKind::Int4,
             3 => FilterKind::Int8,
             4 => FilterKind::Text,
+            // internal
             other => error!("pg_pinecone: corrupt metapage — unknown filter kind {other}"),
         }
     }
@@ -180,6 +182,7 @@ impl FilterKind {
         unsafe {
             match self {
                 FilterKind::None => {
+                    // internal
                     error!(
                         "pg_pinecone: filter value requested with no filter column — unreachable"
                     )
@@ -204,6 +207,7 @@ impl FilterKind {
         unsafe {
             match self {
                 FilterKind::None => {
+                    // internal
                     error!(
                         "pg_pinecone: filter value requested with no filter column — unreachable"
                     )
@@ -949,10 +953,14 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
             }
             other => {
                 pg_sys::UnlockReleaseBuffer(buffer);
-                error!(
-                    "pg_pinecone: index metapage has unknown version {other} — this index was built \
-                     by an incompatible pg_pinecone version; REINDEX it"
-                );
+                crate::backend::wrong_state(format!(
+                    "pg_pinecone: index metapage has unknown version {other}"
+                ))
+                .hint(format!(
+                    "this index was built by an incompatible pg_pinecone version; {}",
+                    crate::backend::reindex_hint(index)
+                ))
+                .raise();
             }
         };
         pg_sys::UnlockReleaseBuffer(buffer);
@@ -976,7 +984,7 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
         // a format-3 native index, by the codec this build writes — a
         // value outside these was never legitimately written by this build,
         // regardless of version.
-        validate_untrusted_fields(&result);
+        validate_untrusted_fields(index, &result);
 
         // `rd_indexcxt`: the index relcache entry's own long-lived context,
         // specifically earmarked for exactly this kind of AM-private
@@ -1006,9 +1014,9 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
 /// metapage, or any legitimately degenerate value) trivially pass every
 /// bound here, so this never rejects a genuinely-valid metapage of any
 /// version.
-fn validate_untrusted_fields(meta: &MetaPage) {
+fn validate_untrusted_fields(index: pg_sys::Relation, meta: &MetaPage) {
     if let Some(problem) = untrusted_field_problem(meta) {
-        error!("pg_pinecone: corrupt metapage — {problem}");
+        crate::backend::corrupt!(index, "pg_pinecone: corrupt metapage — {problem}");
     }
 }
 
@@ -1430,6 +1438,7 @@ pub(crate) unsafe fn flip_mode(index: pg_sys::Relation, new_mode: Mode) {
             }
             other => {
                 pg_sys::UnlockReleaseBuffer(buffer);
+                // internal
                 error!(
                     "pg_pinecone: cannot flip mode on metapage version {other} — should be unreachable"
                 );
@@ -1659,6 +1668,7 @@ pub(crate) unsafe fn bump_inserted_on_page(page: pg_sys::Page) -> u32 {
                 std::ptr::write_unaligned(contents as *mut MetaPageV3Raw, raw);
                 raw.inserted_since_build
             }
+            // internal
             other => error!(
                 "pg_pinecone: cannot bump insert counter on metapage version {other} — \
                  should be unreachable from local-mode aminsert"

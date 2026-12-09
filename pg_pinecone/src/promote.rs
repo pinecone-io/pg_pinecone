@@ -19,7 +19,10 @@ use serde_json::{Value, json};
 
 use crate::{
     am_filter, am_partition,
-    backend::{self, require_text},
+    backend::{
+        self, SqlError, duplicate, invalid, no_credentials, no_privilege, require_text, undefined,
+        wrong_state,
+    },
     catalog, docs_registry,
     filter::ColKind,
     local::metapage::FilterKind,
@@ -116,10 +119,12 @@ pub(crate) fn promote(
     if let Some(owner) = registry::claim_owner(&index_name, claim, relid) {
         partition_registry::refuse_family_clash("pinecone.promote", &index_name, claim, &owner);
         let owner_display = catalog::display_name_of(owner.relid);
-        error!(
+        duplicate(format!(
             "pinecone.promote: index '{index_name}' namespace '{namespace}' is already owned by \
-             {owner_display} — pass a different index_name/namespace"
-        );
+             {owner_display}"
+        ))
+        .hint("pass a different index_name or namespace")
+        .raise();
     }
 
     registry::set_partition(relid, partition.as_ref());
@@ -140,10 +145,13 @@ pub(crate) fn promote(
     // resolved its own credentials: it always asks whether a key is stored,
     // never merely whether the current session can authenticate.
     if !secret::has_stored_api_key() {
-        error!(
-            "pinecone.promote: writers' sync triggers need pinecone.set_api_key(...) — a \
-             session-only key would break other sessions' writes"
-        );
+        no_credentials("pinecone.promote: writers' sync triggers need pinecone.set_api_key(...)")
+            .hint(format!(
+                "SELECT pinecone.set_api_key('<your key>'): a session-only key would break other \
+                 sessions' writes; {}",
+                backend::DOCTOR_HINT
+            ))
+            .raise();
     }
 
     let read_capacity = create_or_adopt_index(
@@ -256,9 +264,11 @@ fn delete_all_in(client: &Client, index_name: &str, namespace: &str) {
 fn resolve_sync_mode(explicit: Option<&str>, row: &RegistryRow) -> String {
     if let Some(mode) = explicit {
         if mode != "async" && mode != "sync" {
-            error!(
-                "pinecone.promote: sync_mode '{mode}' is not supported — must be 'async' or 'sync'"
-            );
+            invalid(format!(
+                "pinecone.promote: sync_mode '{mode}' is not supported"
+            ))
+            .hint("pass sync_mode => 'async' or 'sync'")
+            .raise();
         }
         return mode.to_string();
     }
@@ -321,11 +331,11 @@ pub(crate) fn demote(tbl: PgRelation, drop_remote_index: bool) {
             .as_deref()
             .expect("pinecone.demote: remote row always has index_name");
         if registry::other_row_uses_index(index_name, relid) {
-            error!(
-                "pinecone.demote: index '{index_name}' is also used by another tracked table — \
-                 demote that table first (or drop the index manually) rather than \
-                 drop_remote_index => true"
-            );
+            wrong_state(format!(
+                "pinecone.demote: index '{index_name}' is also used by another tracked table"
+            ))
+            .hint("demote that table first, or drop the index in Pinecone, rather than drop_remote_index => true")
+            .raise();
         }
         drop_triggers(&tbl);
         backend::client_for_effective_key()
@@ -430,7 +440,9 @@ fn require_table_owner(heap_relid: pg_sys::Oid, display: &str, func: &str) {
     let caller = unsafe { pg_sys::GetUserId() };
     let owns = unsafe { pg_sys::object_ownercheck(pg_sys::RelationRelationId, heap_relid, caller) };
     if !owns {
-        error!("{func}: must own {display} (or be superuser)");
+        no_privilege(format!("{func}: must own {display} (or be superuser)"))
+            .hint("run it as the table's owner or a superuser")
+            .raise();
     }
 }
 
@@ -443,19 +455,26 @@ fn require_table_owner(heap_relid: pg_sys::Oid, display: &str, func: &str) {
 pub(crate) fn remote_row(tbl: &PgRelation, func: &str) -> RegistryRow {
     let relid = tbl.oid();
     let display = catalog::display_name(tbl);
-    let row = registry::lookup(relid).unwrap_or_else(|| {
-        error!(
-            "{func}: {display} is not tracked — run pinecone.track(...) or pinecone.promote(...) first"
-        )
-    });
+    let row = registry::lookup(relid).unwrap_or_else(|| not_tracked(func, &display));
     registry::require_not_am(&row, func, &display);
     if row.mode != "remote" {
-        error!(
-            "{func}: {display} is not promoted (mode = '{}') — run pinecone.promote(...) first",
-            row.mode
-        );
+        not_promoted(func, &display, &row.mode);
     }
     row
+}
+
+fn not_tracked(func: &str, display: &str) -> ! {
+    undefined(format!("{func}: {display} is not tracked"))
+        .hint(format!("SELECT pinecone.promote('{display}', ...) first"))
+        .raise()
+}
+
+fn not_promoted(func: &str, display: &str, mode: &str) -> ! {
+    wrong_state(format!(
+        "{func}: {display} is not promoted (mode = '{mode}')"
+    ))
+    .hint(format!("SELECT pinecone.promote('{display}', ...) first"))
+    .raise()
 }
 
 /// Like [`remote_row`], but also accepts `mode = 'promoting'` —
@@ -469,17 +488,10 @@ pub(crate) fn remote_row(tbl: &PgRelation, func: &str) -> RegistryRow {
 fn demotable_row(tbl: &PgRelation, func: &str) -> RegistryRow {
     let relid = tbl.oid();
     let display = catalog::display_name(tbl);
-    let row = registry::lookup(relid).unwrap_or_else(|| {
-        error!(
-            "{func}: {display} is not tracked — run pinecone.track(...) or pinecone.promote(...) first"
-        )
-    });
+    let row = registry::lookup(relid).unwrap_or_else(|| not_tracked(func, &display));
     registry::require_not_am(&row, func, &display);
     if row.mode != "remote" && row.mode != "promoting" {
-        error!(
-            "{func}: {display} is not promoted (mode = '{}') — run pinecone.promote(...) first",
-            row.mode
-        );
+        not_promoted(func, &display, &row.mode);
     }
     row
 }
@@ -515,7 +527,7 @@ fn delete_all_and_backfill(
 fn wait_ready_timeout_message(index_name: &str) -> String {
     format!(
         "pinecone.promote: index '{index_name}' did not become ready within the {}s readiness \
-         deadline — check the index status in the Pinecone console and retry",
+         deadline",
         WAIT_READY_DEADLINE.as_secs()
     )
 }
@@ -571,12 +583,17 @@ pub(crate) fn create_or_adopt_index(
                 || info.metric != mapped_metric
                 || info.vector_type != "dense"
             {
-                error!(
-                    "pg_pinecone: existing index '{index_name}' has dimension={}, metric={}, \
-                     vector_type={} but {display} needs dimension={dimension}, \
-                     metric={mapped_metric}, vector_type=dense",
-                    info.dimension, info.metric, info.vector_type
-                );
+                SqlError::new(
+                    PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+                    format!(
+                        "pg_pinecone: existing index '{index_name}' has dimension={}, metric={}, \
+                         vector_type={} but {display} needs dimension={dimension}, \
+                         metric={mapped_metric}, vector_type=dense",
+                        info.dimension, info.metric, info.vector_type
+                    ),
+                )
+                .hint("pass a different index_name, or fix the column/opclass")
+                .raise();
             }
             info.read_capacity.as_ref().map(format_read_capacity)
         }
@@ -608,18 +625,22 @@ pub(crate) fn attach_index(
         .describe_index(pinecone_index)
         .unwrap_or_else(|e| backend::raise(e));
     if info.dimension != dimension || info.metric != mapped_metric || info.vector_type != "dense" {
-        ereport!(
-            ERROR,
-            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+        SqlError::new(
+            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
             format!(
                 "pg_pinecone: index '{pinecone_index}' does not match {display}'s column/opclass"
             ),
-            format!(
-                "index '{pinecone_index}': dimension={}, metric={}, vector_type={}; {display} \
-                 needs: dimension={dimension}, metric={mapped_metric}, vector_type=dense",
-                info.dimension, info.metric, info.vector_type
-            )
-        );
+        )
+        .detail(format!(
+            "index '{pinecone_index}': dimension={}, metric={}, vector_type={}; {display} \
+             needs: dimension={dimension}, metric={mapped_metric}, vector_type=dense",
+            info.dimension, info.metric, info.vector_type
+        ))
+        .hint(format!(
+            "attach an index with dimension={dimension}, metric={mapped_metric}, \
+             vector_type=dense, or pass a different pinecone_index"
+        ))
+        .raise();
     }
 
     if !attach_unchecked {
@@ -635,17 +656,16 @@ pub(crate) fn attach_index(
             let metadata = filter_column.map_or_else(String::new, |column| {
                 format!(" (and that every vector carries {{\"{column}\": <value>}} metadata)")
             });
-            backend::error_with_hint(
-                format!(
-                    "pg_pinecone: index '{pinecone_index}' namespace '{namespace}' does not look \
-                     like it holds {display}'s current rows"
-                ),
-                format!(
-                    "namespace '{namespace}' has {remote_count} vectors, {display} has \
-                     {local_row_count} live rows — pass attach_unchecked => true to skip this \
-                     check if you're sure they already match{metadata}"
-                ),
-            );
+            wrong_state(format!(
+                "pg_pinecone: index '{pinecone_index}' namespace '{namespace}' does not look \
+                 like it holds {display}'s current rows"
+            ))
+            .hint(format!(
+                "namespace '{namespace}' has {remote_count} vectors, {display} has \
+                 {local_row_count} live rows — pass attach_unchecked => true to skip this \
+                 check if you're sure they already match{metadata}"
+            ))
+            .raise();
         }
     }
     if let Some(column) = filter_column {
@@ -683,7 +703,9 @@ pub(crate) fn wait_ready(client: &Client, index_name: &str) {
     client
         .wait_index_ready(index_name, WAIT_READY_DEADLINE, WAIT_READY_POLL)
         .unwrap_or_else(|e| match e {
-            ClientError::Timeout { .. } => error!("{}", wait_ready_timeout_message(index_name)),
+            ClientError::Timeout { .. } => wrong_state(wait_ready_timeout_message(index_name))
+                .hint("check the index status in the Pinecone console and retry")
+                .raise(),
             other => backend::raise(other),
         });
 }
@@ -696,6 +718,7 @@ pub(crate) fn map_metric(metric: &str) -> &'static str {
         "cosine" => "cosine",
         "l2" => "euclidean",
         "ip" => "dotproduct",
+        // internal
         other => error!("pinecone.promote: table has unknown registry metric '{other}'"),
     }
 }
@@ -756,6 +779,7 @@ fn install_triggers(tbl: &PgRelation) {
              FOR EACH STATEMENT EXECUTE FUNCTION pinecone._sync_trigger()"
         ),
     ] {
+        // internal
         Spi::run(&stmt).unwrap_or_else(|e| error!("pinecone.promote: {e}"));
     }
 }
@@ -771,6 +795,7 @@ fn drop_triggers(tbl: &PgRelation) {
         "pg_pinecone_sync_trunc",
     ] {
         Spi::run(&format!("DROP TRIGGER {name} ON {table}"))
+            // internal
             .unwrap_or_else(|e| error!("pinecone.demote: {e}"));
     }
 }
@@ -897,6 +922,7 @@ pub(crate) fn try_backfill_chunk(
                     (chunk_rows(row.dimension) as i64).into(),
                 ],
             )
+            // internal
             .unwrap_or_else(|e| error!("pg_pinecone: backfill chunk read failed: {e}"));
 
         let mut batch: Vec<Vector> = Vec::new();
@@ -1127,6 +1153,7 @@ pub(crate) fn try_backfill_chunk_partitioned(
                     only.into(),
                 ],
             )
+            // internal
             .unwrap_or_else(|e| error!("pg_pinecone: backfill chunk read failed: {e}"));
 
         let mut runs: Vec<PartitionRun> = Vec::new();

@@ -54,6 +54,7 @@ impl Mode {
             0 => Mode::Auto,
             1 => Mode::Local,
             2 => Mode::Remote,
+            // internal
             other => error!("pg_pinecone: corrupt reloptions — unknown mode code {other}"),
         }
     }
@@ -293,6 +294,7 @@ pub(crate) fn init() {
 
         RELOPT_KIND
             .set(kind)
+            // internal
             .unwrap_or_else(|_| error!("pg_pinecone: local::options::init called more than once"));
     }
 
@@ -456,11 +458,15 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
         if validate && !result.is_null() {
             let raw = std::ptr::read_unaligned(result as *const PgPineconeOptionsRaw);
             if raw.k_bits % 8 != 0 {
-                error!(
-                    "pg_pinecone: k_bits ({}) must be a multiple of 8 (the reloption is ignored since \
-                     0.10, but a value that was never valid is still refused)",
+                crate::backend::invalid(format!(
+                    "pg_pinecone: k_bits ({}) must be a multiple of 8",
                     raw.k_bits
-                );
+                ))
+                .hint(
+                    "pass a multiple of 8, or omit k_bits (the reloption is ignored since 0.10, \
+                     but a value that was never valid is still refused)",
+                )
+                .raise();
             }
         }
         result

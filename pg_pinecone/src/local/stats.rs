@@ -234,7 +234,10 @@ pub(crate) unsafe fn read(index: pg_sys::Relation, block: pg_sys::BlockNumber) -
         pg_sys::UnlockReleaseBuffer(buffer);
         match parsed {
             Ok(stats) => stats,
-            Err(problem) => error!("pg_pinecone: corrupt stats page at block {block} — {problem}"),
+            Err(problem) => crate::backend::corrupt!(
+                index,
+                "pg_pinecone: corrupt stats page at block {block} — {problem}"
+            ),
         }
     }
 }

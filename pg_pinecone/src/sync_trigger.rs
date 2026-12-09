@@ -526,6 +526,7 @@ pub(crate) fn install_detached_id_guard(tbl: pgrx::PgRelation) {
         "CREATE OR REPLACE TRIGGER pg_pinecone_detached_id_guard BEFORE UPDATE ON {table} \
          FOR EACH ROW EXECUTE FUNCTION pinecone._detached_id_guard()"
     ))
+    // internal
     .unwrap_or_else(|e| error!("pinecone._install_detached_id_guard: {e}"));
 }
 
@@ -537,6 +538,7 @@ pub(crate) fn remove_detached_id_guard(tbl: pgrx::PgRelation) {
     Spi::run(&format!(
         "DROP TRIGGER IF EXISTS pg_pinecone_detached_id_guard ON {table}"
     ))
+    // internal
     .unwrap_or_else(|e| error!("pinecone._remove_detached_id_guard: {e}"));
 }
 
@@ -565,6 +567,7 @@ pub(crate) fn try_push_rows(
     gate: &mut Gate,
 ) -> Result<(), ClientError> {
     let Value::Array(items) = batch.0 else {
+        // internal
         error!("pinecone._push_rows: batch must be a JSON array");
     };
     if items.is_empty() {
@@ -782,6 +785,7 @@ pub(crate) fn try_update_metadata(
     client: &Client,
 ) -> Result<(), ClientError> {
     let Value::Array(items) = batch.0 else {
+        // internal
         error!("pg_pinecone: 'update' outbox row batch must be a JSON array");
     };
     if items.is_empty() {
@@ -856,6 +860,7 @@ pub(crate) fn try_reupsert_metadata(
     client: &Client,
 ) -> Result<(), ClientError> {
     let Value::Array(items) = batch.0 else {
+        // internal
         error!("pg_pinecone: 'reupsert' outbox row batch must be a JSON array");
     };
     if items.is_empty() {

@@ -33,34 +33,14 @@ const OUTAGE_HINT: &str = "transient — retry in a moment, or pass engine => 'l
 const UNTRACKED_HINT: &str = "pass engine => 'local' with field => '<column>' to search this \
      table with Postgres FTS, or use pinecone.search_doc_index(...) for an ad-hoc Pinecone index";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SearchError {
-    pub(crate) code: Code,
-    pub(crate) message: String,
-    pub(crate) hint: Option<String>,
-}
+pub(crate) type SearchError = backend::SqlError;
 
-impl SearchError {
-    pub(crate) fn new(code: Code, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: format!("{SEARCH}: {}", message.into()),
-            hint: None,
-        }
-    }
-
-    pub(crate) fn hint(mut self, hint: impl Into<String>) -> Self {
-        self.hint = Some(hint.into());
-        self
-    }
-
-    pub(crate) fn raise(self) -> ! {
-        backend::error_with_code(self.code, self.message, None, self.hint.as_deref())
-    }
+pub(crate) fn search_error(code: Code, message: impl Into<String>) -> SearchError {
+    SearchError::new(code, format!("{SEARCH}: {}", message.into()))
 }
 
 pub(crate) fn invalid(message: impl Into<String>) -> SearchError {
-    SearchError::new(Code::ERRCODE_INVALID_PARAMETER_VALUE, message)
+    search_error(Code::ERRCODE_INVALID_PARAMETER_VALUE, message)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +87,7 @@ fn check_k(k: i32) -> Result<u32, SearchError> {
 }
 
 fn null_error(what: impl std::fmt::Display) -> SearchError {
-    SearchError::new(
+    search_error(
         Code::ERRCODE_NULL_VALUE_NOT_ALLOWED,
         format!("{what} must not be NULL"),
     )
@@ -255,7 +235,7 @@ fn scoring_clause(declared: &Declared, args: &Args, query: &str) -> Result<Value
 /// `mode => 'embed'` on a table with no column tracked for hosted embedding (42704); the HINT
 /// shows how to declare one.
 fn no_embed_field(declared: &Declared) -> SearchError {
-    SearchError::new(
+    search_error(
         Code::ERRCODE_UNDEFINED_OBJECT,
         format!(
             "{} has no embedding model — mode => 'embed' needs a text column tracked with an embed option",
@@ -267,7 +247,7 @@ fn no_embed_field(declared: &Declared) -> SearchError {
 
 /// `field =>` named a column other than the one embedding is configured on (42703).
 fn not_embed_field(embed_field: &str, field: &str) -> SearchError {
-    SearchError::new(
+    search_error(
         Code::ERRCODE_UNDEFINED_COLUMN,
         format!("field \"{field}\" is not the embedding field — mode => 'embed' ranks on \"{embed_field}\""),
     )
@@ -293,7 +273,7 @@ fn check_field(declared: &Declared, field: &str) -> Result<(), SearchError> {
 
 /// `field` names no declared text column of `table` (42703); the HINT lists the declared ones.
 pub(crate) fn undeclared_field(table: &str, field: &str, declared: &[String]) -> SearchError {
-    SearchError::new(
+    search_error(
         Code::ERRCODE_UNDEFINED_COLUMN,
         format!("field \"{field}\" is not a declared text column of {table}"),
     )
@@ -348,7 +328,7 @@ fn check_vector<'a>(declared: &'a Declared, values: &[f32]) -> Result<&'a str, S
         ));
     };
     if i64::try_from(values.len()) != Ok(i64::from(*dimension)) {
-        return Err(SearchError::new(
+        return Err(search_error(
             Code::ERRCODE_DATA_EXCEPTION,
             format!(
                 "vector has {} dimensions — index \"{}\" expects {dimension}",
@@ -504,7 +484,7 @@ fn or_raise<T>(result: Result<T, SearchError>) -> T {
 }
 
 fn untracked(display: &str) -> ! {
-    SearchError::new(
+    search_error(
         Code::ERRCODE_UNDEFINED_OBJECT,
         format!("{display} is not tracked — run pinecone.track_docs first"),
     )
@@ -513,7 +493,7 @@ fn untracked(display: &str) -> ! {
 }
 
 fn unsupported(message: impl Into<String>) -> SearchError {
-    SearchError::new(Code::ERRCODE_FEATURE_NOT_SUPPORTED, message)
+    search_error(Code::ERRCODE_FEATURE_NOT_SUPPORTED, message)
 }
 
 /// Refuses what the local engine cannot do rather than search differently; returns the query.
@@ -632,29 +612,28 @@ fn explain(err: ClientError, mode: Mode) -> Result<SearchError, ClientError> {
         ClientError::Api { status, message } => {
             let text = format!("Pinecone returned {status}: {message}");
             match backend::classify_429(status, &message) {
-                Some(limit) => Ok(SearchError::new(limit.sqlstate(), text).hint(limit.hint())),
-                None if status >= 500 => {
-                    Ok(SearchError::new(Code::ERRCODE_IO_ERROR, text).hint(OUTAGE_HINT))
-                }
+                Some(limit) => Ok(search_error(limit.sqlstate(), text).hint(limit.hint())),
+                None if status >= 500 => Ok(search_error(Code::ERRCODE_SYSTEM_ERROR, text)
+                    .hint(format!("{OUTAGE_HINT}; {}", backend::DOCTOR_HINT))),
                 None => Err(ClientError::Api { status, message }),
             }
         }
-        ClientError::Timeout { ms } => Ok(SearchError::new(
-            Code::ERRCODE_IO_ERROR,
+        ClientError::Timeout { ms } => Ok(search_error(
+            Code::ERRCODE_CONNECTION_FAILURE,
             format!(
                 "request timed out after {ms}ms — raise pinecone.timeout_ms if the index is \
                  slow to respond"
             ),
         )
-        .hint(LOCAL_ENGINE_HINT)),
-        ClientError::Transport { url, reason } => Ok(SearchError::new(
-            Code::ERRCODE_IO_ERROR,
+        .hint(format!("{LOCAL_ENGINE_HINT}; {}", backend::DOCTOR_HINT))),
+        ClientError::Transport { url, reason } => Ok(search_error(
+            Code::ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION,
             format!(
                 "could not reach {url}: {reason} — check pinecone.control_plane_url and \
                  network connectivity"
             ),
         )
-        .hint(LOCAL_ENGINE_HINT)),
+        .hint(format!("{LOCAL_ENGINE_HINT}; {}", backend::DOCTOR_HINT))),
         other => Err(other),
     }
 }
@@ -737,7 +716,7 @@ pub(crate) fn type_name(oid: pg_sys::Oid) -> String {
 }
 
 fn unsupported_partition_type(oid: pg_sys::Oid) -> SearchError {
-    SearchError::new(
+    search_error(
         Code::ERRCODE_DATATYPE_MISMATCH,
         format!(
             "partition is of type {}, which no partition column holds",
@@ -849,7 +828,7 @@ fn search_namespace(
             NamespaceError::TooLong { .. } => Code::ERRCODE_PROGRAM_LIMIT_EXCEEDED,
             _ => Code::ERRCODE_INVALID_PARAMETER_VALUE,
         };
-        SearchError::new(
+        search_error(
             code,
             format!("the namespace of this partition is unusable: {error}"),
         )
@@ -1605,7 +1584,7 @@ mod tests {
     #[test]
     fn outages_are_io_errors_that_point_at_the_local_engine() {
         let server = explained(api(503, "unavailable"), Mode::Text);
-        assert_eq!(server.code, Code::ERRCODE_IO_ERROR);
+        assert_eq!(server.code, Code::ERRCODE_SYSTEM_ERROR);
         assert!(
             server
                 .message
@@ -1613,28 +1592,36 @@ mod tests {
         );
         let hint = server.hint.expect("a hint");
         assert!(
-            hint.contains("transient") && hint.contains("engine => 'local'"),
+            hint.contains("transient")
+                && hint.contains("engine => 'local'")
+                && hint.contains(backend::DOCTOR_HINT),
             "{hint}"
         );
 
         let timeout = explained(ClientError::Timeout { ms: 5000 }, Mode::Text);
-        assert_eq!(timeout.code, Code::ERRCODE_IO_ERROR);
+        assert_eq!(timeout.code, Code::ERRCODE_CONNECTION_FAILURE);
         assert!(timeout.message.contains("timed out after 5000ms"));
-        assert!(
-            timeout
-                .hint
-                .is_some_and(|hint| hint.contains("engine => 'local'"))
-        );
+        assert!(timeout.hint.is_some_and(
+            |hint| hint.contains("engine => 'local'") && hint.contains(backend::DOCTOR_HINT)
+        ));
         let transport = ClientError::Transport {
             url: "http://host".to_string(),
             reason: "refused".to_string(),
         };
         let unreachable = explained(transport, Mode::Text);
-        assert_eq!(unreachable.code, Code::ERRCODE_IO_ERROR);
+        assert_eq!(
+            unreachable.code,
+            Code::ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION
+        );
         assert!(
             unreachable
                 .message
                 .contains("could not reach http://host: refused")
+        );
+        assert!(
+            unreachable
+                .hint
+                .is_some_and(|hint| hint.contains(backend::DOCTOR_HINT))
         );
     }
 

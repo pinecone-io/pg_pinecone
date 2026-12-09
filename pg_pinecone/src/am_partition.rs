@@ -129,6 +129,7 @@ impl WriterCache {
     pub(crate) fn metadata(&self, relid: pg_sys::Oid, key: Option<&EqKey>) -> Option<Value> {
         let key = key?;
         let name = self.filter_key.as_deref().unwrap_or_else(|| {
+            // internal
             error!(
                 "pg_pinecone: a filtered index of relid {relid:?} has no filter column in \
                  pinecone.tables — should be unreachable"

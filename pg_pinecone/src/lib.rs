@@ -580,17 +580,24 @@ mod pinecone {
         // never an arbitrary relation this caller may have no read access to
         // at all.
         if !crate::maintain::is_pg_pinecone_am_index(&index) {
-            error!(
-                "pg_pinecone: _debug_local_list_pages: \"{}\" is not a pg_pinecone access-method index",
-                index.name()
-            );
+            backend::SqlError::new(
+                PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
+                format!(
+                    "pg_pinecone: _debug_local_list_pages: \"{}\" is not a pg_pinecone access-method index",
+                    index.name()
+                ),
+            )
+            .hint("CREATE INDEX ... USING pinecone first")
+            .raise();
         }
         let rel = index.as_ptr();
         let meta = crate::local::metapage::read(rel);
         if meta.mode != crate::local::metapage::Mode::Local {
-            error!(
-                "pg_pinecone: _debug_local_list_pages only applies to a local-mode pg_pinecone index"
-            );
+            backend::wrong_state(
+                "pg_pinecone: _debug_local_list_pages only applies to a local-mode pg_pinecone index",
+            )
+            .hint("use a native (engine => 'native') index")
+            .raise();
         }
         if meta.needs_reindex() {
             unsafe { crate::local::metapage::refuse_old_format(rel, meta.stored()) };
@@ -1802,20 +1809,6 @@ mod tests {
         }
     }
 
-    /// Like [`error_message`], plus the DETAIL line (dimension/metric/
-    /// vector_type mismatch guard).
-    fn error_message_and_detail(caught: CaughtError) -> (String, Option<String>) {
-        match caught {
-            CaughtError::PostgresError(e) | CaughtError::ErrorReport(e) => {
-                (e.message().to_string(), e.detail().map(str::to_string))
-            }
-            CaughtError::RustPanic { ereport, .. } => (
-                ereport.message().to_string(),
-                ereport.detail().map(str::to_string),
-            ),
-        }
-    }
-
     /// Like [`error_message`], plus the HINT line (vector-count
     /// mismatch guard).
     fn error_message_and_hint(caught: CaughtError) -> (String, Option<String>) {
@@ -2133,33 +2126,17 @@ mod tests {
              VALUES (true, 'k', 'http://example.com')",
         )
         .expect("insert a pre-upgrade row");
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
-            Spi::run("SELECT pinecone.embed('hello')")
-                .expect("statement should raise a Postgres ERROR, not an SpiError");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-        let message = outcome.expect_err("cleartext stored URL must be refused");
-        assert!(
-            message.contains("insecure connection"),
-            "message = {message}"
-        );
-        assert!(message.contains("set_api_key"), "message = {message}");
+        let error = fts_sql_error("SELECT pinecone.embed('hello')");
+        fts_assert_error(&error, "22023", &["insecure connection"]);
+        fts_assert_hint(&error, "set_api_key");
+        fts_assert_hint(&error, "pinecone.doctor()");
     }
 
     #[pg_test]
     fn embed_unset_api_key() {
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
-            Spi::run("SELECT pinecone.embed('hello')")
-                .expect("statement should raise a Postgres ERROR, not an SpiError");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-
-        let message = outcome.expect_err("expected an error for an unset api key");
-        assert!(message.contains("pinecone.api_key"), "message = {message}");
+        let error = fts_sql_error("SELECT pinecone.embed('hello')");
+        assert_eq!(error.sqlstate, "28000", "{error:?}");
+        fts_assert_hint(&error, "pinecone.api_key");
     }
 
     #[pg_test]
@@ -2269,16 +2246,9 @@ mod tests {
 
     #[pg_test]
     fn embed_batch_unset_api_key() {
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
-            Spi::run("SELECT * FROM pinecone.embed_batch(ARRAY['a']::text[])")
-                .expect("statement should raise a Postgres ERROR, not an SpiError");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-
-        let message = outcome.expect_err("expected an error for an unset api key");
-        assert!(message.contains("pinecone.api_key"), "message = {message}");
+        let error = fts_sql_error("SELECT * FROM pinecone.embed_batch(ARRAY['a']::text[])");
+        assert_eq!(error.sqlstate, "28000", "{error:?}");
+        fts_assert_hint(&error, "pinecone.api_key");
     }
 
     #[pg_test]
@@ -2407,16 +2377,9 @@ mod tests {
 
     #[pg_test]
     fn rerank_unset_api_key() {
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
-            Spi::run("SELECT * FROM pinecone.rerank('q', ARRAY['a'])")
-                .expect("statement should raise a Postgres ERROR, not an SpiError");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-
-        let message = outcome.expect_err("expected an error for an unset api key");
-        assert!(message.contains("pinecone.api_key"), "message = {message}");
+        let error = fts_sql_error("SELECT * FROM pinecone.rerank('q', ARRAY['a'])");
+        assert_eq!(error.sqlstate, "28000", "{error:?}");
+        fts_assert_hint(&error, "pinecone.api_key");
     }
 
     #[pg_test]
@@ -2881,16 +2844,9 @@ mod tests {
         Spi::run("CREATE TABLE track_bare_vector (id bigint PRIMARY KEY, embedding vector)")
             .expect("create table");
 
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
-            Spi::run("SELECT pinecone.track('track_bare_vector')")
-                .expect("statement should raise a Postgres ERROR, not an SpiError");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-
-        let message = outcome.expect_err("expected an error for an undeclared vector dimension");
-        assert!(message.contains("vector(n)"), "message = {message}");
+        let error = fts_sql_error("SELECT pinecone.track('track_bare_vector')");
+        fts_assert_error(&error, "42P16", &["undeclared vector dimension"]);
+        fts_assert_hint(&error, "vector(n)");
     }
 
     #[pg_test]
@@ -3088,16 +3044,9 @@ mod tests {
 
         Spi::run("SELECT pinecone.promote('untrack_remote')").expect("promote");
 
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
-            Spi::run("SELECT pinecone.untrack('untrack_remote')")
-                .expect("statement should raise a Postgres ERROR, not an SpiError");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-
-        let message = outcome.expect_err("expected an error for untracking a remote table");
-        assert!(message.contains("pinecone.demote"), "message = {message}");
+        let error = fts_sql_error("SELECT pinecone.untrack('untrack_remote')");
+        assert_eq!(error.sqlstate, "55000", "{error:?}");
+        fts_assert_hint(&error, "pinecone.demote");
     }
 
     #[pg_test]
@@ -4341,27 +4290,22 @@ mod tests {
         .expect("grant registry crud");
 
         Spi::run(&format!("SET ROLE {role}")).expect("SET ROLE");
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
+        let outcome: Result<(), FtsError> = PgTryBuilder::new(|| {
             Spi::run("SELECT pinecone.promote('promote_perm_denied')")
                 .expect("statement should raise a Postgres ERROR, not an SpiError");
             Ok(())
         })
-        .catch_others(|caught| Err(error_message(caught)))
+        .catch_others(|caught| Err(fts_caught(caught)))
         .execute();
         Spi::run("RESET ROLE").expect("RESET ROLE");
 
         Spi::run(&format!("DROP OWNED BY {role}")).expect("drop owned by role");
         Spi::run(&format!("DROP ROLE {role}")).expect("drop role");
 
-        let message = outcome.expect_err("expected an error for a role without secret access");
-        assert!(
-            message.contains("SET pinecone.api_key"),
-            "message = {message}"
-        );
-        assert!(
-            message.contains("GRANT SELECT ON pinecone.secret"),
-            "message = {message}"
-        );
+        let error = outcome.expect_err("expected an error for a role without secret access");
+        assert_eq!(error.sqlstate, "28000", "{error:?}");
+        fts_assert_hint(&error, "SET pinecone.api_key");
+        fts_assert_hint(&error, "GRANT SELECT ON pinecone.secret");
     }
 
     /// SECURITY regression (0.2 review, HIGH): a role with registry
@@ -4431,23 +4375,10 @@ mod tests {
         // No pinecone.set_api_key call at all, and the running test role
         // (superuser) already has implicit SELECT on pinecone.secret, so the
         // only way resolution can fail is the row count itself.
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
-            Spi::run("SELECT pinecone.promote('promote_empty_secret')")
-                .expect("statement should raise a Postgres ERROR, not an SpiError");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-
-        let message = outcome.expect_err("expected an error for an empty secret with no GUC key");
-        assert!(
-            message.contains("SET pinecone.api_key"),
-            "message = {message}"
-        );
-        assert!(
-            message.contains("pinecone.set_api_key"),
-            "message = {message}"
-        );
+        let error = fts_sql_error("SELECT pinecone.promote('promote_empty_secret')");
+        assert_eq!(error.sqlstate, "28000", "{error:?}");
+        fts_assert_hint(&error, "SET pinecone.api_key");
+        fts_assert_hint(&error, "pinecone.set_api_key");
     }
 
     /// Regression test: `pinecone.promote` must require a *stored* key
@@ -8797,17 +8728,21 @@ mod tests {
         Spi::run("CREATE TABLE promote_bad_sync_mode (id bigint PRIMARY KEY, embedding vector(2))")
             .expect("create table");
 
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
+        let outcome: Result<(), (String, Option<String>)> = PgTryBuilder::new(|| {
             Spi::run("SELECT pinecone.promote('promote_bad_sync_mode', sync_mode => 'whenever')")
                 .expect("statement should raise a Postgres ERROR, not an SpiError");
             Ok(())
         })
-        .catch_others(|caught| Err(error_message(caught)))
+        .catch_others(|caught| Err(error_message_and_hint(caught)))
         .execute();
 
-        let message = outcome.expect_err("invalid sync_mode must error");
-        assert!(message.contains("async"), "message = {message}");
-        assert!(message.contains("sync"), "message = {message}");
+        let (message, hint) = outcome.expect_err("invalid sync_mode must error");
+        assert!(message.contains("whenever"), "message = {message}");
+        let hint = hint.unwrap_or_default();
+        assert!(
+            hint.contains("'async'") && hint.contains("'sync'"),
+            "hint = {hint}"
+        );
     }
 
     /// `pinecone.sync_mode`'s current value is the default for a genuinely
@@ -9071,19 +9006,12 @@ mod tests {
     /// Runs `pinecone.topk` on `table` expecting a Postgres `ERROR`, returning
     /// its message. `query_literal` is a raw `ARRAY[...]::real[]` SQL
     /// fragment (not a bound parameter — these tests only need fixed values).
-    fn expect_topk_error(table: &str, query_literal: &str, filter_json: &str) -> String {
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
-            Spi::run(&format!(
-                "SELECT * FROM pinecone.topk({}, {query_literal}, 5, {}::jsonb)",
-                quote_literal(table),
-                quote_literal(filter_json)
-            ))
-            .expect("statement should raise a Postgres ERROR, not an SpiError");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-        outcome.expect_err("expected pinecone.topk to raise an error")
+    fn expect_topk_error(table: &str, query_literal: &str, filter_json: &str) -> FtsError {
+        fts_sql_error(&format!(
+            "SELECT * FROM pinecone.topk({}, {query_literal}, 5, {}::jsonb)",
+            quote_literal(table),
+            quote_literal(filter_json)
+        ))
     }
 
     fn parity_query_array_literal() -> String {
@@ -9329,12 +9257,9 @@ mod tests {
             "local filter on a column outside metadata_columns should still work"
         );
 
-        let message = expect_topk_error(remote_table, &query_literal, r#"{"views": {"$gte": 10}}"#);
-        assert!(message.contains("views"), "message = {message}");
-        assert!(
-            message.contains("add it to metadata_columns and re-promote"),
-            "message = {message}"
-        );
+        let error = expect_topk_error(remote_table, &query_literal, r#"{"views": {"$gte": 10}}"#);
+        fts_assert_error(&error, "22023", &["views"]);
+        fts_assert_hint(&error, "add the column to metadata_columns and re-promote");
     }
 
     /// (d): an unsupported filter operator errors identically in both modes.
@@ -9379,9 +9304,8 @@ mod tests {
         let local_message = expect_topk_error(local_table, &query_literal, bad_filter);
         let remote_message = expect_topk_error(remote_table, &query_literal, bad_filter);
 
-        for message in [&local_message, &remote_message] {
-            assert!(message.contains("unknown operator"), "message = {message}");
-            assert!(message.contains("$bogus"), "message = {message}");
+        for error in [&local_message, &remote_message] {
+            fts_assert_error(error, "22023", &["unknown operator", "$bogus"]);
         }
     }
 
@@ -9485,15 +9409,16 @@ mod tests {
         assert_eq!(rows.len(), 1, "rows = {rows:?}");
 
         // Filtered remote topk referencing the dropped column: a clear error, not a panic.
-        let message = expect_topk_error(
+        let error = expect_topk_error(
             "topk_dropped_meta",
             "ARRAY[1.0, 0.0]::real[]",
             r#"{"category": {"$eq": "x"}}"#,
         );
-        assert!(message.contains("category"), "message = {message}");
+        fts_assert_error(&error, "22023", &["category"]);
+        let hint = error.hint.as_deref().unwrap_or_default();
         assert!(
-            message.contains("re-track") || message.contains("re-promote"),
-            "message = {message}"
+            hint.contains("re-track") || hint.contains("re-promote"),
+            "hint = {hint}"
         );
     }
 
@@ -12498,7 +12423,7 @@ mod tests {
                 "transient",
             ),
             (429, documented_rate, "58030", "transient"),
-            (503, "service unavailable", "58030", "transient"),
+            (503, "service unavailable", "58000", "transient"),
         ];
         for (status, message, sqlstate, hint) in cases {
             env.docs.heal_all();
@@ -12872,7 +12797,7 @@ mod tests {
     }
 
     /// The HINT of a rejected search names the transport-level way out for 5xx, and a
-    /// timeout or an unreachable host gets the same SQLSTATE and way out.
+    /// timeout or an unreachable host gets the same way out.
     #[pg_test]
     fn search_docs_table_outages_point_at_the_local_engine() {
         let env = FtsEnv::tracked("fts_x_outage");
@@ -12883,14 +12808,14 @@ mod tests {
             fts_search_args(&env.table, "q", "")
         );
         let error = fts_sql_error(&sql);
-        fts_assert_error(&error, "58030", &["503", "service unavailable"]);
+        fts_assert_error(&error, "58000", &["503", "service unavailable"]);
         fts_assert_hint(&error, "engine => 'local'");
         env.docs.heal_all();
 
         let url = "http://127.0.0.1:1";
         fts_run(&format!("SET pinecone.control_plane_url = '{url}'"));
         let error = fts_sql_error(&sql);
-        fts_assert_error(&error, "58030", &["could not reach"]);
+        fts_assert_error(&error, "08001", &["could not reach"]);
         fts_assert_hint(&error, "engine => 'local'");
     }
 
@@ -19108,7 +19033,7 @@ mod tests {
         // own name resolution, not on anything this fix governs.
         let message = outcome.expect_err("expected a one-index-per-table error");
         assert!(
-            message.contains("only one pg_pinecone access-method index per table"),
+            message.contains("already has a pg_pinecone access-method index"),
             "message = {message}"
         );
     }
@@ -20359,15 +20284,15 @@ mod tests {
         std::mem::forget(backend);
     }
 
-    fn expect_am_managed_error(result: Result<(), String>, func: &str) {
-        let message = result.expect_err(&format!("{func} must error on a synced_by='am' row"));
+    fn expect_am_managed_error(error: &FtsError, func: &str) {
+        fts_assert_error(error, "55000", &["managed by the pg_pinecone index"]);
         assert!(
-            message.contains("managed by the pg_pinecone index"),
-            "{func} message = {message}"
-        );
-        assert!(
-            message.contains("DROP INDEX to detach"),
-            "{func} message = {message}"
+            error
+                .hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("DROP INDEX to detach"),
+            "{func} error = {error:?}"
         );
     }
 
@@ -20376,13 +20301,10 @@ mod tests {
         let table = "am_guard_demote";
         setup_am_table(table);
 
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
+        let error = fts_error_of(|| {
             Spi::run(&format!("SELECT pinecone.demote('{table}')")).expect("should raise ERROR");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-        expect_am_managed_error(outcome, "pinecone.demote");
+        });
+        expect_am_managed_error(&error, "pinecone.demote");
     }
 
     #[pg_test]
@@ -20390,13 +20312,10 @@ mod tests {
         let table = "am_guard_sync";
         setup_am_table(table);
 
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
+        let error = fts_error_of(|| {
             Spi::run(&format!("SELECT pinecone.sync('{table}')")).expect("should raise ERROR");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-        expect_am_managed_error(outcome, "pinecone.sync");
+        });
+        expect_am_managed_error(&error, "pinecone.sync");
     }
 
     #[pg_test]
@@ -20404,13 +20323,10 @@ mod tests {
         let table = "am_guard_untrack";
         setup_am_table(table);
 
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
+        let error = fts_error_of(|| {
             Spi::run(&format!("SELECT pinecone.untrack('{table}')")).expect("should raise ERROR");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-        expect_am_managed_error(outcome, "pinecone.untrack");
+        });
+        expect_am_managed_error(&error, "pinecone.untrack");
     }
 
     #[pg_test]
@@ -20418,13 +20334,10 @@ mod tests {
         let table = "am_guard_track";
         setup_am_table(table);
 
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
+        let error = fts_error_of(|| {
             Spi::run(&format!("SELECT pinecone.track('{table}')")).expect("should raise ERROR");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-        expect_am_managed_error(outcome, "pinecone.track");
+        });
+        expect_am_managed_error(&error, "pinecone.track");
     }
 
     /// `pinecone.promote` calls `track::track` first (see `promote.rs`'s own
@@ -20436,13 +20349,10 @@ mod tests {
         let table = "am_guard_promote";
         setup_am_table(table);
 
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
+        let error = fts_error_of(|| {
             Spi::run(&format!("SELECT pinecone.promote('{table}')")).expect("should raise ERROR");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-        expect_am_managed_error(outcome, "pinecone.promote");
+        });
+        expect_am_managed_error(&error, "pinecone.promote");
     }
 
     #[pg_test]
@@ -20450,16 +20360,13 @@ mod tests {
         let table = "am_guard_topk";
         setup_am_table(table);
 
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
+        let error = fts_error_of(|| {
             Spi::run(&format!(
                 "SELECT * FROM pinecone.topk('{table}', ARRAY[1,0,0]::real[], 3)"
             ))
             .expect("should raise ERROR");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-        expect_am_managed_error(outcome, "pinecone.topk");
+        });
+        expect_am_managed_error(&error, "pinecone.topk");
     }
 
     /// The other direction of the AM/trigger exclusivity check (`am.rs`'s
@@ -20492,19 +20399,11 @@ mod tests {
         ))
         .expect("promote via the trigger path");
 
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
-            Spi::run(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_cosine_ops)"
-            ))
-            .expect("should raise ERROR");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-
-        let message = outcome.expect_err("expected a promote()-managed error");
-        assert!(message.contains("promote()-managed"), "message = {message}");
-        assert!(message.contains("pinecone.demote"), "message = {message}");
+        let error = fts_sql_error(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_cosine_ops)"
+        ));
+        fts_assert_error(&error, "55000", &["promote()-managed"]);
+        fts_assert_hint(&error, "pinecone.demote");
     }
 
     // =========================================================================
@@ -22242,14 +22141,17 @@ mod tests {
     /// EXCEPTION` (errcode `raise_exception`, which no real DDL failure
     /// uses) distinguishes "didn't error at all" from "errored wrong".
     fn expect_ddl_error(sql: &str, needle: &str) {
+        // The needle may sit in the message or the HINT.
         Spi::run(&format!(
-            "DO $pg_pinecone_ddl$ BEGIN \
+            "DO $pg_pinecone_ddl$ DECLARE hint text; BEGIN \
                {sql}; \
                RAISE EXCEPTION 'pg_pinecone-test: statement did not error'; \
              EXCEPTION \
                WHEN raise_exception THEN RAISE; \
                WHEN others THEN \
-                 IF position($pg_pinecone_needle${needle}$pg_pinecone_needle$ IN SQLERRM) = 0 THEN \
+                 GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_HINT; \
+                 IF position($pg_pinecone_needle${needle}$pg_pinecone_needle$ \
+                             IN SQLERRM || ' ' || coalesce(hint, '')) = 0 THEN \
                    RAISE; \
                  END IF; \
              END $pg_pinecone_ddl$"
@@ -23470,8 +23372,15 @@ mod tests {
         );
         expect_ddl_error(
             &create("embedding vector_cosine_ops, category"),
-            "only one pg_pinecone access-method index per table",
+            "already has a pg_pinecone access-method index",
         );
+        let error = fts_sql_error(&create("embedding vector_cosine_ops, category"));
+        fts_assert_error(
+            &error,
+            "42710",
+            &["already has a pg_pinecone access-method index"],
+        );
+        fts_assert_hint(&error, "DROP INDEX");
         assert_eq!(
             step_a_registry(table, "filter_column").as_deref(),
             Some("category")
@@ -31393,21 +31302,19 @@ mod tests {
             .unwrap_or_else(|| panic!("{sql} must be refused"))
         };
 
-        let message = refusal(format!(
+        let error = fts_sql_error(&format!(
             "SELECT pinecone.set_engine('{pgvector}', 'remote')"
         ));
-        assert!(
-            message.contains("not supported yet")
-                && message.contains(&format!("set_engine('public.{pgvector}', 'native') first")),
-            "message = {message}"
+        fts_assert_error(&error, "0A000", &["not supported yet"]);
+        fts_assert_hint(
+            &error,
+            &format!("set_engine('public.{pgvector}', 'native') first"),
         );
-        let message = refusal(format!(
+        let error = fts_sql_error(&format!(
             "SELECT pinecone.set_engine('{native}', 'pgvector')"
         ));
-        assert!(
-            message.contains("not supported yet") && message.contains("DROP INDEX"),
-            "message = {message}"
-        );
+        fts_assert_error(&error, "0A000", &["not supported yet"]);
+        fts_assert_hint(&error, "DROP INDEX");
 
         Spi::run(&format!(
             "CREATE INDEX {pgvector}_second ON {pgvector} USING hnsw (embedding vector_l2_ops)"
@@ -31580,8 +31487,7 @@ mod tests {
         let message =
             outcome.expect_err("a second create_index on a managed table must be rejected");
         assert!(
-            message.contains("already managed with engine 'native'")
-                && message.contains("set_engine"),
+            message.contains("already managed with engine 'native'"),
             "message = {message}"
         );
     }
@@ -31671,28 +31577,17 @@ mod tests {
         });
         point_at_mock(&backend);
 
-        let outcome: Result<(), (String, Option<String>)> = PgTryBuilder::new(|| {
-            Spi::run(&format!(
-                "SELECT pinecone.create_index('{table}', 'embedding', engine => 'remote', \
-                 pinecone_index => 'existing-idx')"
-            ))
-            .expect("should raise ERROR");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message_and_detail(caught)))
-        .execute();
-
-        let (message, detail) =
-            outcome.expect_err("a dimension mismatch must be rejected before attaching");
-        assert!(
-            message.contains("does not match") && message.contains("existing-idx"),
-            "message = {message}"
-        );
-        let detail = detail.expect("DETAIL must be present");
+        let error = fts_sql_error(&format!(
+            "SELECT pinecone.create_index('{table}', 'embedding', engine => 'remote', \
+             pinecone_index => 'existing-idx')"
+        ));
+        fts_assert_error(&error, "42804", &["does not match", "existing-idx"]);
+        let detail = error.detail.as_deref().expect("DETAIL must be present");
         assert!(
             detail.contains("dimension=3") && detail.contains("dimension=2"),
             "detail = {detail}"
         );
+        fts_assert_hint(&error, "dimension=2");
     }
 
     #[pg_test]
@@ -31732,21 +31627,12 @@ mod tests {
         });
         point_at_mock(&backend);
 
-        let outcome: Result<(), (String, Option<String>)> = PgTryBuilder::new(|| {
-            Spi::run(&format!(
-                "SELECT pinecone.create_index('{table}', 'embedding', engine => 'remote', \
-                 pinecone_index => 'existing-idx', pinecone_namespace => 'existing-ns')"
-            ))
-            .expect("should raise ERROR");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message_and_hint(caught)))
-        .execute();
-
-        let (message, hint) =
-            outcome.expect_err("a vector-count mismatch must be rejected before attaching");
-        assert!(message.contains("existing-ns"), "message = {message}");
-        let hint = hint.expect("HINT must be present");
+        let error = fts_sql_error(&format!(
+            "SELECT pinecone.create_index('{table}', 'embedding', engine => 'remote', \
+             pinecone_index => 'existing-idx', pinecone_namespace => 'existing-ns')"
+        ));
+        fts_assert_error(&error, "55000", &["existing-ns"]);
+        let hint = error.hint.as_deref().expect("HINT must be present");
         assert!(
             hint.contains('5') && hint.contains('2') && hint.contains("attach_unchecked"),
             "hint = {hint}"
@@ -34262,7 +34148,7 @@ mod tests {
         .catch_others(|caught| Err(error_message(caught)))
         .execute();
         let msg = dim_outcome.expect_err("dimension mismatch must error");
-        assert!(msg.contains("dimension mismatch"), "message = {msg}");
+        assert!(msg.contains("registered with dimension"), "message = {msg}");
         assert_eq!(
             index_name_of(),
             old_index,
@@ -34280,7 +34166,7 @@ mod tests {
         .catch_others(|caught| Err(error_message(caught)))
         .execute();
         let msg = metric_outcome.expect_err("metric mismatch must error");
-        assert!(msg.contains("metric mismatch"), "message = {msg}");
+        assert!(msg.contains("registered with metric"), "message = {msg}");
         assert_eq!(index_name_of(), old_index);
 
         Spi::run(&format!(
@@ -36430,14 +36316,9 @@ mod tests {
         let (_backend, _upserts, _deletes) = setup_sync_trigger_table("detach_track_guard");
         set_storage_detached("detach_track_guard");
 
-        let message = run_in_subtransaction_expecting_error(|| {
-            Spi::run("SELECT pinecone.track('detach_track_guard')")
-                .expect("statement should raise a Postgres ERROR, not an SpiError");
-        });
-        assert!(
-            message.contains("run pinecone.demote"),
-            "message = {message}"
-        );
+        let error = fts_sql_error("SELECT pinecone.track('detach_track_guard')");
+        assert_eq!(error.sqlstate, "55000", "{error:?}");
+        fts_assert_hint(&error, "pinecone.demote");
     }
 
     /// Same regression, for `pinecone.untrack`.
@@ -36447,14 +36328,9 @@ mod tests {
         let (_backend, _upserts, _deletes) = setup_sync_trigger_table("detach_untrack_guard");
         set_storage_detached("detach_untrack_guard");
 
-        let message = run_in_subtransaction_expecting_error(|| {
-            Spi::run("SELECT pinecone.untrack('detach_untrack_guard')")
-                .expect("statement should raise a Postgres ERROR, not an SpiError");
-        });
-        assert!(
-            message.contains("run pinecone.demote"),
-            "message = {message}"
-        );
+        let error = fts_sql_error("SELECT pinecone.untrack('detach_untrack_guard')");
+        assert_eq!(error.sqlstate, "55000", "{error:?}");
+        fts_assert_hint(&error, "pinecone.demote");
     }
 
     /// READ-PATH ENFORCEMENT: `pinecone.topk`'s local dispatch on a detached
@@ -36499,14 +36375,12 @@ mod tests {
         );
         set_storage_detached(table);
 
-        let message = run_in_subtransaction_expecting_error(|| {
-            Spi::run(&format!(
-                "SELECT * FROM pinecone.topk({}, ARRAY[1.0, 0.0]::real[])",
-                quote_literal(table)
-            ))
-            .expect("statement should raise a Postgres ERROR, not an SpiError");
-        });
-        assert!(message.contains("attach_storage"), "message = {message}");
+        let error = fts_sql_error(&format!(
+            "SELECT * FROM pinecone.topk({}, ARRAY[1.0, 0.0]::real[])",
+            quote_literal(table)
+        ));
+        assert_eq!(error.sqlstate, "55000", "{error:?}");
+        fts_assert_hint(&error, "attach_storage");
     }
 
     /// `status()`'s detach columns: `storage = 'full'` with
@@ -36978,18 +36852,16 @@ mod tests {
         ))
         .expect("promote");
 
-        let message = run_in_subtransaction_expecting_error(|| {
-            Spi::run(&format!(
-                "SELECT pinecone.detach_storage({}, force => true)",
-                quote_literal(table)
-            ))
-            .expect("should raise a Postgres ERROR");
-        });
-        assert!(
-            message.contains("no single-column UNIQUE index or PRIMARY KEY"),
-            "message = {message}"
+        let error = fts_sql_error(&format!(
+            "SELECT pinecone.detach_storage({}, force => true)",
+            quote_literal(table)
+        ));
+        fts_assert_error(
+            &error,
+            "55000",
+            &["no single-column UNIQUE index or PRIMARY KEY"],
         );
-        assert!(message.contains("never bypassable"), "message = {message}");
+        fts_assert_hint(&error, "never bypassable");
         assert_eq!(storage_of(table), "full", "must not have detached");
     }
 
@@ -37813,18 +37685,12 @@ mod tests {
         ))
         .expect("create partitioned table");
 
-        let message = run_in_subtransaction_expecting_error(|| {
-            Spi::run(&format!(
-                "SELECT pinecone.detach_storage({}, force => true)",
-                quote_literal(table)
-            ))
-            .expect("should raise a Postgres ERROR");
-        });
-        assert!(message.contains("partitioned table"), "message = {message}");
-        assert!(
-            message.contains("only plain tables") || message.contains("ONLY plain tables"),
-            "message = {message}"
-        );
+        let error = fts_sql_error(&format!(
+            "SELECT pinecone.detach_storage({}, force => true)",
+            quote_literal(table)
+        ));
+        fts_assert_error(&error, "0A000", &["partitioned table"]);
+        fts_assert_hint(&error, "ONLY plain tables");
     }
 
     // ---- document foundations: doc_tables, doc_outbox, scheduler plumbing, helpers ----
@@ -38343,17 +38209,6 @@ mod tests {
             assert_eq!(error.sqlstate, sqlstate);
             assert!(error.detail.is_none() && error.hint.is_none());
         }
-
-        let legacy =
-            doc_error_of(|| backend::error_with_hint("msg".to_string(), "hint".to_string()));
-        assert_eq!(
-            legacy.sqlstate, "21000",
-            "error_with_hint keeps its SQLSTATE"
-        );
-        assert_eq!(
-            (legacy.message.as_str(), legacy.hint.as_deref()),
-            ("msg", Some("hint"))
-        );
     }
 
     #[pg_test]
@@ -51936,6 +51791,274 @@ mod tests {
 
     // ---- end of the calibration tests ----
     // ---- end of the RaBitQ tests ----
+
+    // ---- real SQLSTATEs and HINTs ----
+    //
+    // Every user-facing error carries the SQLSTATE of its class and the fix as the HINT
+    // (`backend::SqlError`); the internal-error rule is in docs/contributing.md#errors.
+
+    /// A control plane whose `/embed` answers `response`.
+    fn mock_embed(response: ResponseTemplate) -> MockBackend {
+        MockBackend::start(move |control_plane, data_plane| async move {
+            Mock::given(method("POST"))
+                .and(path("/embed"))
+                .respond_with(response)
+                .mount(&control_plane)
+                .await;
+            (control_plane, data_plane)
+        })
+    }
+
+    #[pg_test]
+    fn backend_errors_are_raised_with_sqlstate_and_hint() {
+        let embed = "SELECT pinecone.embed('x')";
+
+        Spi::run("SET pinecone.api_key = ''").expect("clear the session key");
+        Spi::run("DELETE FROM pinecone.secret").expect("clear the stored key");
+        let error = fts_sql_error(embed);
+        fts_assert_error(&error, "28000", &[]);
+        fts_assert_hint(&error, "pinecone.api_key");
+        fts_assert_hint(&error, "pinecone.doctor()");
+
+        let backend = mock_embed(ResponseTemplate::new(401));
+        point_at_mock(&backend);
+        let error = fts_sql_error(embed);
+        fts_assert_error(&error, "28000", &["authentication failed"]);
+        fts_assert_hint(&error, "pinecone.doctor()");
+        drop(backend);
+
+        let backend = mock_embed(ResponseTemplate::new(503));
+        point_at_mock(&backend);
+        let error = fts_sql_error(embed);
+        fts_assert_error(&error, "58000", &["503"]);
+        fts_assert_hint(&error, "pinecone.doctor()");
+        drop(backend);
+
+        let backend = mock_embed(
+            ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(1500)),
+        );
+        point_at_mock(&backend);
+        Spi::run("SET pinecone.timeout_ms = 200").expect("SET pinecone.timeout_ms");
+        let error = fts_sql_error(embed);
+        fts_assert_error(&error, "08006", &["timed out"]);
+        fts_assert_hint(&error, "pinecone.timeout_ms");
+        fts_assert_hint(&error, "pinecone.doctor()");
+        drop(backend);
+
+        Spi::run("SET pinecone.timeout_ms = 5000").expect("SET pinecone.timeout_ms");
+        Spi::run("SET pinecone.control_plane_url = 'http://127.0.0.1:1'")
+            .expect("SET pinecone.control_plane_url");
+        let error = fts_sql_error(embed);
+        fts_assert_error(&error, "08001", &["could not reach"]);
+        fts_assert_hint(&error, "pinecone.doctor()");
+    }
+
+    #[pg_test]
+    fn track_errors_carry_sqlstate_and_hint() {
+        create_extension_vector();
+        Spi::run(
+            "CREATE TABLE err_track_novec (id bigint PRIMARY KEY, note text); \
+             CREATE TABLE err_track_comp (a int, b int, embedding vector(2), PRIMARY KEY (a, b))",
+        )
+        .expect("create tables");
+
+        let error = fts_sql_error("SELECT pinecone.track('err_track_novec')");
+        fts_assert_error(&error, "22023", &["no vector column"]);
+        fts_assert_hint(&error, "vector_column");
+
+        let error = fts_sql_error("SELECT pinecone.track('err_track_comp')");
+        fts_assert_error(&error, "22023", &["composite primary key"]);
+        fts_assert_hint(&error, "id_column");
+
+        let error = fts_sql_error("SELECT pinecone.untrack('err_track_novec')");
+        fts_assert_error(&error, "42704", &["is not tracked"]);
+        fts_assert_hint(&error, "pinecone.track");
+    }
+
+    #[pg_test]
+    fn topk_errors_carry_sqlstate_and_hint() {
+        create_extension_vector();
+        Spi::run("CREATE TABLE err_topk (id bigint PRIMARY KEY, embedding vector(2))")
+            .expect("create table");
+
+        let error = fts_sql_error("SELECT * FROM pinecone.topk('err_topk', ARRAY[1,0]::real[], 3)");
+        fts_assert_error(&error, "42704", &["is not tracked"]);
+        fts_assert_hint(&error, "pinecone.track");
+
+        Spi::run("SELECT pinecone.track('err_topk')").expect("track");
+        let error =
+            fts_sql_error("SELECT * FROM pinecone.topk('err_topk', ARRAY[1,0,0]::real[], 3)");
+        fts_assert_error(&error, "22000", &["3 dimensions"]);
+        fts_assert_hint(&error, "2 elements");
+
+        let error =
+            fts_sql_error("SELECT * FROM pinecone.topk('err_topk', ARRAY[1,0]::real[], -1)");
+        fts_assert_error(&error, "22023", &["non-negative"]);
+
+        let error = fts_sql_error("SELECT * FROM pinecone.topk('err_topk', NULL::real[], 3)");
+        fts_assert_error(&error, "22004", &["must not be NULL"]);
+        fts_assert_hint(&error, "real[]");
+    }
+
+    #[pg_test]
+    fn promote_errors_carry_sqlstate_and_hint() {
+        create_extension_vector();
+        Spi::run("CREATE TABLE err_promote (id bigint PRIMARY KEY, embedding vector(2))")
+            .expect("create table");
+
+        let error = fts_sql_error("SELECT pinecone.promote('err_promote', sync_mode => 'bogus')");
+        fts_assert_error(&error, "22023", &["sync_mode 'bogus'"]);
+        fts_assert_hint(&error, "'async' or 'sync'");
+
+        Spi::run("SET pinecone.api_key = 'only-a-session-key'").expect("SET pinecone.api_key");
+        Spi::run("DELETE FROM pinecone.secret").expect("clear the stored key");
+        let error = fts_sql_error("SELECT pinecone.promote('err_promote')");
+        fts_assert_error(&error, "28000", &["set_api_key"]);
+        fts_assert_hint(&error, "set_api_key");
+        fts_assert_hint(&error, "pinecone.doctor()");
+
+        let error = fts_sql_error("SELECT pinecone.demote('err_promote')");
+        fts_assert_error(&error, "42704", &["is not tracked"]);
+    }
+
+    #[pg_test]
+    fn lifecycle_errors_carry_sqlstate_and_hint() {
+        create_extension_vector();
+        Spi::run("CREATE TABLE err_life (id bigint PRIMARY KEY, embedding vector(2))")
+            .expect("create table");
+
+        let error = fts_sql_error(
+            "SELECT pinecone.create_index('err_life', 'embedding', engine => 'bogus')",
+        );
+        fts_assert_error(&error, "22023", &["engine 'bogus'"]);
+        fts_assert_hint(&error, "'native'");
+
+        Spi::run("SELECT pinecone.create_index('err_life', 'embedding', engine => 'pgvector')")
+            .expect("create a pgvector-engine index");
+        let error = fts_sql_error(
+            "SELECT pinecone.create_index('err_life', 'embedding', engine => 'pgvector')",
+        );
+        fts_assert_error(&error, "42710", &["already managed"]);
+        fts_assert_hint(&error, "set_engine");
+
+        let error = fts_sql_error("SELECT pinecone.set_engine('err_life', 'remote')");
+        fts_assert_error(&error, "0A000", &["not supported yet"]);
+        fts_assert_hint(&error, "set_engine('public.err_life', 'native')");
+    }
+
+    #[pg_test]
+    fn am_errors_carry_sqlstate_and_hint() {
+        install_am_opclasses();
+        Spi::run(
+            "CREATE TABLE err_am (id bigint PRIMARY KEY, embedding vector(2)); \
+             CREATE TABLE err_am_nopk (id bigint, embedding vector(2))",
+        )
+        .expect("create tables");
+
+        let error = fts_sql_error(
+            "CREATE INDEX err_am_partial ON err_am USING pinecone (embedding vector_l2_ops) \
+             WITH (mode = 'local') WHERE id > 0",
+        );
+        fts_assert_error(&error, "0A000", &["partial indexes"]);
+        fts_assert_hint(&error, "WHERE");
+
+        let error = fts_sql_error(
+            "CREATE INDEX err_am_nopk_idx ON err_am_nopk USING pinecone \
+             (embedding vector_l2_ops) WITH (mode = 'remote')",
+        );
+        fts_assert_error(&error, "0A000", &["no primary key"]);
+        fts_assert_hint(&error, "PRIMARY KEY");
+
+        let error = fts_sql_error(
+            "CREATE INDEX err_am_bits ON err_am USING pinecone (embedding vector_l2_ops) \
+             WITH (mode = 'local', k_bits = 100)",
+        );
+        fts_assert_error(&error, "22023", &["multiple of 8"]);
+        fts_assert_hint(&error, "multiple of 8");
+    }
+
+    #[pg_test]
+    fn native_index_errors_carry_sqlstate_and_hint() {
+        install_am_opclasses();
+        let dim = crate::local::pages::max_centroid_dimension() + 1;
+        Spi::run(&format!(
+            "CREATE TABLE err_native_wide (id bigint PRIMARY KEY, embedding vector({dim}))"
+        ))
+        .expect("create table");
+        let error = fts_sql_error(
+            "CREATE INDEX err_native_wide_idx ON err_native_wide USING pinecone \
+             (embedding vector_l2_ops) WITH (mode = 'local')",
+        );
+        fts_assert_error(&error, "54000", &["supports at most"]);
+        fts_assert_hint(&error, "engine => 'remote'");
+    }
+
+    #[pg_test]
+    fn detach_errors_carry_sqlstate_and_hint() {
+        create_extension_vector();
+        Spi::run("CREATE TABLE err_detach (id bigint PRIMARY KEY, embedding vector(2))")
+            .expect("create table");
+
+        let error = fts_sql_error("SELECT pinecone.detach_storage('err_detach')");
+        fts_assert_error(&error, "42704", &["is not tracked"]);
+
+        Spi::run("SELECT pinecone.track('err_detach')").expect("track");
+        let error = fts_sql_error("SELECT pinecone.detach_storage('err_detach')");
+        fts_assert_error(&error, "55000", &["is not promoted"]);
+        fts_assert_hint(&error, "pinecone.promote");
+    }
+
+    #[pg_test]
+    fn maintain_errors_carry_sqlstate_and_hint() {
+        install_am_opclasses();
+        Spi::run(
+            "CREATE TABLE err_maint (id bigint PRIMARY KEY, embedding vector(2)); \
+             CREATE INDEX err_maint_idx ON err_maint USING pinecone (embedding vector_l2_ops) \
+             WITH (mode = 'local')",
+        )
+        .expect("create a local index");
+
+        let error = fts_sql_error("SELECT * FROM pinecone.index_drift('err_maint_pkey'::regclass)");
+        fts_assert_error(&error, "42809", &["not a pg_pinecone access-method index"]);
+        fts_assert_hint(&error, "USING pinecone");
+
+        let error = fts_sql_error(
+            "SELECT pinecone.schedule_maintenance('err_maint_idx'::regclass, drift_threshold => 2)",
+        );
+        fts_assert_error(&error, "22023", &["drift_threshold"]);
+        fts_assert_hint(&error, "between 0");
+    }
+
+    #[pg_test]
+    fn repoint_and_recover_errors_carry_sqlstate_and_hint() {
+        create_extension_vector();
+        let (_backend, _upserts, _deletes) = setup_sync_trigger_table("err_repoint");
+
+        let error = fts_sql_error("SELECT pinecone.repoint('err_repoint', 'no-such-index')");
+        fts_assert_error(&error, "42704", &["no-such-index", "not found"]);
+        fts_assert_hint(&error, "restore the backup");
+
+        let error =
+            fts_sql_error("SELECT pinecone.recover_from_remote('err_repoint', ghosts => 'x')");
+        fts_assert_error(&error, "22023", &["ghosts 'x'"]);
+        fts_assert_hint(&error, "'report' or 'delete'");
+    }
+
+    #[pg_test]
+    fn docs_errors_carry_sqlstate_and_hint() {
+        let error = fts_sql_error("SELECT pinecone.create_doc_index('n', NULL)");
+        fts_assert_error(&error, "22004", &["schema must not be NULL"]);
+        fts_assert_hint(&error, "\"fields\"");
+
+        let error =
+            fts_sql_error("SELECT pinecone.create_doc_index('n', '{\"nofields\": 1}'::jsonb)");
+        fts_assert_error(&error, "22023", &["\"fields\" object"]);
+
+        let error =
+            fts_sql_error("SELECT pinecone.upsert_docs('n', '[{\"title\": \"a\"}]'::jsonb)");
+        fts_assert_error(&error, "22023", &["missing a string \"_id\""]);
+        fts_assert_hint(&error, "_id");
+    }
 }
 
 /// This module is required by `cargo pgrx test` invocations.
