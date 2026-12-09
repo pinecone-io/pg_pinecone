@@ -20,6 +20,7 @@ trap 'rm -f "$tmp"' EXIT
     for f in examples/*.sql; do
         printf '\n---\n<!-- source: %s (https://github.com/pinecone-io/pg_pinecone/blob/main/%s) -->\n\n```sql\n' "$f" "$f"
         cat "$f"
+        [ -z "$(tail -c1 "$f")" ] || echo
         printf '```\n'
     done
 } > "$tmp"
