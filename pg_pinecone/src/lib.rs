@@ -11,6 +11,7 @@ mod am_partition;
 mod backend;
 mod backup_readiness;
 mod catalog;
+mod comments;
 mod detach;
 mod docs;
 mod docs_backfill;
@@ -1736,6 +1737,42 @@ mod tests {
         assert_eq!(
             Spi::get_one::<String>("SHOW pinecone.databases").expect("SHOW databases"),
             Some(String::new())
+        );
+    }
+
+    #[pg_test]
+    fn public_objects_carry_a_comment() {
+        // Every non-underscore function and relation in schema pinecone: comments.rs plus the upgrade script.
+        let missing = Spi::connect(|client| {
+            client
+                .select(
+                    "SELECT kind || ' ' || name AS object FROM ( \
+                       SELECT 'function' AS kind, p.oid::regprocedure::text AS name, \
+                              obj_description(p.oid, 'pg_proc') AS comment \
+                         FROM pg_catalog.pg_proc p \
+                         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                        WHERE n.nspname = 'pinecone' AND left(p.proname, 1) <> '_' \
+                       UNION ALL \
+                       SELECT 'relation', c.relname::text, obj_description(c.oid, 'pg_class') \
+                         FROM pg_catalog.pg_class c \
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                        WHERE n.nspname = 'pinecone' AND c.relkind IN ('r', 'v', 'm') \
+                          AND left(c.relname, 1) <> '_' \
+                     ) o WHERE coalesce(btrim(comment), '') = '' ORDER BY 1",
+                    None,
+                    &[],
+                )
+                .expect("select uncommented objects")
+                .map(|row| {
+                    row.get_by_name::<String, _>("object")
+                        .expect("get object")
+                        .expect("object is NOT NULL")
+                })
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            missing.is_empty(),
+            "public objects without a COMMENT (add one to comments.rs and the upgrade script): {missing:?}"
         );
     }
 
