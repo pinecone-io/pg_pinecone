@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Every public function and table in schema `pinecone` carries a `COMMENT`.** `\df+ pinecone.*`, `\dt+ pinecone.*`
+  and `obj_description()` describe each in one line with an example call, for people and agents exploring the
+  catalog. The `0.14.0`→`0.15.0` upgrade script adds them; a test keeps a new object from shipping without one.
+
 ## 0.14.0 — 2026-12-08
 
 - **`pinecone.mode_l_threshold` defaults to `0.01` (was `0.03`).** A native filtered scan whose key matches
