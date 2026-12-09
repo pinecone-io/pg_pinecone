@@ -95,6 +95,8 @@ One-click Postgres 18 with pg_pinecone already installed:
 
 More sample apps: [pg-pinecone-examples](https://github.com/pinecone-io/pg-pinecone-examples).
 
+Short, runnable SQL and app examples in this repository: [examples/](examples/) (CI runs the SQL ones against every build).
+
 ## Build from source
 
 pg_pinecone is built with [pgrx](https://github.com/pgcentralfoundation/pgrx). You need a Rust
