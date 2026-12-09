@@ -18,6 +18,9 @@
 - **A native build logs its phases at `DEBUG1`.** With `client_min_messages = debug1`, `CREATE INDEX` and `REINDEX`
   print one line with each phase's wall time (scan, k-means, assign, calibrate, write; a flat index: scan, write)
   and, on Linux, the backend's `RssAnon` after it, to size build memory. Nothing new at the default level.
+- **A native build holds about half the memory.** It kept a detoasted copy of every vector until `CREATE INDEX`
+  ended, about 3.1 KB a row at 768 dimensions on top of the vector itself; each copy is now freed after its row.
+  300,000 x 768-d (PostgreSQL 18, Linux): `RssAnon` after the scan 1.88 GB to 0.94 GB. Same pages.
 
 ## 0.14.0 — 2026-12-08
 
