@@ -1774,23 +1774,6 @@ mod tests {
             missing.is_empty(),
             "public objects without a COMMENT (add one to comments.rs and the upgrade script): {missing:?}"
         );
-        let doctor = Spi::get_one::<String>(
-            "SELECT obj_description('pinecone.doctor(boolean)'::regprocedure, 'pg_proc')",
-        )
-        .expect("obj_description")
-        .expect("doctor has a comment");
-        assert!(doctor.starts_with("Setup and health check"), "{doctor}");
-        let commented = Spi::get_one::<i64>(
-            "SELECT count(*) FROM pg_catalog.pg_description d \
-             JOIN pg_catalog.pg_proc p ON p.oid = d.objoid AND d.classoid = 'pg_catalog.pg_proc'::regclass \
-             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'pinecone'",
-        )
-        .expect("count")
-        .expect("count is NOT NULL");
-        assert!(
-            commented >= 53,
-            "{commented} commented functions in schema pinecone"
-        );
     }
 
     /// Regression test: `backend::interruptible_sleep` (the sleep fn

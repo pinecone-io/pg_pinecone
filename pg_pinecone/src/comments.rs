@@ -50,7 +50,7 @@ extension_sql!(
     COMMENT ON FUNCTION pinecone.reindex_native_indexes(boolean) IS 'Rebuilds every native index below the current on-disk format, or only lists them with dry_run => true. Example: SELECT * FROM pinecone.reindex_native_indexes(true)';
     COMMENT ON FUNCTION pinecone.schedule_maintenance(regclass, double precision) IS 'Registers a native index for automatic REINDEX by the worker once its drift reaches drift_threshold (needs pinecone.auto_maintain = on). Example: SELECT pinecone.schedule_maintenance(''items_embedding_pinecone_idx'')';
     COMMENT ON FUNCTION pinecone.maintenance_status() IS 'One row per index registered with pinecone.schedule_maintenance, with its current drift and last error. Example: SELECT * FROM pinecone.maintenance_status()';
-    COMMENT ON FUNCTION pinecone.last_scan_mode() IS 'Which scan path the last pg_pinecone index scan of this session took (flat, h, l or remote); for tuning and tests.';
+    COMMENT ON FUNCTION pinecone.last_scan_mode() IS 'Which scan path the last pg_pinecone index scan of this session took (flat, h or l; none before the first local scan of the session); for tuning and tests.';
     COMMENT ON FUNCTION pinecone.last_scan_stats() IS 'Counters of the last pg_pinecone index scan of this session: batches, rows rescored, whether it was capped or deepened.';
     -- documents (full-text search)
     COMMENT ON FUNCTION pinecone.track_docs(regclass, jsonb, text[], text, text, text, boolean, text) IS 'Declares a table for full-text search on Pinecone: creates or adopts the document index, installs the sync triggers and backfills. Example: SELECT pinecone.track_docs(''articles'', ''{"body": {"language": "en"}}'')';
@@ -65,7 +65,7 @@ extension_sql!(
     COMMENT ON FUNCTION pinecone.create_doc_index(text, jsonb, text, text) IS 'Creates a Pinecone document index from a schema object, without a table. Example: SELECT pinecone.create_doc_index(''notes'', ''{"fields": {"body": {"type": "string", "full_text_search": {}}}}'')';
     COMMENT ON FUNCTION pinecone.drop_doc_index(text) IS 'Deletes a Pinecone document index. Example: SELECT pinecone.drop_doc_index(''notes'')';
     COMMENT ON FUNCTION pinecone.upsert_docs(text, jsonb, text) IS 'Upserts a jsonb array of documents (each with a string _id) into a Pinecone document index; returns the count. Example: SELECT pinecone.upsert_docs(''notes'', ''[{"_id": "1", "body": "hello"}]'')';
-    COMMENT ON FUNCTION pinecone.search_doc_index(text, jsonb, integer, jsonb, text[], text) IS 'Searches a Pinecone document index with a score_by clause; returns (id, score, doc). Example: SELECT * FROM pinecone.search_doc_index(''notes'', ''{"type": "text", "field": "body", "query": "hello"}'')';
+    COMMENT ON FUNCTION pinecone.search_doc_index(text, jsonb, integer, jsonb, text[], text) IS 'Searches a Pinecone document index with a score_by clause; returns (id, score, doc). Example: SELECT * FROM pinecone.search_doc_index(''notes'', ''{"type": "text", "fields": ["body"], "query": "hello"}'')';
     -- tables
     COMMENT ON TABLE pinecone.tables IS 'Registry of the vector tables pinecone.track, promote and create_index manage: columns, metric, mode and sync state. Read it through pinecone.status().';
     COMMENT ON TABLE pinecone.partitions IS 'The Pinecone namespace each partition value of a table has produced, per lane, with failures. Read it through pinecone.partitions_of().';
