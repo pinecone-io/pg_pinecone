@@ -671,10 +671,9 @@ shorthand! {
 /// `REINDEX INDEX <name>` for `index`, the HINT of every unreadable-index error.
 pub(crate) fn reindex_hint(index: pg_sys::Relation) -> String {
     // SAFETY: the caller holds `index` open; only its relname is read.
-    let name = unsafe { pgrx::PgRelation::from_pg(index) }
-        .name()
-        .to_string();
-    format!("REINDEX INDEX {}", pgrx::spi::quote_identifier(name))
+    let rel = unsafe { pgrx::PgRelation::from_pg(index) };
+    let name = pgrx::spi::quote_qualified_identifier(rel.namespace(), rel.name());
+    format!("REINDEX INDEX {name}")
 }
 
 /// XX002 for a native index page the reader cannot trust.
@@ -796,11 +795,17 @@ pub(crate) fn explain(err: ClientError) -> SqlError {
                 return SqlError::new(limit.sqlstate(), text).hint(limit.hint());
             }
             match status {
-                403 => no_privilege(text).hint(
-                    "upgrade the Pinecone plan, choose a model your plan allows, or free an index",
+                403 => marked(
+                    no_privilege(text).hint(
+                        "upgrade the Pinecone plan, choose a model your plan allows, or free an index",
+                    ),
+                    &message,
                 ),
-                404 => undefined(text).hint(
-                    "check the index name and that pinecone.api_key belongs to the right project",
+                404 => marked(
+                    undefined(text).hint(
+                        "check the index name and that pinecone.api_key belongs to the right project",
+                    ),
+                    &message,
                 ),
                 400..=499 => marked(invalid(text), &message),
                 _ => SqlError::new(Code::ERRCODE_SYSTEM_ERROR, text).hint(format!(
@@ -1087,6 +1092,7 @@ mod tests {
             ClientError::BadRequest {
                 message: marked.clone(),
             },
+            api(403, &marked),
             api(422, &marked),
         ] {
             let sql = explain(err);

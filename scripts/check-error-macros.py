@@ -3,14 +3,14 @@
 
 Every error!() in pg_pinecone/src carries a "// internal" mark (same line, or the line above);
 a user-facing error is a backend::SqlError with a real SQLSTATE and a HINT. Also bans the removed
-ereport!() and error_with_hint() shapes. Run from the repo root.
+ereport!(ERROR) and error_with_hint() shapes. Run from the repo root.
 """
 import pathlib
 import re
 import sys
 
 ERROR = re.compile(r"(^|[^`\w])error!\(")
-BANNED = re.compile(r"(^|[^`\w])(ereport!\(|error_with_hint\()")
+BANNED = re.compile(r"(^|[^`\w])(ereport!\(\s*(?:PgLogLevel::)?ERROR|error_with_hint\()")
 
 
 def main():
