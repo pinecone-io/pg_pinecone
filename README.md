@@ -147,6 +147,9 @@ the first calls to make, and the common mistakes. In a Claude Code session:
 
 The skill itself is [skills/pg-pinecone/SKILL.md](skills/pg-pinecone/SKILL.md); any agent can read it directly.
 
+To let an agent query a pg_pinecone database, the [Postgres MCP recipe](docs/mcp.md) connects Claude Code or any
+MCP client through a read-only Postgres MCP server.
+
 ## Documentation
 
 The [pg_pinecone docs][docs] on docs.pinecone.io cover installation, the storage engines,
@@ -159,10 +162,6 @@ In this repository:
 - [Disaster recovery](docs/disaster-recovery.md): restoring a `remote` table
 - [Changelog](CHANGELOG.md)
 - [llms.txt](llms.txt): index of these docs for AI agents; [llms-full.txt](llms-full.txt) is all of them in one file
-
-## Using with AI agents
-
-- [Postgres MCP recipe](docs/mcp.md): connect Claude Code or any MCP client to a pg_pinecone database through a read-only Postgres MCP server
 
 ## Support
 

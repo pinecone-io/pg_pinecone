@@ -3,6 +3,9 @@
 Short, runnable examples. Each SQL file creates its own tables and drops them at the end, so it
 can be re-run.
 
+The error handling in the Python and TypeScript apps needs pg_pinecone 0.15.0 or later: 0.14.0 reports
+`XX000` with the hint in the message.
+
 | File | Shows | Needs a key? |
 |---|---|---|
 | [01-quickstart.sql](01-quickstart.sql) | Native index, kNN query, `EXPLAIN` | no |

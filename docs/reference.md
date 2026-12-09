@@ -349,7 +349,7 @@ Every mutating verb is **ownership-gated in code** (`object_ownercheck` on the t
 rule as `REINDEX`; superuser bypasses): `promote`/`demote`/`sync`, `promote_index`/`demote_index`/
 `set_engine`, and `schedule_maintenance` all reject non-owners before doing anything. The grants
 below are what a **non-superuser table owner** additionally needs, because the extension's own
-tables carry `REVOKE ALL FROM PUBLIC`. All bundles assume `USAGE` on schema `pg_pinecone`.
+tables carry `REVOKE ALL FROM PUBLIC`. All bundles assume `USAGE` on schema `pinecone`.
 
 | Verb | Needs on top of table ownership |
 |---|---|
