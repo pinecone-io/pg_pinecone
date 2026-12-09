@@ -27,7 +27,7 @@ queue_state, last_error FROM pinecone.status();` for per-table queue state (`idl
 
 | Engine | Pick it when | Needs |
 |---|---|---|
-| `native` (default) | Filtered or unfiltered search inside Postgres, small index, no network. Pushes one equality filter column into the scan. | nothing |
+| `native` (default) | Filtered or unfiltered search inside Postgres, a small on-disk index, no network. Pushes one equality filter column into the scan. | nothing |
 | `pgvector` | The table already has an HNSW index and queries do not filter. | pgvector |
 | `remote` | The table has outgrown one Postgres server; search runs on a Pinecone serverless index, rows stay in Postgres. | stored API key, `shared_preload_libraries = 'pg_pinecone'`, restart |
 
@@ -42,8 +42,8 @@ Requirements: PostgreSQL 17 or 18, superuser, pgvector installed on the server.
   `docker run -d -e POSTGRES_PASSWORD=secret pineconeteam/pg_pinecone:pg17 -c shared_preload_libraries=pg_pinecone`
   (the `-c` flag goes after the image name; it is only needed for `remote` and `track_docs`).
 - Prebuilt release: from https://github.com/pinecone-io/pg_pinecone/releases, unpack
-  `pg_pinecone-<version>-pg<17|18>-<platform>.tar.gz`, copy `pg_pinecone.so` into `$(pg_config --pkglibdir)/`
-  and every `pg_pinecone*` file from the archive's `extension/` directory into `$(pg_config --sharedir)/extension/`.
+  `pg_pinecone-<version>-pg<17|18>-<platform>.tar.gz`, copy the archive's `lib/pg_pinecone.so` into `$(pg_config --pkglibdir)/`
+  and every `extension/pg_pinecone*` file (both nested under its install prefix) into `$(pg_config --sharedir)/extension/`.
   Linux x86_64 builds need an x86-64-v3 CPU.
 - PGXN: `pgxn install pg_pinecone` with Rust and `cargo install cargo-pgrx --version 0.19.2 --locked` on the box.
 - Postgres.app (macOS, PG 18): the `.pkg` from the releases page, then stop/start the server.
@@ -128,8 +128,9 @@ JOIN articles a ON a.id = s.id::bigint ORDER BY s.rank;   -- search_docs returns
    overwrite the loaded `.so` in place (delete, then copy, or `install -m 755`).
 3. **Expecting any `WHERE` to be filtered inside the search.** An index pushes exactly one equality column:
    `filter_column => 'col'` on `create_index` (native and remote). Every other predicate is applied after
-   a batch comes back; under the default `pinecone.iterative_scan = auto` the scan keeps going (up to
-   `pinecone.max_scan_tuples`, 20,000 rows), under `off` a selective residual returns fewer than `LIMIT`
+   a batch comes back; on a native index the default `pinecone.iterative_scan = auto` keeps scanning (up to
+   `pinecone.max_scan_tuples`, 20,000 rows); on a remote index `auto` runs `off` (re-queries up to
+   `pinecone.am_max_topk`, then errors; set `relaxed_order` to end quietly at `max_scan_tuples`); under `off` a selective residual returns fewer than `LIMIT`
    rows. A pushed key at or below `pinecone.mode_l_threshold` (0.01) runs an exact filter-first scan (mode L),
    above it IVF probing (mode H). `SELECT pinecone.last_scan_mode()` / `pinecone.last_scan_stats()` after a
    query show what happened. For a tenant column, prefer `filter_column`; for a remote index with one
