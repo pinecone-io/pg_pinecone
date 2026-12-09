@@ -16,6 +16,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # llms-full.txt is generated from README.md and docs/; a stale copy fails here.
+      - name: llms-full.txt is up to date
+        run: |
+          ./scripts/gen-llms-full.sh
+          git diff --stat --exit-code -- llms-full.txt \
+            || { echo "llms-full.txt is stale: run scripts/gen-llms-full.sh and commit it" >&2; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
