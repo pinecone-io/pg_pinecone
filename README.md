@@ -135,6 +135,18 @@ cosign verify pineconeteam/pg_pinecone:<version>-pg18 \
   --certificate-identity-regexp "$ID"
 ```
 
+## Using with AI agents
+
+A Claude Code plugin in this repository ships a skill that teaches an agent which engine to pick,
+the first calls to make, and the common mistakes. In a Claude Code session:
+
+```text
+/plugin marketplace add pinecone-io/pg_pinecone
+/plugin install pg-pinecone@pg-pinecone
+```
+
+The skill itself is [skills/pg-pinecone/SKILL.md](skills/pg-pinecone/SKILL.md); any agent can read it directly.
+
 ## Documentation
 
 The [pg_pinecone docs][docs] on docs.pinecone.io cover installation, the storage engines,
