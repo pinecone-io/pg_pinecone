@@ -613,9 +613,8 @@ fn explain(err: ClientError, mode: Mode) -> Result<SearchError, ClientError> {
             let text = format!("Pinecone returned {status}: {message}");
             match backend::classify_429(status, &message) {
                 Some(limit) => Ok(search_error(limit.sqlstate(), text).hint(limit.hint())),
-                None if status >= 500 => {
-                    Ok(search_error(Code::ERRCODE_SYSTEM_ERROR, text).hint(OUTAGE_HINT))
-                }
+                None if status >= 500 => Ok(search_error(Code::ERRCODE_SYSTEM_ERROR, text)
+                    .hint(format!("{OUTAGE_HINT}; {}", backend::DOCTOR_HINT))),
                 None => Err(ClientError::Api { status, message }),
             }
         }
@@ -626,7 +625,7 @@ fn explain(err: ClientError, mode: Mode) -> Result<SearchError, ClientError> {
                  slow to respond"
             ),
         )
-        .hint(LOCAL_ENGINE_HINT)),
+        .hint(format!("{LOCAL_ENGINE_HINT}; {}", backend::DOCTOR_HINT))),
         ClientError::Transport { url, reason } => Ok(search_error(
             Code::ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION,
             format!(
@@ -634,7 +633,7 @@ fn explain(err: ClientError, mode: Mode) -> Result<SearchError, ClientError> {
                  network connectivity"
             ),
         )
-        .hint(LOCAL_ENGINE_HINT)),
+        .hint(format!("{LOCAL_ENGINE_HINT}; {}", backend::DOCTOR_HINT))),
         other => Err(other),
     }
 }
@@ -1593,18 +1592,18 @@ mod tests {
         );
         let hint = server.hint.expect("a hint");
         assert!(
-            hint.contains("transient") && hint.contains("engine => 'local'"),
+            hint.contains("transient")
+                && hint.contains("engine => 'local'")
+                && hint.contains(backend::DOCTOR_HINT),
             "{hint}"
         );
 
         let timeout = explained(ClientError::Timeout { ms: 5000 }, Mode::Text);
         assert_eq!(timeout.code, Code::ERRCODE_CONNECTION_FAILURE);
         assert!(timeout.message.contains("timed out after 5000ms"));
-        assert!(
-            timeout
-                .hint
-                .is_some_and(|hint| hint.contains("engine => 'local'"))
-        );
+        assert!(timeout.hint.is_some_and(
+            |hint| hint.contains("engine => 'local'") && hint.contains(backend::DOCTOR_HINT)
+        ));
         let transport = ClientError::Transport {
             url: "http://host".to_string(),
             reason: "refused".to_string(),
@@ -1618,6 +1617,11 @@ mod tests {
             unreachable
                 .message
                 .contains("could not reach http://host: refused")
+        );
+        assert!(
+            unreachable
+                .hint
+                .is_some_and(|hint| hint.contains(backend::DOCTOR_HINT))
         );
     }
 
