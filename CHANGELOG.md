@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Errors carry a real SQLSTATE and a HINT.** Every user-facing error used to be `XX000` with the fix
+  appended to the message after ` — `; it now has the SQLSTATE of its class (22023 bad argument, 55000
+  wrong state, 42704 not tracked or not found, 42710 already exists, 0A000 unsupported, 28000
+  credentials, 42501 privilege or plan refusal, 54000/53400 limits, 08001/08006 network or timeout,
+  58000 Pinecone 5xx, XX002 corrupt native index) and the fix as the HINT line, ending with
+  `SELECT * FROM pinecone.doctor()` for setup, credential and reachability problems. The message prefix
+  is unchanged. `search_docs` reports a timeout, an unreachable host and a 5xx as 08006, 08001 and
+  58000 (was 58030). **Upgrade note:** an application that matches on SQLSTATE `XX000` or on the full
+  message text (including the ` — do X` tail) should match on the new SQLSTATE or the prefix instead;
+  [reference.md](docs/reference.md#errors) lists all three. No catalog change.
+
 ## 0.14.0 — 2026-12-08
 
 - **`pinecone.mode_l_threshold` defaults to `0.01` (was `0.03`).** A native filtered scan whose key matches

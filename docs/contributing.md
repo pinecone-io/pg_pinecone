@@ -132,6 +132,39 @@ Pinecone:
 CI runs restart-first only, on x86_64 Linux: macOS is drilled by hand, linux-arm64 (also a release tarball)
 not at all.
 
+## Errors
+
+A user-facing error is a `backend::SqlError`: a real SQLSTATE, a message that says what is wrong, and a
+HINT that names the next SQL to run. `error!()` raises XX000 and is only for can't-happen internals
+(a corrupt registry row, extension-owned SQL failing); mark each one `// internal` on the line above.
+`scripts/check-error-macros.py` (the `lint` job) fails on an unmarked `error!()`, on `ereport!()` and on
+`error_with_hint()`.
+
+| Class | SQLSTATE | Constructor | Example |
+|---|---|---|---|
+| bad argument value or unknown name | 22023 | `invalid` | `sync_mode 'bogus' is not supported` |
+| required argument or element is NULL | 22004 | `null_arg` | `query must not be NULL` |
+| vector content (dimension, non-finite) | 22000 | `bad_data` | `query has 3 dimensions` |
+| tracked, but in the wrong mode or state | 55000 | `wrong_state` | `is not promoted (mode = 'local')` |
+| not tracked, index or backup not found | 42704 | `undefined` | `is not tracked` |
+| already exists, owned or managed | 42710 | `duplicate` | `already has a pg_pinecone access-method index` |
+| refused by design | 0A000 | `unsupported` | `partial indexes are not supported` |
+| privilege or plan refusal | 42501 | `no_privilege` | `must own the table` |
+| no key, bad key | 28000 | `no_credentials` | `authentication failed` |
+| id, namespace, dimension or row caps | 54000 | `limit` | `supports at most N dimensions` |
+| unreadable native index page | XX002 | `corrupt_index` | `corrupt list page`; the HINT is `REINDEX INDEX <name>` |
+| Pinecone 5xx or malformed answer | 58000 | `SqlError::new` | `unexpected status 503` |
+| Pinecone timeout / unreachable | 08006 / 08001 | `SqlError::new` | `request timed out` |
+| Pinecone monthly quota / rate limit | 53400 / 58030 | `SqlError::new` | `backend::Limit429` |
+
+Keep the prefix (`pinecone.track: ...`) in the message, since docs and tests key on it; the fix, which used
+to follow ` — `, is the HINT. Setup, credential and reachability hints end with
+`SELECT * FROM pinecone.doctor()`. A Pinecone `ClientError` goes through `backend::raise`
+(`backend::explain` is its pure half and carries the mapping).
+
+`docs_guard` retries a caught ERROR by SQLSTATE class (08, 40, 53, 58 and a few others) and parks the rest,
+so a transient failure must stay in those classes and a permanent one (28, 22, 42) must not.
+
 ## Live tests
 
 The `live_*` pg tests and the `--ignored` client tests call a real Pinecone project: they run only with `PG_PINECONE_LIVE_TESTS=1` as well as `PINECONE_API_KEY` (set by `scripts/smoke.sh` and the two backup drills); without it the pg tests skip with a notice and the client tests fail.
