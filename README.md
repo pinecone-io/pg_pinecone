@@ -95,6 +95,8 @@ One-click Postgres 18 with pg_pinecone already installed:
 
 More sample apps: [pg-pinecone-examples](https://github.com/pinecone-io/pg-pinecone-examples).
 
+Short, runnable SQL and app examples in this repository: [examples/](examples/) (CI runs the SQL ones against every build).
+
 ## Build from source
 
 pg_pinecone is built with [pgrx](https://github.com/pgcentralfoundation/pgrx). You need a Rust
@@ -133,6 +135,18 @@ cosign verify pineconeteam/pg_pinecone:<version>-pg18 \
   --certificate-identity-regexp "$ID"
 ```
 
+## Using with AI agents
+
+A Claude Code plugin in this repository ships a skill that teaches an agent which engine to pick,
+the first calls to make, and the common mistakes. In a Claude Code session:
+
+```text
+/plugin marketplace add pinecone-io/pg_pinecone
+/plugin install pg-pinecone@pg-pinecone
+```
+
+The skill itself is [skills/pg-pinecone/SKILL.md](skills/pg-pinecone/SKILL.md); any agent can read it directly.
+
 ## Documentation
 
 The [pg_pinecone docs][docs] on docs.pinecone.io cover installation, the storage engines,
@@ -144,6 +158,11 @@ In this repository:
 - [Operator runbook](docs/runbook.md): monitoring, upgrades, and maintenance; start with `SELECT * FROM pinecone.doctor()`
 - [Disaster recovery](docs/disaster-recovery.md): restoring a `remote` table
 - [Changelog](CHANGELOG.md)
+- [llms.txt](llms.txt): index of these docs for AI agents; [llms-full.txt](llms-full.txt) is all of them in one file
+
+## Using with AI agents
+
+- [Postgres MCP recipe](docs/mcp.md): connect Claude Code or any MCP client to a pg_pinecone database through a read-only Postgres MCP server
 
 ## Support
 

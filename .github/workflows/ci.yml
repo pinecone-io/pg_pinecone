@@ -16,6 +16,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # llms-full.txt is generated from README.md and docs/; a stale copy fails here.
+      - name: llms-full.txt is up to date
+        run: |
+          ./scripts/gen-llms-full.sh
+          git diff --stat --exit-code -- llms-full.txt \
+            || { echo "llms-full.txt is stale: run scripts/gen-llms-full.sh and commit it" >&2; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -98,6 +104,15 @@ jobs:
       - name: cargo pgrx test
         working-directory: pg_pinecone
         run: cargo pgrx test pg${{ matrix.pg }} --profile ci-test
+
+      # The extension this branch built, installed into the PGDG Postgres (same dirs cargo pgrx test used);
+      # then every examples/*.sql on a scratch cluster, keyless (scripts/run-examples.sh).
+      - name: Install the extension for the examples
+        working-directory: pg_pinecone
+        run: cargo pgrx install --pg-config "$PG_CONFIG" --profile ci-test
+
+      - name: Run the SQL examples
+        run: scripts/run-examples.sh "$PG_CONFIG"
 
   # Proves `ALTER EXTENSION pg_pinecone UPDATE` from the latest release (install, restart, update) lands on a
   # catalog identical to a fresh install and keeps the lanes working (scripts/upgrade-drill.sh,
@@ -190,3 +205,15 @@ jobs:
             !/tmp/pg_pinecone-upgrade-drill.*/data
             !/tmp/pg_pinecone-upgrade-drill.*/head-package
             !/tmp/pg_pinecone-upgrade-drill.*/stage
+
+  # Type-checks the app examples; the SQL ones run in pgrx-tests.
+  examples-apps:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install && npm run typecheck
+        working-directory: examples/typescript
+      - run: python3 -m venv /tmp/venv && /tmp/venv/bin/pip install psycopg mypy && /tmp/venv/bin/python -m py_compile examples/python/search.py && /tmp/venv/bin/mypy examples/python/search.py

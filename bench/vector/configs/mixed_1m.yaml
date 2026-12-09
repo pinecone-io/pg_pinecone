@@ -1,0 +1,72 @@
+# Search sharing Postgres with writes: FP32 hnsw and native, unfiltered k = 10 at 1 / 4 / 16 clients, while
+# harness/load.py runs OLTP transactions and vector updates. phase.sh mixed_1m runs it three times: no load, this
+# file's load, and 4x it. The postgres block turns durability and autovacuum back on over pg/tuned*.conf.
+# Each run reloads the table; the updates accumulate across the run's points, so later points see more dead tuples.
+# settle_after_build: VACUUM ANALYZE and CHECKPOINT after each build, so the build's writeback and autovacuum
+# (a 3-5 s OLTP stall after the 4 GB hnsw build, 2026-12-07) stay out of the measurements.
+# A load connection is one transaction at a time: about 30 TPS a connection keeps it ~10% busy even over TCP
+# (7 round trips a transaction), so the generator never queues behind itself (8 connections at 4x fell short, 2026-12-08).
+# oltp_scale 64 at every level: 64 branch rows, so a row lock held across those round trips is rarely waited on.
+name: mixed_1m
+seed: 42
+k: 10
+warmup_queries: 10
+hardness_recall_threshold: 1.0
+min_throughput_seconds: 10.0
+settle_after_build: true
+
+postgres:
+  fsync: "on"
+  synchronous_commit: "on"
+  full_page_writes: "on"
+  wal_level: replica
+  autovacuum: "on"
+  maintenance_work_mem: 8GB
+  min_wal_size: 1GB
+  max_wal_size: 4GB
+
+dataset:
+  kind: real
+  artifact: wikidpr_768d_1m.npz
+  n: 1000000
+  dim: 768
+  n_centers: 1000
+  kmeans_sample: 100000
+  kmeans_iters: 15
+  n_queries: 500
+
+metric: l2
+
+filters:
+  run: []
+
+background_load:
+  oltp_tps: 500
+  oltp_clients: 16
+  oltp_scale: 64
+  vector_updates_per_sec: 50
+  vector_writers: 2
+  baseline_seconds: 30
+
+systems:
+  - name: pgvector_hnsw
+    type: hnsw
+    build_params: {m: 16, ef_construction: 64}
+    sweep_param: ef_search
+    sweep_values: [80, 160]
+
+  - name: pg_pinecone_native
+    type: pg_pinecone_native
+    record_scan_stats: true
+    build_params: {seed: 42, target_recall: 0.95}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    scan_fraction_values: [0, 0.025]
+
+concurrency: [1, 4, 16]
+
+churn:
+  enabled: false
+
+sift1m:
+  enabled: false

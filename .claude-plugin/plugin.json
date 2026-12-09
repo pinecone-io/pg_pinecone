@@ -1,0 +1,9 @@
+{
+  "name": "pg-pinecone",
+  "description": "Skill for agents that use pg_pinecone, Pinecone's Postgres extension: engines, install, first calls, common mistakes, doctor()",
+  "author": { "name": "Pinecone", "url": "https://www.pinecone.io" },
+  "homepage": "https://github.com/pinecone-io/pg_pinecone",
+  "repository": "https://github.com/pinecone-io/pg_pinecone",
+  "license": "Apache-2.0",
+  "keywords": ["postgres", "pgvector", "pinecone", "vector-search"]
+}

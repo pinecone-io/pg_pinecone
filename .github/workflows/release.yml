@@ -346,8 +346,8 @@ jobs:
         with:
           key: pg18-postgresapp
 
-      # The pg18-only disk image, not the combined 14-through-18 image, which
-      # also ends in -18.dmg.
+      # The pg18-only disk image if the latest release has one, else the combined
+      # image that includes 18 (from 3.0 on, the single-version image is the newest major only).
       - name: Install Postgres.app
         if: steps.present.outputs.present == 'true'
         env:
@@ -355,9 +355,10 @@ jobs:
         run: |
           set -euo pipefail
           ASSET=$(gh release view --repo PostgresApp/PostgresApp --json assets \
-            --jq '[.assets[].name | select(test("^Postgres-[0-9.]+-18\\.dmg$"))][0]')
+            --jq '[.assets[].name | select(test("^Postgres-[0-9.]+-18\\.dmg$"))]
+              + [.assets[].name | select(test("^Postgres-[0-9.]+(-[0-9]+)*-18(-[0-9]+)*\\.dmg$"))] | .[0]')
           if [ -z "$ASSET" ] || [ "$ASSET" = "null" ]; then
-            echo "no PostgreSQL 18 Postgres.app disk image on the latest release" >&2
+            echo "no Postgres.app disk image with PostgreSQL 18 on the latest release" >&2
             exit 1
           fi
           echo "Downloading $ASSET"

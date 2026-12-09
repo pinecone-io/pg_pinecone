@@ -6,7 +6,7 @@ export DEBIAN_FRONTEND=noninteractive
 
 PG_VER=17.11-1.pgdg24.04+2
 PGVECTOR_VER=0.8.7-1.pgdg24.04+1
-PGCOMMON_VER=293.pgdg24.04+1
+PGCOMMON_VER=297.pgdg24.04+1
 APT="apt-get -o DPkg::Lock::Timeout=900 -y"
 
 systemctl disable --now unattended-upgrades apt-daily.timer apt-daily-upgrade.timer || true

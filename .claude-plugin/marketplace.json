@@ -1,0 +1,12 @@
+{
+  "name": "pg-pinecone",
+  "description": "Plugins for pg_pinecone, Pinecone's Postgres extension",
+  "owner": { "name": "Pinecone", "url": "https://www.pinecone.io" },
+  "plugins": [
+    {
+      "name": "pg-pinecone",
+      "source": "./",
+      "description": "A skill that teaches an agent to install, query and troubleshoot pg_pinecone"
+    }
+  ]
+}

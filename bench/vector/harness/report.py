@@ -85,6 +85,30 @@ def _sweep_table(sweep: list[dict]) -> list[str]:
     return lines
 
 
+def _fmt_load(op: dict | None) -> str:
+    if not op:
+        return "- | -"
+    return (f"{op['p50_ms']:.1f} / {op['p95_ms']:.1f} / {op['p99_ms']:.1f} / {op['max_ms']:.1f} | "
+            f"{op['achieved_per_sec']:.0f} of {op['target_per_sec']:.0f}/s, {op['errors']} err")
+
+
+def _load_table(sweep: list[dict], baseline: dict | None) -> list[str]:
+    lines = ["| sweep_value | scan_frac | n_conns | search p50 / p95 / p99 ms | OLTP p50 / p95 / p99 / max ms | OLTP rate | "
+             "vector update p50 / p95 / p99 / max ms | update rate |",
+             "|---|---|---|---|---|---|---|---|"]
+    if baseline:
+        lines.append(f"| load alone | - | - | - | {_fmt_load(baseline.get('oltp'))} | "
+                     f"{_fmt_load(baseline.get('vector_update'))} |")
+    for p in sweep:
+        if "load" not in p:
+            continue
+        sfrac = "-" if p.get("scan_fraction") is None else p["scan_fraction"]
+        lines.append(f"| {p['sweep_value']} | {sfrac} | {p['n_conns']} | "
+                     f"{p['p50_ms']:.2f} / {p['p95_ms']:.2f} / {p['p99_ms']:.2f} | "
+                     f"{_fmt_load(p['load'].get('oltp'))} | {_fmt_load(p['load'].get('vector_update'))} |")
+    return lines
+
+
 def _render_query_mode(name: str, mode_res: dict) -> list[str]:
     lines = [f"#### query mode: {name}", "", "Latency at target recall:"]
     lines += _latency_at_recall_table(mode_res["latency_at_recall"])
@@ -182,6 +206,10 @@ def render(results: dict) -> str:
         lines.append("### Unfiltered: raw sweep")
         lines += _sweep_table(sysres["unfiltered"]["sweep"])
         lines.append("")
+        if "load_baseline" in sysres:
+            lines.append("### Unfiltered: under background load")
+            lines += _load_table(sysres["unfiltered"]["sweep"], sysres["load_baseline"])
+            lines.append("")
 
         for col, fres in sysres["filtered"].items():
             if fres.get("not_applicable"):
