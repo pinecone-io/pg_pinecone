@@ -137,8 +137,8 @@ not at all.
 A user-facing error is a `backend::SqlError`: a real SQLSTATE, a message that says what is wrong, and a
 HINT that names the next SQL to run. `error!()` raises XX000 and is only for can't-happen internals
 (a corrupt registry row, extension-owned SQL failing); mark each one `// internal` on the line above.
-`scripts/check-error-macros.py` (the `lint` job) fails on an unmarked `error!()`, on `ereport!()` and on
-`error_with_hint()`.
+`scripts/check-error-macros.py` (the `lint` job) fails on an unmarked `error!()`, on `ereport!(ERROR, ..)` (a
+WARNING/NOTICE with a SQLSTATE is fine) and on `error_with_hint()`.
 
 | Class | SQLSTATE | Constructor | Example |
 |---|---|---|---|
@@ -156,6 +156,9 @@ HINT that names the next SQL to run. `error!()` raises XX000 and is only for can
 | Pinecone 5xx or malformed answer | 58000 | `SqlError::new` | `unexpected status 503` |
 | Pinecone timeout / unreachable | 08006 / 08001 | `SqlError::new` | `request timed out` |
 | Pinecone monthly quota / rate limit | 53400 / 58030 | `SqlError::new` | `backend::Limit429` |
+
+A shape Postgres already names keeps its code (42703 missing column, 42804 wrong type, 42809 wrong relation kind,
+42P16, 23502, 2BP01), not `invalid`.
 
 Keep the prefix (`pinecone.track: ...`) in the message, since docs and tests key on it; the fix, which used
 to follow ` — `, is the HINT. Setup, credential and reachability hints end with

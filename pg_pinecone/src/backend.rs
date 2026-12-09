@@ -1072,10 +1072,7 @@ mod tests {
             );
             let hint = sql.hint.as_deref().unwrap_or_default();
             if doctor {
-                assert!(
-                    hint.ends_with(DOCTOR_HINT) || hint.contains(DOCTOR_HINT),
-                    "{shown}: {hint}"
-                );
+                assert!(hint.contains(DOCTOR_HINT), "{shown}: {hint}");
             }
             assert!(
                 !sql.message.contains(" — "),

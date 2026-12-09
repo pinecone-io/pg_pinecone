@@ -17,13 +17,17 @@ def main():
     bad = []
     internal = 0
     for path in sorted(pathlib.Path("pg_pinecone/src").rglob("*.rs")):
-        lines = path.read_text().split("\n")
+        src = path.read_text()
+        lines = src.split("\n")
+        # BANNED spans lines (rustfmt splits ereport!( ERROR, ..); blank comments first, keep offsets
+        code = "\n".join("" if l.strip().startswith("//") else l for l in lines)
+        for m in BANNED.finditer(code):
+            line_no = code.count("\n", 0, m.start(2)) + 1
+            bad.append(f"{path}:{line_no}: use backend::SqlError instead of ereport!(ERROR)/error_with_hint()")
         for i, line in enumerate(lines):
             text = line.strip()
             if text.startswith("//"):
                 continue
-            if BANNED.search(line):
-                bad.append(f"{path}:{i + 1}: use backend::SqlError instead of ereport!()/error_with_hint()")
             if not ERROR.search(line):
                 continue
             prev = next((l.strip() for l in reversed(lines[:i]) if l.strip()), "")
