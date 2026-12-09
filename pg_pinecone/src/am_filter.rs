@@ -93,6 +93,7 @@ pub(crate) unsafe fn decode_keys(scan: pg_sys::IndexScanDesc, kind: FilterKind) 
             return KeyDecode::Unkeyed;
         }
         if kind == FilterKind::None {
+            // internal
             error!(
                 "pg_pinecone: scan keys supplied for a pg_pinecone index with no filter column — should \
                  be unreachable"
@@ -102,6 +103,7 @@ pub(crate) unsafe fn decode_keys(scan: pg_sys::IndexScanDesc, kind: FilterKind) 
         let mut decoded: Option<EqKey> = None;
         for key in keys {
             if key.sk_attno != 2 || key.sk_strategy != 1 {
+                // internal
                 error!(
                     "pg_pinecone: unexpected scan key (attno {}, strategy {}) — the pg_pinecone access \
                      method only supports equality on its filter column",
@@ -115,6 +117,7 @@ pub(crate) unsafe fn decode_keys(scan: pg_sys::IndexScanDesc, kind: FilterKind) 
             }
             let key_kind = kind_for_subtype(key.sk_subtype, kind);
             if (key_kind == FilterKind::Text) != (kind == FilterKind::Text) {
+                // internal
                 error!(
                     "pg_pinecone: scan key of another type than the filter column — should be \
                      unreachable"

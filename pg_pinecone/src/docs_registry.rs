@@ -68,6 +68,7 @@ fn tables_owner() -> pg_sys::Oid {
             relid.into_datum().expect("pg_sys::Oid is never SQL NULL"),
         );
         if tuple.is_null() {
+            // internal
             error!("pg_pinecone: the document registry pinecone.doc_tables is missing");
         }
         let owner = (*pg_sys::heap_tuple_get_struct::<pg_sys::FormData_pg_class>(tuple)).relowner;

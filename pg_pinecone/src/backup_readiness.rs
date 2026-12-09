@@ -69,15 +69,17 @@ fn readiness_row(tbl: &PgRelation, func: &str) -> RegistryRow {
     let relid = tbl.oid();
     let display = catalog::display_name(tbl);
     let row = registry::lookup(relid).unwrap_or_else(|| {
-        error!(
-            "{func}: {display} is not tracked — run pinecone.track(...) or pinecone.promote(...) first"
-        )
+        crate::backend::undefined(format!("{func}: {display} is not tracked"))
+            .hint(format!("SELECT pinecone.promote('{display}', ...) first"))
+            .raise()
     });
     if row.mode != "remote" {
-        error!(
-            "{func}: {display} is not promoted (mode = '{}') — run pinecone.promote(...) first",
+        crate::backend::wrong_state(format!(
+            "{func}: {display} is not promoted (mode = '{}')",
             row.mode
-        );
+        ))
+        .hint(format!("SELECT pinecone.promote('{display}', ...) first"))
+        .raise();
     }
     row
 }

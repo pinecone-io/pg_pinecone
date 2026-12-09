@@ -7,7 +7,15 @@
 use pg_pinecone_client::{EmbedRequest, RerankRequest};
 use pgrx::prelude::*;
 
-use crate::backend::{client_for_effective_key, raise, require_text, require_text_array};
+use crate::backend::{
+    self, DOCTOR_HINT, SqlError, client_for_effective_key, raise, require_text, require_text_array,
+};
+
+/// Pinecone answered, but not with what the API promises.
+fn malformed(message: impl Into<String>) -> SqlError {
+    SqlError::new(PgSqlErrorCode::ERRCODE_SYSTEM_ERROR, message)
+        .hint(format!("retry; {DOCTOR_HINT}"))
+}
 
 /// Implements `pinecone.embed`: embeds a single input, returning its vector.
 pub(crate) fn embed(
@@ -26,9 +34,9 @@ pub(crate) fn embed(
         .embed(&request)
         .unwrap_or_else(|e| raise(e));
 
-    embeddings
-        .pop()
-        .unwrap_or_else(|| error!("pinecone.embed: Pinecone returned no embedding for the input"))
+    embeddings.pop().unwrap_or_else(|| {
+        malformed("pinecone.embed: Pinecone returned no embedding for the input").raise()
+    })
 }
 
 /// Implements `pinecone.embed_batch`: embeds each of `inputs`, returning
@@ -84,10 +92,11 @@ pub(crate) fn rerank(
         .into_iter()
         .map(|r| {
             let document = documents.get(r.index).cloned().unwrap_or_else(|| {
-                error!(
+                malformed(format!(
                     "pinecone.rerank: Pinecone returned out-of-range document index {}",
                     r.index
-                )
+                ))
+                .raise()
             });
             (r.index as i32 + 1, document, r.score)
         })
@@ -98,7 +107,11 @@ pub(crate) fn rerank(
 /// raising a clear error for a negative value; `None` (no limit) passes through.
 fn require_non_negative_top_n(top_n: Option<i32>) -> Option<u32> {
     top_n.map(|n| {
-        u32::try_from(n)
-            .unwrap_or_else(|_| error!("pinecone.rerank: top_n must be non-negative, got {n}"))
+        u32::try_from(n).unwrap_or_else(|_| {
+            backend::invalid(format!(
+                "pinecone.rerank: top_n must be non-negative, got {n}"
+            ))
+            .raise()
+        })
     })
 }

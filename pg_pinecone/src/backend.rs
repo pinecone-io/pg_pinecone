@@ -257,11 +257,13 @@ pub(crate) fn effective_credentials() -> EffectiveCredentials {
 /// The two-remedy error shared by every [`effective_credentials`] failure —
 /// whether because nothing is stored or because the caller can't read it.
 fn no_effective_api_key_error() -> ! {
-    error!(
-        "pg_pinecone: no API key available — either SET pinecone.api_key = '<your key>' for this \
-         session, or have an owner/superuser run pinecone.set_api_key('<your key>') and \
-         GRANT SELECT ON pinecone.secret TO <your role> (pinecone.doctor() checks the setup)"
-    )
+    no_credentials("pg_pinecone: no API key available")
+        .hint(format!(
+            "SET pinecone.api_key = '<your key>' for this session, or have an owner/superuser run \
+             pinecone.set_api_key('<your key>') and GRANT SELECT ON pinecone.secret TO <your role>; \
+             {DOCTOR_HINT} checks the setup"
+        ))
+        .raise()
 }
 
 /// Which credential-resolution strategy [`client_for_drain`] should use —
@@ -313,10 +315,11 @@ pub(crate) fn stored_credentials() -> EffectiveCredentials {
     .expect("pg_pinecone: pinecone.secret query failed (worker credentials)");
     let key = key.unwrap_or_default();
     if key.is_empty() {
-        error!(
-            "pg_pinecone: no API key stored — the pg_pinecone worker needs pinecone.set_api_key(...) \
-             before it can drain any async table"
-        );
+        no_credentials("pg_pinecone: no API key stored")
+            .hint(format!(
+                "SELECT pinecone.set_api_key('<your key>'); {DOCTOR_HINT}"
+            ))
+            .raise();
     }
     EffectiveCredentials {
         api_key: key,
@@ -459,10 +462,12 @@ pub(crate) const MAX_ID_LEN: usize = 512;
 /// Raises a clear Postgres error if `id` exceeds [`MAX_ID_LEN`].
 pub(crate) fn require_id_len(id: &str) {
     if id.len() > MAX_ID_LEN {
-        error!(
+        limit(format!(
             "pg_pinecone: id '{id}' is {} bytes, exceeding Pinecone's {MAX_ID_LEN}-byte id limit",
             id.len()
-        );
+        ))
+        .hint("shorten the id, or pass a different id_column")
+        .raise();
     }
 }
 
@@ -498,17 +503,18 @@ pub(crate) fn require_real_vector(
     values: Option<Vec<Option<f32>>>,
 ) -> Vec<f32> {
     let elements = values.unwrap_or_else(|| {
-        error!("{func}: {arg} must not be NULL — pass a real[] vector, e.g. ARRAY[0.1, 0.2, 0.3]")
+        null_arg(format!("{func}: {arg} must not be NULL"))
+            .hint("pass a real[] vector, e.g. ARRAY[0.1, 0.2, 0.3]")
+            .raise()
     });
     elements
         .into_iter()
         .enumerate()
         .map(|(i, v)| {
             v.unwrap_or_else(|| {
-                error!(
-                    "{func}: {arg}[{}] is NULL — all vector elements must be non-NULL",
-                    i + 1
-                )
+                null_arg(format!("{func}: {arg}[{}] is NULL", i + 1))
+                    .hint("all vector elements must be non-NULL")
+                    .raise()
             })
         })
         .collect()
@@ -520,7 +526,9 @@ pub(crate) fn require_real_vector(
 pub(crate) fn require_text(func: &str, arg: &str, value: Option<&str>) -> String {
     value
         .unwrap_or_else(|| {
-            error!("{func}: {arg} must not be NULL — pass a text value, e.g. 'example text'")
+            null_arg(format!("{func}: {arg} must not be NULL"))
+                .hint("pass a text value, e.g. 'example text'")
+                .raise()
         })
         .to_string()
 }
@@ -534,17 +542,18 @@ pub(crate) fn require_text_array(
     values: Option<Vec<Option<String>>>,
 ) -> Vec<String> {
     let elements = values.unwrap_or_else(|| {
-        error!("{func}: {arg} must not be NULL — pass a text[] array, e.g. ARRAY['a', 'b']")
+        null_arg(format!("{func}: {arg} must not be NULL"))
+            .hint("pass a text[] array, e.g. ARRAY['a', 'b']")
+            .raise()
     });
     elements
         .into_iter()
         .enumerate()
         .map(|(i, v)| {
             v.unwrap_or_else(|| {
-                error!(
-                    "{func}: {arg}[{}] is NULL — all {arg} elements must be non-NULL",
-                    i + 1
-                )
+                null_arg(format!("{func}: {arg}[{}] is NULL", i + 1))
+                    .hint(format!("all {arg} elements must be non-NULL"))
+                    .raise()
             })
         })
         .collect()
@@ -554,8 +563,9 @@ pub(crate) fn require_text_array(
 /// into a `u32`, raising a clear Postgres error (rather than a silent wrap) for
 /// a negative value. `func`/`arg` name the SQL function and argument in the message.
 pub(crate) fn require_non_negative_u32(func: &str, arg: &str, value: i32) -> u32 {
-    u32::try_from(value)
-        .unwrap_or_else(|_| error!("{func}: {arg} must be non-negative, got {value}"))
+    u32::try_from(value).unwrap_or_else(|_| {
+        invalid(format!("{func}: {arg} must be non-negative, got {value}")).raise()
+    })
 }
 
 /// Reads and validates `pinecone.scan_factor`/`pinecone.max_candidates` for a
@@ -568,9 +578,11 @@ pub(crate) fn drn_query_tuning() -> (Option<f64>, Option<u32>) {
     let scan_factor = match scan_factor {
         0.0 => None,
         f if (0.5..=4.0).contains(&f) => Some(f),
-        f => error!(
+        f => invalid(format!(
             "pg_pinecone: pinecone.scan_factor must be 0 (omit) or between 0.5 and 4.0, got {f}"
-        ),
+        ))
+        .hint("SET pinecone.scan_factor = 0, or a value between 0.5 and 4.0")
+        .raise(),
     };
     let max_candidates = match MAX_CANDIDATES.get() {
         0 => None,
@@ -579,7 +591,105 @@ pub(crate) fn drn_query_tuning() -> (Option<f64>, Option<u32>) {
     (scan_factor, max_candidates)
 }
 
-/// Raises a Postgres ERROR with an explicit SQLSTATE and optional DETAIL/HINT:
+/// A Postgres ERROR with a real SQLSTATE: the message says what is wrong, the HINT the next SQL to
+/// run. `error!()` (XX000) is for can't-happen internal errors only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SqlError {
+    pub(crate) code: PgSqlErrorCode,
+    pub(crate) message: String,
+    pub(crate) detail: Option<String>,
+    pub(crate) hint: Option<String>,
+}
+
+impl SqlError {
+    pub(crate) fn new(code: PgSqlErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            detail: None,
+            hint: None,
+        }
+    }
+
+    pub(crate) fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub(crate) fn hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub(crate) fn raise(self) -> ! {
+        error_with_code(
+            self.code,
+            self.message,
+            self.detail.as_deref(),
+            self.hint.as_deref(),
+        )
+    }
+}
+
+/// Ends every setup, credential and reachability hint.
+pub(crate) const DOCTOR_HINT: &str = "SELECT * FROM pinecone.doctor()";
+
+macro_rules! shorthand {
+    ($($(#[$doc:meta])* $name:ident => $code:ident,)*) => {$(
+        $(#[$doc])*
+        pub(crate) fn $name(message: impl Into<String>) -> SqlError {
+            SqlError::new(PgSqlErrorCode::$code, message)
+        }
+    )*};
+}
+
+shorthand! {
+    /// 22023: bad argument value, shape or unknown name.
+    invalid => ERRCODE_INVALID_PARAMETER_VALUE,
+    /// 22004: a required argument or element is NULL.
+    null_arg => ERRCODE_NULL_VALUE_NOT_ALLOWED,
+    /// 22000: vector content (non-finite component, dimension mismatch).
+    bad_data => ERRCODE_DATA_EXCEPTION,
+    /// 55000: tracked or indexed, but in the wrong mode or state.
+    wrong_state => ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+    /// 42704: not tracked, or index/namespace/backup not found.
+    undefined => ERRCODE_UNDEFINED_OBJECT,
+    /// 42710: already exists, owned or managed.
+    duplicate => ERRCODE_DUPLICATE_OBJECT,
+    /// 0A000: a combination pg_pinecone refuses by design.
+    unsupported => ERRCODE_FEATURE_NOT_SUPPORTED,
+    /// 42501: must own, missing SELECT, Pinecone plan refusal.
+    no_privilege => ERRCODE_INSUFFICIENT_PRIVILEGE,
+    /// 28000: no key, bad key.
+    no_credentials => ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION,
+    /// 54000: id, namespace, dimension or row-count caps.
+    limit => ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+    /// XX002: a native index page the reader cannot trust.
+    corrupt_index => ERRCODE_INDEX_CORRUPTED,
+}
+
+/// `REINDEX INDEX <name>` for `index`, the HINT of every unreadable-index error.
+pub(crate) fn reindex_hint(index: pg_sys::Relation) -> String {
+    // SAFETY: the caller holds `index` open; only its relname is read.
+    let name = unsafe { pgrx::PgRelation::from_pg(index) }
+        .name()
+        .to_string();
+    format!("REINDEX INDEX {}", pgrx::spi::quote_identifier(name))
+}
+
+/// XX002 for a native index page the reader cannot trust.
+pub(crate) fn corrupt_index_error(index: pg_sys::Relation, message: String) -> ! {
+    corrupt_index(message).hint(reindex_hint(index)).raise()
+}
+
+macro_rules! corrupt {
+    ($index:expr, $($arg:tt)+) => {
+        $crate::backend::corrupt_index_error($index, format!($($arg)+))
+    };
+}
+pub(crate) use corrupt;
+
+/// Raises a Postgres ERROR with an explicit SQLSTATE and optional DETAIL/HINT; see [`SqlError`]:
 /// `error!()` is always XX000, and `ereport!()` takes a DETAIL but no HINT.
 pub(crate) fn error_with_code(
     code: PgSqlErrorCode,
@@ -599,16 +709,6 @@ pub(crate) fn error_with_code(
     unreachable!()
 }
 
-/// Raises a Postgres ERROR with a HINT (SQLSTATE 21000).
-pub(crate) fn error_with_hint(message: String, hint: String) -> ! {
-    error_with_code(
-        PgSqlErrorCode::ERRCODE_CARDINALITY_VIOLATION,
-        message,
-        None,
-        Some(&hint),
-    )
-}
-
 /// Reads a `GucSetting<Option<CString>>`-typed GUC (e.g. `pinecone.api_key`)
 /// as an owned `String`, treating an unset GUC as empty rather than `None` —
 /// every caller here (and `am::ambuild`'s `pinecone.am_cloud`/`am_region`
@@ -620,69 +720,105 @@ pub(crate) fn guc_string(setting: &GucSetting<Option<CString>>) -> String {
         .unwrap_or_default()
 }
 
-/// Maps every client error to a Postgres `ERROR` stating the cause and the fix.
+/// Maps every client error to a Postgres `ERROR`: the cause as the message, the fix as the HINT.
 /// Never echoes the API key, since none of these variants carry it.
 pub(crate) fn raise(err: ClientError) -> ! {
+    explain(err).raise()
+}
+
+/// The pure half of [`raise`]: the SQLSTATE, message and HINT for a client error.
+pub(crate) fn explain(err: ClientError) -> SqlError {
+    use PgSqlErrorCode as Code;
     match err {
-        ClientError::MissingApiKey => error!(
-            "pg_pinecone: pinecone.api_key is not set — run: SET pinecone.api_key = '<your key>' \
-             (this session), or ALTER ROLE <role> SET pinecone.api_key = '<your key>' \
-             (persistent, but readable by all users via pg_db_role_setting); \
-             pinecone.doctor() checks the setup"
-        ),
-        ClientError::IndexNotFound { index } => error!(
-            "pg_pinecone: index '{index}' not found — check the index name and that pinecone.api_key \
-             belongs to the right project"
-        ),
-        ClientError::BackupNotFound { backup_id } => error!(
-            "pg_pinecone: backup '{backup_id}' not found — check the backup id and that pinecone.api_key \
-             belongs to the right project"
-        ),
-        ClientError::NamespaceNotFound { namespace } => error!(
-            "pg_pinecone: namespace '{namespace}' not found — nothing has been written to it, or it \
-             was already deleted"
-        ),
-        ClientError::Auth => error!(
-            "pg_pinecone: authentication failed — check that pinecone.api_key is valid and has access \
-             to this project; pinecone.doctor() tells a bad key from a plan refusal or a network failure"
-        ),
-        ClientError::BadRequest { message } => raise_text(
-            format!("pg_pinecone: Pinecone rejected the request: {message}"),
+        ClientError::MissingApiKey => no_credentials("pg_pinecone: pinecone.api_key is not set")
+            .hint(format!(
+                "SET pinecone.api_key = '<your key>' for this session, or ALTER ROLE <role> SET \
+                 pinecone.api_key = '<your key>' (persistent, readable via pg_db_role_setting); \
+                 then {DOCTOR_HINT}"
+            )),
+        ClientError::IndexNotFound { index } => {
+            undefined(format!("pg_pinecone: index '{index}' not found")).hint(format!(
+                "check the index name and that pinecone.api_key belongs to the right project; \
+                 {DOCTOR_HINT}"
+            ))
+        }
+        ClientError::BackupNotFound { backup_id } => {
+            undefined(format!("pg_pinecone: backup '{backup_id}' not found")).hint(format!(
+                "check the backup id and that pinecone.api_key belongs to the right project; \
+                 {DOCTOR_HINT}"
+            ))
+        }
+        ClientError::NamespaceNotFound { namespace } => {
+            undefined(format!("pg_pinecone: namespace '{namespace}' not found"))
+                .hint("nothing has been written to it, or it was already deleted")
+        }
+        ClientError::Auth => no_credentials("pg_pinecone: authentication failed").hint(format!(
+            "check that pinecone.api_key is valid and has access to this project; {DOCTOR_HINT} \
+             tells a bad key from a plan refusal or a network failure"
+        )),
+        ClientError::BadRequest { message } => marked(
+            invalid(format!(
+                "pg_pinecone: Pinecone rejected the request: {message}"
+            )),
             &message,
         ),
         ClientError::Conflict { name } => {
-            error!("pg_pinecone: index '{name}' already exists")
+            duplicate(format!("pg_pinecone: index '{name}' already exists"))
+                .hint("pass a different index_name, or delete the index in Pinecone")
         }
-        ClientError::InsecureUrl { reason } => error!(
-            "pg_pinecone: refusing to send the API key over an insecure connection: {reason} — \
-             check pinecone.control_plane_url, or the URL pinecone.set_api_key stored"
-        ),
-        ClientError::Timeout { ms } => error!(
-            "pg_pinecone: request timed out after {ms}ms — raise pinecone.timeout_ms if the index is \
-             slow to respond, or run pinecone.doctor()"
-        ),
-        ClientError::Transport { url, reason } => error!(
-            "pg_pinecone: could not reach {url}: {reason} — check pinecone.control_plane_url and \
-             network connectivity (pinecone.doctor() checks both)"
-        ),
-        ClientError::Api { status, message } => raise_text(
-            format!("pg_pinecone: Pinecone returned unexpected status {status}: {message}"),
-            &message,
-        ),
+        ClientError::InsecureUrl { reason } => invalid(format!(
+            "pg_pinecone: refusing to send the API key over an insecure connection: {reason}"
+        ))
+        .hint(format!(
+            "use an https:// URL: SET pinecone.control_plane_url = 'https://...', or re-run \
+             pinecone.set_api_key('<key>', 'https://api.pinecone.io') for a stored URL; \
+             {DOCTOR_HINT}"
+        )),
+        ClientError::Timeout { ms } => SqlError::new(
+            Code::ERRCODE_CONNECTION_FAILURE,
+            format!("pg_pinecone: request timed out after {ms}ms"),
+        )
+        .hint(format!(
+            "SET pinecone.timeout_ms to a higher value if the index is slow to respond; \
+             {DOCTOR_HINT} times one request"
+        )),
+        ClientError::Transport { url, reason } => SqlError::new(
+            Code::ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION,
+            format!("pg_pinecone: could not reach {url}: {reason}"),
+        )
+        .hint(format!(
+            "check pinecone.control_plane_url and network connectivity; {DOCTOR_HINT} checks both"
+        )),
+        ClientError::Api { status, message } => {
+            let text =
+                format!("pg_pinecone: Pinecone returned unexpected status {status}: {message}");
+            if let Some(limit) = classify_429(status, &message) {
+                return SqlError::new(limit.sqlstate(), text).hint(limit.hint());
+            }
+            match status {
+                403 => no_privilege(text).hint(
+                    "upgrade the Pinecone plan, choose a model your plan allows, or free an index",
+                ),
+                404 => undefined(text).hint(
+                    "check the index name and that pinecone.api_key belongs to the right project",
+                ),
+                400..=499 => marked(invalid(text), &message),
+                _ => SqlError::new(Code::ERRCODE_SYSTEM_ERROR, text).hint(format!(
+                    "transient: retry in a moment (queued writes retry automatically); \
+                     {DOCTOR_HINT} checks reachability"
+                )),
+            }
+        }
     }
 }
 
-/// Raises `text`; one that [`partition_lane::explain_first_write`] marked also gets its hint.
-fn raise_text(text: String, source: &str) -> ! {
+/// Adds the namespace-limit hint to a refusal [`partition_lane::explain_first_write`] marked.
+fn marked(err: SqlError, source: &str) -> SqlError {
     if source.contains(partition_lane::NEW_NAMESPACE_MARK) {
-        error_with_code(
-            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-            text,
-            None,
-            Some(partition_lane::NAMESPACE_LIMIT_HINT),
-        )
+        err.hint(partition_lane::NAMESPACE_LIMIT_HINT)
+    } else {
+        err
     }
-    error!("{text}")
 }
 
 #[cfg(test)]
@@ -833,6 +969,139 @@ mod tests {
         ];
         for err in &table_wide {
             assert!(!fails_one_partition(err), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn explain_maps_every_client_error_to_its_sqlstate() {
+        use PgSqlErrorCode as Code;
+        let cases = [
+            (
+                ClientError::MissingApiKey,
+                Code::ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION,
+                true,
+            ),
+            (
+                ClientError::Auth,
+                Code::ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION,
+                true,
+            ),
+            (
+                ClientError::IndexNotFound { index: "i".into() },
+                Code::ERRCODE_UNDEFINED_OBJECT,
+                true,
+            ),
+            (
+                ClientError::BackupNotFound {
+                    backup_id: "b".into(),
+                },
+                Code::ERRCODE_UNDEFINED_OBJECT,
+                true,
+            ),
+            (
+                ClientError::NamespaceNotFound {
+                    namespace: "n".into(),
+                },
+                Code::ERRCODE_UNDEFINED_OBJECT,
+                false,
+            ),
+            (
+                ClientError::BadRequest {
+                    message: "no".into(),
+                },
+                Code::ERRCODE_INVALID_PARAMETER_VALUE,
+                false,
+            ),
+            (
+                ClientError::Conflict { name: "i".into() },
+                Code::ERRCODE_DUPLICATE_OBJECT,
+                false,
+            ),
+            (
+                ClientError::InsecureUrl {
+                    reason: "http".into(),
+                },
+                Code::ERRCODE_INVALID_PARAMETER_VALUE,
+                true,
+            ),
+            (
+                ClientError::Timeout { ms: 5 },
+                Code::ERRCODE_CONNECTION_FAILURE,
+                true,
+            ),
+            (
+                ClientError::Transport {
+                    url: "https://h".into(),
+                    reason: "reset".into(),
+                },
+                Code::ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION,
+                true,
+            ),
+            (
+                api(403, "plan"),
+                Code::ERRCODE_INSUFFICIENT_PRIVILEGE,
+                false,
+            ),
+            (api(404, "gone"), Code::ERRCODE_UNDEFINED_OBJECT, false),
+            (
+                api(429, WRITE_UNITS),
+                Code::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED,
+                false,
+            ),
+            (api(429, RATE), Code::ERRCODE_IO_ERROR, false),
+            (api(500, "boom"), Code::ERRCODE_SYSTEM_ERROR, true),
+            (
+                api(200, "could not parse response body as JSON: expected value"),
+                Code::ERRCODE_SYSTEM_ERROR,
+                true,
+            ),
+        ];
+        for (err, code, doctor) in cases {
+            let shown = format!("{err:?}");
+            let sql = explain(err);
+            assert_eq!(sql.code, code, "{shown}");
+            assert!(
+                sql.message.starts_with("pg_pinecone: "),
+                "{shown}: {}",
+                sql.message
+            );
+            let hint = sql.hint.as_deref().unwrap_or_default();
+            if doctor {
+                assert!(
+                    hint.ends_with(DOCTOR_HINT) || hint.contains(DOCTOR_HINT),
+                    "{shown}: {hint}"
+                );
+            }
+            assert!(
+                !sql.message.contains(" — "),
+                "the fix belongs in the HINT: {}",
+                sql.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_marked_first_write_keeps_the_namespace_hint_and_an_unmarked_one_has_none() {
+        let marked = format!("limit reached {} item", partition_lane::NEW_NAMESPACE_MARK);
+        for err in [
+            ClientError::BadRequest {
+                message: marked.clone(),
+            },
+            api(422, &marked),
+        ] {
+            let sql = explain(err);
+            assert_eq!(
+                sql.hint.as_deref(),
+                Some(partition_lane::NAMESPACE_LIMIT_HINT)
+            );
+        }
+        for err in [
+            ClientError::BadRequest {
+                message: "dimension".into(),
+            },
+            api(422, "dimension"),
+        ] {
+            assert_eq!(explain(err).hint, None);
         }
     }
 }

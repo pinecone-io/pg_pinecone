@@ -17,6 +17,22 @@ use pgrx::{
 };
 use serde_json::{Value, json};
 
+/// A filter the translator refused: a user mistake, not a bug.
+fn filter_error(message: String) -> ! {
+    backend::invalid(message)
+        .hint("fix the filter, or (remote) add the column to metadata_columns and re-promote")
+        .raise()
+}
+
+/// The registry no longer matches the table (a column was dropped or retyped).
+fn drifted(message: String, display: &str) -> ! {
+    backend::wrong_state(message)
+        .hint(format!(
+            "SELECT pinecone.demote('{display}') then promote it again"
+        ))
+        .raise()
+}
+
 use crate::{
     backend::{self, error_with_code, require_non_negative_u32, require_real_vector},
     catalog,
@@ -43,17 +59,21 @@ pub(crate) fn topk(
     let display = catalog::display_name(&tbl);
 
     let row = registry::lookup_for_reader(relid, &display).unwrap_or_else(|| {
-        error!("pinecone.topk: table {display} is not tracked — run pinecone.track(...) first")
+        backend::undefined(format!("pinecone.topk: table {display} is not tracked"))
+            .hint(format!("SELECT pinecone.track('{display}') first"))
+            .raise()
     });
     registry::require_not_am(&row, "pinecone.topk", &display);
 
     let query = require_real_vector("pinecone.topk", "query", query);
     if query.len() as i32 != row.dimension {
-        error!(
+        backend::bad_data(format!(
             "pinecone.topk: query has {} dimensions, but {display} is tracked with dimension {}",
             query.len(),
             row.dimension
-        );
+        ))
+        .hint(format!("pass a query vector of {} elements", row.dimension))
+        .raise();
     }
     let k = require_non_negative_u32("pinecone.topk", "k", k);
     let bound = bind_partition(
@@ -77,6 +97,7 @@ pub(crate) fn topk(
         // exactly like `'local'` mode, until the worker flips the row to
         // `'remote'` — never serve a partial namespace.
         "promoting" => topk_local(&tbl, &row, query, k, filter, bound.as_deref()),
+        // internal
         other => error!("pinecone.topk: table {display} has unknown registry mode '{other}'"),
     }
 }
@@ -101,14 +122,22 @@ fn topk_local(
     // exactly, so this is normally unreachable in practice) — a clear error
     // naming `attach_storage` beats a silently-empty/wrong result.
     if row.storage == "detached" {
-        error!(
-            "pinecone.topk: {} is detached (storage = 'detached') — its local vector column is \
-             remote-only; run pinecone.attach_storage(...) first",
+        backend::wrong_state(format!(
+            "pinecone.topk: {} is detached (storage = 'detached')",
             catalog::display_name(tbl)
-        );
+        ))
+        .hint(format!(
+            "its local vector column is remote-only; SELECT pinecone.attach_storage('{}') first",
+            catalog::display_name(tbl)
+        ))
+        .raise();
     }
 
-    let vector_ns = catalog::pgvector_namespace().unwrap_or_else(|e| error!("pinecone.topk: {e}"));
+    let vector_ns = catalog::pgvector_namespace().unwrap_or_else(|e| {
+        backend::wrong_state(format!("pinecone.topk: {e}"))
+            .hint("CREATE EXTENSION vector")
+            .raise()
+    });
     let op = metric_operator(&row.metric);
     let operator = format!("OPERATOR({}.{op})", quote_identifier(&vector_ns));
     let vector_type = quote_qualified_identifier(vector_ns.as_str(), "vector");
@@ -137,7 +166,7 @@ fn topk_local(
     if let Some(filter_value) = filter_value {
         let columns = filter_columns(tbl.oid());
         let where_clause = filter::translate(&filter_value.0, &columns)
-            .unwrap_or_else(|e| error!("pinecone.topk: {e}"));
+            .unwrap_or_else(|e| filter_error(format!("pinecone.topk: {e}")));
         sql.push_str(" AND ");
         sql.push_str(&where_clause);
     }
@@ -149,12 +178,15 @@ fn topk_local(
     Spi::connect(|client| {
         client
             .select(&sql, None, &[DatumWithOid::from(query)])
+            // internal
             .unwrap_or_else(|e| error!("pinecone.topk: {e}"))
             .map(|r| {
                 let id = r
                     .get_by_name::<String, _>("id")
+                    // internal
                     .unwrap_or_else(|e| error!("pinecone.topk: failed to read id: {e}"))
                     .unwrap_or_else(|| {
+                        // internal
                         error!(
                             "pinecone.topk: id unexpectedly NULL — should be unreachable, id_column \
                              is the table's primary key"
@@ -162,8 +194,10 @@ fn topk_local(
                     });
                 let distance = r
                     .get_by_name::<f64, _>("distance")
+                    // internal
                     .unwrap_or_else(|e| error!("pinecone.topk: failed to read distance: {e}"))
                     .unwrap_or_else(|| {
+                        // internal
                         error!(
                             "pinecone.topk: distance unexpectedly NULL — should be unreachable, the \
                              query excludes rows with a NULL {vcol}"
@@ -188,7 +222,8 @@ fn topk_remote(
     bound: Option<&str>,
 ) -> Vec<(String, f64)> {
     let filter_json = filter_arg.map(|f| {
-        validate_remote_filter(tbl, &f.0, row).unwrap_or_else(|e| error!("pinecone.topk: {e}"));
+        validate_remote_filter(tbl, &f.0, row)
+            .unwrap_or_else(|e| filter_error(format!("pinecone.topk: {e}")));
         f.0
     });
 
@@ -277,18 +312,24 @@ fn ids_in_partition(
     ids: Vec<String>,
 ) -> HashSet<String> {
     let id_type = catalog::column_type(row.relid, &row.id_column).unwrap_or_else(|| {
-        error!(
-            "pinecone.topk: id column \"{}\" of {display} no longer exists",
-            row.id_column
+        drifted(
+            format!(
+                "pinecone.topk: id column \"{}\" of {display} no longer exists",
+                row.id_column
+            ),
+            display,
         )
     });
     let partition_type = catalog::column_type(row.relid, &spec.column)
         .filter(|typname| PartitionKind::from_typname(typname) == Some(spec.kind))
         .unwrap_or_else(|| {
-            error!(
-                "pinecone.topk: partition column \"{}\" of {display} no longer exists or has \
-                 another type",
-                spec.column
+            drifted(
+                format!(
+                    "pinecone.topk: partition column \"{}\" of {display} no longer exists or \
+                     has another type",
+                    spec.column
+                ),
+                display,
             )
         });
     let sql = recheck_sql(
@@ -301,10 +342,13 @@ fn ids_in_partition(
     Spi::connect(|client| {
         client
             .select(&sql, None, &[ids.into(), value.into()])
+            // internal
             .unwrap_or_else(|e| error!("pinecone.topk: {e}"))
             .map(|r| {
                 r.get_by_name::<String, _>("id")
+                    // internal
                     .unwrap_or_else(|e| error!("pinecone.topk: failed to read id: {e}"))
+                    // internal
                     .unwrap_or_else(|| error!("pinecone.topk: id unexpectedly NULL"))
             })
             .collect()
@@ -455,6 +499,7 @@ pub(crate) fn score_to_distance(metric: &str, score: f32) -> f64 {
         "cosine" => 1.0 - score as f64,
         "l2" => (score.max(0.0) as f64).sqrt(),
         "ip" => -(score as f64),
+        // internal
         other => error!("pinecone.topk: table has unknown registry metric '{other}'"),
     }
 }
@@ -537,6 +582,7 @@ fn metric_operator(metric: &str) -> &'static str {
         "cosine" => "<=>",
         "l2" => "<->",
         "ip" => "<#>",
+        // internal
         other => error!("pinecone.topk: table has unknown registry metric '{other}'"),
     }
 }

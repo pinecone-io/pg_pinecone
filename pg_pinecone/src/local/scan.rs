@@ -584,6 +584,7 @@ pub(crate) fn kind_for_subtype(subtype: pg_sys::Oid, column_kind: FilterKind) ->
         pg_sys::INT4OID => FilterKind::Int4,
         pg_sys::INT8OID => FilterKind::Int8,
         pg_sys::TEXTOID | pg_sys::VARCHAROID => FilterKind::Text,
+        // internal
         other => error!(
             "pg_pinecone: unsupported scankey right-hand type (oid {}) for a pg_pinecone filter column",
             other.to_u32()
@@ -602,6 +603,7 @@ unsafe fn extract_filter(scan: pg_sys::IndexScanDesc, meta: &MetaPage) -> Filter
             return FilterState::None;
         }
         if !meta.has_filter() {
+            // internal
             error!(
                 "pg_pinecone: scan keys supplied for a pg_pinecone index with no filter column — should be \
                  unreachable"
@@ -611,6 +613,7 @@ unsafe fn extract_filter(scan: pg_sys::IndexScanDesc, meta: &MetaPage) -> Filter
         let mut pred: Option<Predicate> = None;
         for key in keys {
             if key.sk_attno != 2 || key.sk_strategy != 1 {
+                // internal
                 error!(
                     "pg_pinecone: unexpected scan key (attno {}, strategy {}) — the pg_pinecone access \
                      method only supports equality on its filter column",
@@ -726,11 +729,13 @@ pub(crate) unsafe fn amgettuple(scan: pg_sys::IndexScanDesc, state: &mut LocalSc
                 // etc. distance functions, which raise exactly this message
                 // (`vector.c`) for a query vector of the wrong dimension.
                 if query.len() != meta.dim as usize {
-                    error!(
+                    crate::backend::bad_data(format!(
                         "pg_pinecone: different vector dimensions {} and {}",
                         meta.dim,
                         query.len()
-                    );
+                    ))
+                    .hint(format!("pass a query vector of {} elements", meta.dim))
+                    .raise();
                 }
                 let filter = extract_filter(scan, &meta);
                 state.recheck = matches!(filter, FilterState::Match(p) if p.recheck);
@@ -887,7 +892,11 @@ fn parse_forced_scan_mode() -> Result<Option<ScanMode>, String> {
 /// invalid value errors here at scan time rather than at `SET` time — with the
 /// valid values named.
 fn forced_scan_mode() -> Option<ScanMode> {
-    parse_forced_scan_mode().unwrap_or_else(|msg| error!("{msg}"))
+    parse_forced_scan_mode().unwrap_or_else(|msg| {
+        crate::backend::invalid(msg)
+            .hint("SET pinecone.force_scan_mode = 'auto', 'l' or 'h'")
+            .raise()
+    })
 }
 
 /// The mode decision (module docstring): forced mode if set, else the
@@ -1119,7 +1128,8 @@ pub(crate) unsafe fn cached_directory(index: pg_sys::Relation, meta: &MetaPage) 
         // panicking with a generic overflow message) on any platform/build.
         // The rotated centroids sit after the directory entries, at a fixed offset.
         let overflow = || -> ! {
-            error!(
+            crate::backend::corrupt!(
+                index,
                 "pg_pinecone: corrupt metapage — directory allocation size overflows (n_lists {}, \
                  dim {dim})",
                 meta.n_lists
@@ -1166,7 +1176,8 @@ pub(crate) unsafe fn cached_directory(index: pg_sys::Relation, meta: &MetaPage) 
             pg_sys::check_for_interrupts!();
             hops += 1;
             if hops > max_hops {
-                error!(
+                crate::backend::corrupt!(
+                    index,
                     "pg_pinecone: centroid directory chain exceeds the relation's own block count — \
                      cyclic or corrupt chain"
                 );
@@ -1190,14 +1201,18 @@ pub(crate) unsafe fn cached_directory(index: pg_sys::Relation, meta: &MetaPage) 
                     // branch): an `error!()` raised while holding this buffer's lock/pin leaves it
                     // for the resource owner to force-release at abort instead.
                     pg_sys::UnlockReleaseBuffer(buffer);
-                    error!("pg_pinecone: corrupt directory page at block {block} — {problem}");
+                    crate::backend::corrupt!(
+                        index,
+                        "pg_pinecone: corrupt directory page at block {block} — {problem}"
+                    );
                 }
             };
             let next_block = dir_page.next_block;
             for i in 0..dir_page.n_entries {
                 if n_entries >= meta.n_lists as usize {
                     pg_sys::UnlockReleaseBuffer(buffer);
-                    error!(
+                    crate::backend::corrupt!(
+                        index,
                         "pg_pinecone: corrupt centroid directory — more entries across its pages than \
                          the metapage's n_lists ({})",
                         meta.n_lists
@@ -1265,11 +1280,13 @@ pub(crate) struct Scorer {
 impl Scorer {
     fn new(meta: &MetaPage, query: &[f32]) -> Scorer {
         if let Some(at) = first_non_finite(query) {
-            error!(
+            crate::backend::bad_data(format!(
                 "pg_pinecone: the query vector has a non-finite value (NaN or Infinity) in component \
                  {}",
                 at + 1
-            );
+            ))
+            .hint("pass a query vector with finite components")
+            .raise();
         }
         let rotation = Rotation::new(meta.seed, meta.dim as usize);
         Scorer::build(meta.metric, meta.seed, kernel_for_scan(), &rotation, query)
@@ -1378,7 +1395,9 @@ unsafe fn scan_list(
         // metapage validation let through cannot fail it.
         let geometry = match Geometry::checked(meta.code_bytes(), meta.has_filter()) {
             Ok(geometry) => geometry,
-            Err(problem) => error!("pg_pinecone: corrupt metapage — {problem}"),
+            Err(problem) => {
+                crate::backend::corrupt!(index, "pg_pinecone: corrupt metapage — {problem}")
+            }
         };
         let max_hops = metapage::max_chain_hops(index);
         let mut hops = 0u64;
@@ -1393,7 +1412,8 @@ unsafe fn scan_list(
             pg_sys::check_for_interrupts!();
             hops += 1;
             if hops > max_hops {
-                error!(
+                crate::backend::corrupt!(
+                    index,
                     "pg_pinecone: list page chain exceeds the relation's own block count — cyclic or \
                      corrupt chain"
                 );
@@ -1414,7 +1434,10 @@ unsafe fn scan_list(
                 Ok(list_page) => list_page,
                 Err(problem) => {
                     pg_sys::UnlockReleaseBuffer(buffer);
-                    error!("pg_pinecone: corrupt list page at block {block} — {problem}");
+                    crate::backend::corrupt!(
+                        index,
+                        "pg_pinecone: corrupt list page at block {block} — {problem}"
+                    );
                 }
             };
             let next_block = list_page.next_block;
@@ -1487,10 +1510,12 @@ unsafe fn fetch_vector_into(
             // A same-column heap value can't legitimately differ from the
             // index's dimension (typmod-enforced) — corrupt data deserves an
             // error, not a silent skip that reads as "deleted row".
-            error!(
+            crate::backend::corrupt_index(format!(
                 "pg_pinecone: heap tuple vector dimension {vdim} != index dimension {} — corrupt data?",
                 out.len()
-            );
+            ))
+            .hint("REINDEX the index")
+            .raise();
         }
         std::ptr::copy_nonoverlapping(base.add(8), out.as_mut_ptr() as *mut u8, out.len() * 4);
         if !std::ptr::eq(v, orig) {
@@ -1977,7 +2002,8 @@ unsafe fn mode_l_scan(
                 pg_sys::check_for_interrupts!();
                 hops += 1;
                 if hops > max_hops {
-                    error!(
+                    crate::backend::corrupt!(
+                        index,
                         "pg_pinecone: list page chain exceeds the relation's own block count — cyclic \
                          or corrupt chain"
                     );
@@ -1998,7 +2024,10 @@ unsafe fn mode_l_scan(
                     Ok(list_page) => list_page,
                     Err(problem) => {
                         pg_sys::UnlockReleaseBuffer(buffer);
-                        error!("pg_pinecone: corrupt list page at block {block} — {problem}");
+                        crate::backend::corrupt!(
+                            index,
+                            "pg_pinecone: corrupt list page at block {block} — {problem}"
+                        );
                     }
                 };
                 for i in 0..list_page.n {

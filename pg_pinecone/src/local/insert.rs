@@ -175,19 +175,23 @@ pub(crate) unsafe fn aminsert_local(
         // accepted (it requires a declared vector(n)), but the page math
         // below would silently mis-size on a mismatch, so check loudly.
         if vector.len() != meta.dim as usize {
-            error!(
+            crate::backend::bad_data(format!(
                 "pg_pinecone: different vector dimensions {} and {}",
                 meta.dim,
                 vector.len()
-            );
+            ))
+            .hint(format!("insert a vector of {} elements", meta.dim))
+            .raise();
         }
 
         if let Some(at) = first_non_finite(&vector) {
-            error!(
+            crate::backend::bad_data(format!(
                 "pg_pinecone: cannot index a vector with a non-finite value (NaN or Infinity) in \
                  component {}: the native engine cannot encode it",
                 at + 1
-            );
+            ))
+            .hint("replace the NaN/Infinity component with a finite value")
+            .raise();
         }
 
         let (fval, fnull) = if meta.has_filter() {
@@ -226,6 +230,7 @@ pub(crate) unsafe fn aminsert_local(
         // centroids from actual data, so at least one list is non-empty, and
         // the sweep never removes a chain (module docstring).
         let Some((entry, head, _)) = best else {
+            // internal
             error!("pg_pinecone: clustered local index has no non-empty list to insert into");
         };
 
@@ -333,7 +338,8 @@ unsafe fn append_to_chain(
             pg_sys::check_for_interrupts!();
             hops += 1;
             if hops > max_hops {
-                error!(
+                crate::backend::corrupt!(
+                    index,
                     "pg_pinecone: list page chain exceeds the relation's own block count — cyclic or \
                      corrupt chain"
                 );
@@ -354,7 +360,10 @@ unsafe fn append_to_chain(
                 Ok(list_page) => list_page,
                 Err(problem) => {
                     pg_sys::UnlockReleaseBuffer(buffer);
-                    error!("pg_pinecone: corrupt list page at block {block} — {problem}");
+                    crate::backend::corrupt!(
+                        index,
+                        "pg_pinecone: corrupt list page at block {block} — {problem}"
+                    );
                 }
             };
             // Re-checked under the exclusive lock — a concurrent extender

@@ -61,8 +61,9 @@ use serde_json::json;
 
 use crate::{
     am_filter::{self, EqKey, KeyDecode},
-    am_partition, backend, catalog, outbox, partition, partition_registry, promote, registry,
-    secret,
+    am_partition,
+    backend::{self, SqlError},
+    catalog, outbox, partition, partition_registry, promote, registry, secret,
 };
 
 /// `SHOW pinecone.am_enabled`'s default — the AM planner-visibility kill
@@ -382,6 +383,7 @@ fn install_opclasses() {
             "CREATE OPERATOR CLASS {opclass} FOR TYPE {vector_type} USING pinecone AS \
              OPERATOR 1 {ns_ident}.{op} ({vector_type}, {vector_type}) FOR ORDER BY float_ops"
         ))
+        // internal
         .unwrap_or_else(|e| error!("pg_pinecone: failed to create operator class {opclass}: {e}"));
         made.push(opclass);
     }
@@ -392,6 +394,7 @@ fn install_opclasses() {
     let new_family = !opfamily_exists("integer_ops");
     if new_family {
         Spi::run("CREATE OPERATOR FAMILY integer_ops USING pinecone").unwrap_or_else(|e| {
+            // internal
             error!("pg_pinecone: failed to create operator family integer_ops: {e}")
         });
         made.push("integer_ops");
@@ -408,6 +411,7 @@ fn install_opclasses() {
             "CREATE OPERATOR CLASS {opclass} DEFAULT FOR TYPE {ty} USING pinecone \
              FAMILY integer_ops AS OPERATOR 1 = ({ty}, {ty})"
         ))
+        // internal
         .unwrap_or_else(|e| error!("pg_pinecone: failed to create operator class {opclass}: {e}"));
         made.push(opclass);
     }
@@ -418,6 +422,7 @@ fn install_opclasses() {
              OPERATOR 1 = (int4, int2), OPERATOR 1 = (int4, int8), \
              OPERATOR 1 = (int8, int2), OPERATOR 1 = (int8, int4)",
         )
+        // internal
         .unwrap_or_else(|e| error!("pg_pinecone: failed to add cross-type integer operators: {e}"));
     }
     if !opclass_exists("text_ops") {
@@ -425,6 +430,7 @@ fn install_opclasses() {
             "CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text USING pinecone AS \
              OPERATOR 1 = (text, text)",
         )
+        // internal
         .unwrap_or_else(|e| error!("pg_pinecone: failed to create operator class text_ops: {e}"));
         made.push("text_ops");
     }
@@ -506,6 +512,7 @@ fn join_extension(names: &[&str]) {
             "ALTER EXTENSION pg_pinecone ADD {kind} {object} USING pinecone"
         ))
         .unwrap_or_else(|e| {
+            // internal
             error!("pg_pinecone: failed to add {kind} {object} to the extension: {e}")
         });
     }
@@ -821,6 +828,7 @@ unsafe fn am_handler_owner(index: pg_sys::Relation) -> pg_sys::Oid {
             relam.into_datum().expect("pg_sys::Oid is never SQL NULL"),
         );
         if am_tup.is_null() {
+            // internal
             error!(
                 "pg_pinecone: no pg_am entry for access method {relam:?} — should be unreachable \
                  from inside that access method's own aminsert"
@@ -832,6 +840,7 @@ unsafe fn am_handler_owner(index: pg_sys::Relation) -> pg_sys::Oid {
 
         PgProc::new(amhandler)
             .unwrap_or_else(|| {
+                // internal
                 error!(
                     "pg_pinecone: no pg_proc entry for am handler {amhandler:?} — should be \
                      unreachable"
@@ -899,10 +908,11 @@ fn metric_for_opclass(opclass: &str) -> String {
         "vector_cosine_ops" => "cosine",
         "vector_l2_ops" => "l2",
         "vector_ip_ops" => "ip",
-        other => error!(
-            "pg_pinecone: operator class '{other}' is not supported by the pg_pinecone access method — \
-             use vector_cosine_ops, vector_l2_ops, or vector_ip_ops"
-        ),
+        other => backend::unsupported(format!(
+            "pg_pinecone: operator class '{other}' is not supported by the pg_pinecone access method"
+        ))
+        .hint("use vector_cosine_ops, vector_l2_ops, or vector_ip_ops")
+        .raise(),
     }
     .to_string()
 }
@@ -957,6 +967,7 @@ fn engine_mode_str(mode: crate::local::metapage::Mode) -> &'static str {
         crate::local::metapage::Mode::Promoting
         | crate::local::metapage::Mode::Detached
         | crate::local::metapage::Mode::Demoting => {
+            // internal
             error!(
                 "pg_pinecone: cannot persist a non-local/remote engine mode — should be unreachable"
             )
@@ -995,6 +1006,7 @@ fn lookup_engine_mode(index_relid: pg_sys::Oid) -> Option<crate::local::metapage
     mode.map(|m| match m.as_str() {
         "local" => crate::local::metapage::Mode::Local,
         "remote" => crate::local::metapage::Mode::Remote,
+        // internal
         other => error!("pg_pinecone: corrupt pinecone._am_engine row: mode = '{other}'"),
     })
 }
@@ -1068,14 +1080,16 @@ pub(crate) fn single_primary_key_column(relid: pg_sys::Oid, display: &str) -> St
     match pk.as_slice() {
         [single] => single.name.clone(),
         [] => {
-            error!(
-                "pg_pinecone: {display} has no primary key — the pg_pinecone access method requires one"
-            )
+            backend::unsupported(format!("pg_pinecone: {display} has no primary key"))
+                .hint("the pg_pinecone access method requires a single-column PRIMARY KEY; add one")
+                .raise()
         }
-        _ => error!(
+        _ => backend::unsupported(format!(
             "pg_pinecone: {display} has a composite primary key, which the pg_pinecone access method \
              does not support"
-        ),
+        ))
+        .hint("use a single-column PRIMARY KEY")
+        .raise(),
     }
 }
 
@@ -1099,13 +1113,16 @@ pub(crate) fn reject_nondeterministic_filter_collation(
     display: &str,
 ) {
     if !is_deterministic {
-        error!(
-            "pg_pinecone: filter column \"{column}\" of {display} uses a nondeterministic collation \
-             — a pg_pinecone filter column's stored value is a hash of its exact bytes, and \
+        backend::unsupported(format!(
+            "pg_pinecone: filter column \"{column}\" of {display} uses a nondeterministic collation"
+        ))
+        .hint(
+            "a pg_pinecone filter column's stored value is a hash of its exact bytes, and \
              nondeterministic collation equality (\"equal but not byte-identical\", e.g. ICU \
              case/accent-insensitive) can never be honored by a byte hash; use a deterministic \
-             collation (the default, or any COLLATE without ICU's deterministic=false)"
-        );
+             collation (the default, or any COLLATE without ICU's deterministic=false)",
+        )
+        .raise();
     }
 }
 
@@ -1129,13 +1146,16 @@ unsafe fn validate_filter_column(
         }
         let f_attnum = (*index_info).ii_IndexAttrNumbers[1];
         if f_attnum <= 0 {
-            error!(
-                "pg_pinecone: a pg_pinecone filter column must be a plain column, not an expression"
-            );
+            backend::unsupported(
+                "pg_pinecone: a pg_pinecone filter column must be a plain column, not an expression",
+            )
+            .hint("index a plain column, not an expression")
+            .raise();
         }
         let fcol = columns
             .iter()
             .find(|c| c.attnum == f_attnum)
+            // internal
             .unwrap_or_else(|| error!("pg_pinecone: filter column not found on {display}"));
         let kind = match fcol.type_name.as_str() {
             "int2" => crate::local::metapage::FilterKind::Int2,
@@ -1162,11 +1182,15 @@ unsafe fn validate_filter_column(
                 reject_nondeterministic_filter_collation(is_deterministic, &fcol.name, display);
                 crate::local::metapage::FilterKind::Text
             }
-            other => error!(
-                "pg_pinecone: filter column \"{}\" of {display} has type {other} — a pg_pinecone \
-                     filter column must be smallint, integer, bigint, text, or varchar",
-                fcol.name
-            ),
+            other => SqlError::new(
+                PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+                format!(
+                    "pg_pinecone: filter column \"{}\" of {display} has type {other}",
+                    fcol.name
+                ),
+            )
+            .hint("a pg_pinecone filter column must be smallint, integer, bigint, text, or varchar")
+            .raise(),
         };
         Some((
             crate::local::build::FilterSpec {
@@ -1277,18 +1301,21 @@ unsafe extern "C-unwind" fn ambuild(
         // columns before ambuild ever runs).
         let n_key_atts = (*index_info).ii_NumIndexKeyAttrs;
         if !(1..=2).contains(&n_key_atts) {
-            error!(
+            backend::invalid(format!(
                 "pg_pinecone: the pg_pinecone access method supports one vector column plus at most one \
-                 filter column — CREATE INDEX ... USING pinecone (embedding <opclass>[, \
-                 filter_column]) — got {n_key_atts} columns"
-            );
+                 filter column, got {n_key_atts} columns"
+            ))
+            .hint("CREATE INDEX ... USING pinecone (embedding <opclass>[, filter_column])")
+            .raise();
         }
         let attnum = (*index_info).ii_IndexAttrNumbers[0];
         if attnum <= 0 {
-            error!(
+            backend::unsupported(
                 "pg_pinecone: the pg_pinecone access method only supports a plain indexed column, not an \
-                 expression"
-            );
+                 expression",
+            )
+            .hint("index a plain column, not an expression")
+            .raise();
         }
         // Partial indexes: neither the local
         // nor the remote engine ever evaluates `ii_Predicate` anywhere in
@@ -1302,13 +1329,16 @@ unsafe extern "C-unwind" fn ambuild(
         // at DDL time, rather than discovered later as an unenforced
         // assumption.
         if !(*index_info).ii_Predicate.is_null() {
-            error!(
+            backend::unsupported(
                 "pg_pinecone: partial indexes (CREATE INDEX ... WHERE ...) are not supported by the \
-                 pg_pinecone access method — the predicate would never actually be evaluated"
-            );
+                 pg_pinecone access method",
+            )
+            .hint("drop the WHERE clause: the predicate would never actually be evaluated")
+            .raise();
         }
 
         let (schema, table) = catalog::resolve_table_name(heap_relid)
+            // internal
             .unwrap_or_else(|| error!("pg_pinecone: could not resolve the indexed table's name"));
         let display = format!("{schema}.{table}");
 
@@ -1316,31 +1346,48 @@ unsafe extern "C-unwind" fn ambuild(
         let column = columns
             .iter()
             .find(|c| c.attnum == attnum)
+            // internal
             .unwrap_or_else(|| error!("pg_pinecone: indexed column not found on {display}"));
         if column.type_name != "vector" {
             if n_key_atts == 2 {
-                error!(
-                    "pg_pinecone: column \"{}\" of {display} has type {}, not vector — a pg_pinecone \
-                     index's FIRST column must be the vector column; the filter column comes \
-                     second",
-                    column.name, column.type_name
-                );
+                SqlError::new(
+                    PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+                    format!(
+                        "pg_pinecone: column \"{}\" of {display} has type {}, not vector",
+                        column.name, column.type_name
+                    ),
+                )
+                .hint(
+                    "a pg_pinecone index's FIRST column must be the vector column; the filter \
+                     column comes second",
+                )
+                .raise();
             }
-            error!(
-                "pg_pinecone: column \"{}\" of {display} has type {}, not vector",
-                column.name, column.type_name
-            );
+            SqlError::new(
+                PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+                format!(
+                    "pg_pinecone: column \"{}\" of {display} has type {}, not vector",
+                    column.name, column.type_name
+                ),
+            )
+            .hint("index a vector(n) column")
+            .raise();
         }
         let dimension = catalog::vector_dimension(heap_relid, &column.name);
         if dimension <= 0 {
-            error!(
-                "pg_pinecone: column \"{}\" of {display} has an undeclared vector dimension — \
-                 declare it as vector(n), e.g. vector(1536)",
-                column.name
-            );
+            SqlError::new(
+                PgSqlErrorCode::ERRCODE_INVALID_TABLE_DEFINITION,
+                format!(
+                    "pg_pinecone: column \"{}\" of {display} has an undeclared vector dimension",
+                    column.name
+                ),
+            )
+            .hint("declare it as vector(n), e.g. vector(1536)")
+            .raise();
         }
 
         let opclass = catalog::index_first_opclass_name(index_relid)
+            // internal
             .unwrap_or_else(|| error!("pg_pinecone: could not resolve {display}'s operator class"));
         let metric = metric_for_opclass(&opclass);
         let metric_enum = crate::local::metric::Metric::from_opclass_metric(&metric);
@@ -1373,10 +1420,12 @@ unsafe extern "C-unwind" fn ambuild(
             // Honest rejection beats subtle corruption; revisit with the
             // lifecycle work.
             if (*index_info).ii_Concurrent {
-                error!(
+                backend::unsupported(
                     "pg_pinecone: CREATE INDEX CONCURRENTLY / REINDEX CONCURRENTLY is not supported \
-                     for a local-mode pg_pinecone index — use a plain CREATE INDEX/REINDEX instead"
-                );
+                     for a local-mode pg_pinecone index",
+                )
+                .hint("use a plain CREATE INDEX/REINDEX instead")
+                .raise();
             }
             // The optional filter key column: validated at DDL time.
             let filter = validate_filter_column(heap, index_info, &columns, &display)
@@ -1415,10 +1464,13 @@ unsafe extern "C-unwind" fn ambuild(
 
         match registry::lookup(heap_relid) {
             Some(existing) if existing.synced_by == "trigger" => {
-                error!(
-                    "pg_pinecone: {display} is promote()-managed (synced_by = 'trigger') — run \
-                     pinecone.demote() on it before CREATE INDEX ... USING pinecone"
-                );
+                backend::wrong_state(format!(
+                    "pg_pinecone: {display} is promote()-managed (synced_by = 'trigger')"
+                ))
+                .hint(format!(
+                    "SELECT pinecone.demote('{display}') before CREATE INDEX ... USING pinecone"
+                ))
+                .raise();
             }
             // A same-oid rebuild (REINDEX) can only see another filter-column NAME
             // when the column was renamed: it keeps the stored key (REBUILD arm).
@@ -1429,19 +1481,23 @@ unsafe extern "C-unwind" fn ambuild(
                     || (existing.filter_column != filter_column
                         && existing.am_index_relid != Some(index_relid)) =>
             {
-                error!(
+                backend::duplicate(format!(
                     "pg_pinecone: {display} already has a pg_pinecone access-method index \
                      (vector_column=\"{}\", metric={}, dimension={}, filter_column={}) that \
                      doesn't match this one (vector_column=\"{}\", metric={metric}, \
-                     dimension={dimension}, filter_column={}) — a second, different pg_pinecone \
-                     access-method index on the same table is not yet supported",
+                     dimension={dimension}, filter_column={})",
                     existing.vector_column,
                     existing.metric,
                     existing.dimension,
                     show_filter_column(existing.filter_column.as_deref()),
                     column.name,
                     show_filter_column(filter_column.as_deref()),
-                );
+                ))
+                .hint(
+                    "a second, different pg_pinecone index per table is not supported; DROP INDEX \
+                     the existing one",
+                )
+                .raise();
             }
             // Second, DIFFERENT-oid index of matching shape: without this
             // arm, a second `CREATE INDEX ... USING pinecone` on the same column/metric/dimension
@@ -1470,14 +1526,14 @@ unsafe extern "C-unwind" fn ambuild(
                 if existing.am_index_relid != Some(index_relid)
                     && existing.am_index_relid.is_some_and(catalog::index_is_valid) =>
             {
-                error!(
-                    "pg_pinecone: {display} already has a pg_pinecone access-method index (oid {}) — \
-                     only one pg_pinecone access-method index per table is supported; DROP INDEX it \
-                     first",
+                backend::duplicate(format!(
+                    "pg_pinecone: {display} already has a pg_pinecone access-method index (oid {})",
                     existing
                         .am_index_relid
                         .expect("checked Some by this arm's own guard")
-                );
+                ))
+                .hint("only one pg_pinecone access-method index per table is supported; DROP INDEX it first")
+                .raise();
             }
             // Attach: `lifecycle::create_index` pre-inserts exactly this row
             // shape (an `am`-owned row with no local index yet) right before
@@ -1521,10 +1577,14 @@ unsafe extern "C-unwind" fn ambuild(
                 let namespace = format!("{schema}.{table}");
 
                 if !secret::has_stored_api_key() {
-                    error!(
-                        "pg_pinecone: a pg_pinecone access-method index needs a stored API key — run \
-                         pinecone.set_api_key(...) before CREATE INDEX ... USING pinecone"
-                    );
+                    backend::no_credentials(
+                        "pg_pinecone: a pg_pinecone access-method index needs a stored API key",
+                    )
+                    .hint(format!(
+                        "SELECT pinecone.set_api_key('<your key>'); {}",
+                        backend::DOCTOR_HINT
+                    ))
+                    .raise();
                 }
 
                 let client = backend::client_for_effective_key();
@@ -1985,6 +2045,7 @@ unsafe extern "C-unwind" fn ambulkdelete(
 
         let client = backend::client_for_drain(backend::DrainCredentials::Worker);
         let (remote_count, dead_remote_count) = ambulkdelete_core(heap_relid, &client, |id| {
+            // internal
             let mut tid = id_to_tid(id).unwrap_or_else(|e| error!("pg_pinecone: {e}"));
             callback_fn(&mut tid, callback_state)
         })
@@ -2034,6 +2095,7 @@ pub(crate) fn ambulkdelete_core(
     mut is_dead: impl FnMut(&str) -> bool,
 ) -> Result<(usize, usize), pg_pinecone_client::Error> {
     let row = registry::lookup(heap_relid).unwrap_or_else(|| {
+        // internal
         error!(
             "pg_pinecone: VACUUM found no pinecone.tables row for relid {heap_relid:?} — should be \
              unreachable, ambuild always inserts one"
@@ -2477,11 +2539,15 @@ unsafe extern "C-unwind" fn ambeginscan(
         // than lazily on the first `amgettuple` call — the loud backstop if
         // a plan with every alternative disabled picks this index anyway.
         if norderbys != 1 {
-            error!(
+            backend::unsupported(format!(
                 "pg_pinecone: the pg_pinecone access method only supports plans with exactly one ORDER BY \
-                 <column> <op> <vector> clause, got {norderbys} — for a filtered query keep the \
-                 ORDER BY and add the equality condition on the index's filter column"
-            );
+                 <column> <op> <vector> clause, got {norderbys}"
+            ))
+            .hint(
+                "for a filtered query keep the ORDER BY and add the equality condition on the \
+                 index's filter column",
+            )
+            .raise();
         }
         let scan = pg_sys::RelationGetIndexScan(index, nkeys, norderbys);
         let meta = crate::local::metapage::read(index);
@@ -2603,6 +2669,7 @@ fn remote_query(
     filter: Option<&EqKey>,
 ) -> RemoteAnswer {
     let row = registry::lookup(heap_relid).unwrap_or_else(|| {
+        // internal
         error!(
             "pg_pinecone: index scan found no pinecone.tables row for relid {heap_relid:?} — should \
              be unreachable, ambuild always inserts one"
@@ -2619,6 +2686,7 @@ fn remote_query(
             .as_deref()
             .expect("pg_pinecone: a partitioned row always has its namespace prefix");
         let Some(key) = filter else {
+            // internal
             error!(
                 "pg_pinecone: a scan of the partitioned index of relid {heap_relid:?} has no key — \
                  should be unreachable, ambeginscan refuses it"
@@ -2633,6 +2701,7 @@ fn remote_query(
     let metric = row.metric.clone();
     let filter = filter.map(|key| {
         let registered = row.filter_column.as_deref().unwrap_or_else(|| {
+            // internal
             error!(
                 "pg_pinecone: index scan has a filter key but pinecone.tables has no filter column \
                  for relid {heap_relid:?} — should be unreachable"
@@ -2659,6 +2728,7 @@ fn remote_query(
     let matches = matches
         .into_iter()
         .map(|m| {
+            // internal
             let tid = id_to_tid(&m.id).unwrap_or_else(|e| error!("pg_pinecone: {e}"));
             (tid, m.score)
         })
@@ -2729,11 +2799,15 @@ unsafe fn amgettuple_remote(scan: pg_sys::IndexScanDesc, st: &mut RemoteScanStat
                 let max_topk = AM_MAX_TOPK.get() as u32;
                 if st.mode == IterativeScan::Off {
                     if st.current_topk >= max_topk {
-                        error!(
+                        backend::limit(format!(
                             "pg_pinecone: index scan needed more than pinecone.am_max_topk ({max_topk}) \
-                             remote matches to satisfy this query — raise pinecone.am_max_topk if this \
-                             is expected (e.g. a very selective WHERE filter)"
-                        );
+                             remote matches to satisfy this query"
+                        ))
+                        .hint(
+                            "SET pinecone.am_max_topk higher, loosen the filter, or SET \
+                             pinecone.iterative_scan = 'relaxed_order'",
+                        )
+                        .raise();
                     }
                     st.current_topk = st.current_topk.saturating_mul(4).min(max_topk);
                 } else {

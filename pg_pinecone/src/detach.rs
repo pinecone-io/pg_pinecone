@@ -105,6 +105,7 @@ use pgrx::{
     spi::{Spi, quote_qualified_identifier},
 };
 
+use crate::backend::{no_privilege, undefined, unsupported, wrong_state};
 use crate::{backend, backup_readiness, catalog, outbox, recover, registry, sync_trigger};
 
 /// Seconds Pinecone's own staleness allowance adds on top of the schedule
@@ -131,7 +132,9 @@ fn require_table_owner(heap_relid: pg_sys::Oid, display: &str, func: &str) {
     let caller = unsafe { pg_sys::GetUserId() };
     let owns = unsafe { pg_sys::object_ownercheck(pg_sys::RelationRelationId, heap_relid, caller) };
     if !owns {
-        error!("{func}: must own {display} (or be superuser)");
+        no_privilege(format!("{func}: must own {display} (or be superuser)"))
+            .hint("run it as the table's owner or a superuser")
+            .raise();
     }
 }
 
@@ -154,9 +157,9 @@ pub(crate) fn detach_storage(tbl: PgRelation, force: bool) {
     require_plain_table(&tbl, FUNC);
 
     let row = registry::lookup(relid).unwrap_or_else(|| {
-        error!(
-            "{FUNC}: {display} is not tracked — run pinecone.track(...) or pinecone.promote(...) first"
-        )
+        undefined(format!("{FUNC}: {display} is not tracked"))
+            .hint(format!("SELECT pinecone.promote('{display}', ...) first"))
+            .raise()
     });
     if let Some(partition) = &row.partition {
         backend::error_with_code(
@@ -207,6 +210,7 @@ pub(crate) fn detach_storage(tbl: PgRelation, force: bool) {
         // detached — now both the storage check and the queue check are
         // post-lock and mutually consistent.
         let locked = registry::lookup(relid).unwrap_or_else(|| {
+            // internal
             error!("{FUNC}: {display} vanished from pinecone.tables under the lock")
         });
         if locked.storage != "detached" {
@@ -218,12 +222,15 @@ pub(crate) fn detach_storage(tbl: PgRelation, force: bool) {
             return;
         }
         if outbox::has_queued_op(relid, "recover") || outbox::has_queued_op(relid, "backfill") {
-            error!(
-                "{FUNC}: {display} is detached with a recover/backfill job in flight — most \
-                 likely a pinecone.attach_storage('{display}') in progress. Refusing to resume the \
-                 shed pass while it runs (the shed would race the recover write-back); wait for \
-                 it to finish (see pinecone.status()), or drain/cancel it first."
-            );
+            wrong_state(format!(
+                "{FUNC}: {display} is detached with a recover/backfill job in flight"
+            ))
+            .hint(format!(
+                "most likely a pinecone.attach_storage('{display}') in progress, and resuming the \
+                 shed pass would race its write-back; wait for it to finish (SELECT * FROM \
+                 pinecone.status()), or drain/cancel it first"
+            ))
+            .raise();
         }
         // Re-prove id-uniqueness on the resume path too.
         // The constraint could have been DROPped since the original detach; a
@@ -246,23 +253,31 @@ pub(crate) fn detach_storage(tbl: PgRelation, force: bool) {
     // is mid-rebuild (the sync-wipe hole would reopen once that
     // backfill eventually lands on top of a detached table).
     if row.mode != "remote" {
-        error!(
-            "{FUNC}: {display} is not promoted (mode = '{}') — run pinecone.promote(...) first \
-             (a 'promoting' row must finish its backfill before it can be detached)",
+        wrong_state(format!(
+            "{FUNC}: {display} is not promoted (mode = '{}')",
             row.mode
-        );
+        ))
+        .hint(format!(
+            "SELECT pinecone.promote('{display}', ...) first; a 'promoting' row must finish its \
+             backfill before it can be detached"
+        ))
+        .raise();
     }
 
     // GATE 3 (never bypassable): synced_by = 'trigger' only — AM-indexed
     // tables are a hard, permanent non-goal (see registry.rs's
     // tables_storage_synced_by_check and this module's own rustdoc).
     if row.synced_by != "trigger" {
-        error!(
-            "{FUNC}: {display} is managed by the pg_pinecone index (synced_by = '{}') — AM-indexed \
-             tables can never be detached: the NULLing rewrite would re-mint every TID and the \
-             next VACUUM would remote-delete the only remaining copy (a permanent non-goal)",
+        unsupported(format!(
+            "{FUNC}: {display} is managed by the pg_pinecone index (synced_by = '{}')",
             row.synced_by
-        );
+        ))
+        .hint(
+            "AM-indexed tables can never be detached: the NULLing rewrite would re-mint every TID \
+             and the next VACUUM would remote-delete the only remaining copy (a permanent \
+             non-goal)",
+        )
+        .raise();
     }
 
     // GATE 4 (never bypassable): id-column uniqueness proof.
@@ -274,11 +289,15 @@ pub(crate) fn detach_storage(tbl: PgRelation, force: bool) {
     // concurrent worker round's own dispatch of tbl's queue.
     outbox::lock_relid(relid);
     if outbox::has_queued_op(relid, "recover") || outbox::has_queued_op(relid, "backfill") {
-        error!(
-            "{FUNC}: {display} has a recover/backfill job in flight in pinecone.outbox — finish it \
-             (see pinecone.status()) before detaching; never bypassable, even with force => true \
-             (racing the batched NULLing pass below against a rebuild job would corrupt both)"
-        );
+        wrong_state(format!(
+            "{FUNC}: {display} has a recover/backfill job in flight in pinecone.outbox"
+        ))
+        .hint(
+            "finish it (SELECT * FROM pinecone.status()) before detaching; never bypassable, even \
+             with force => true (racing the batched NULLing pass against a rebuild job would \
+             corrupt both)",
+        )
+        .raise();
     }
     let backlog = outbox::backlog(relid);
     if backlog > 0 {
@@ -291,11 +310,14 @@ pub(crate) fn detach_storage(tbl: PgRelation, force: bool) {
                  NULLing pass — review pinecone.status() for {display} afterward"
             );
         } else {
-            error!(
-                "{FUNC}: {display} has {backlog} queued pinecone.outbox row(s) — run \
-                 pinecone.flush('{display}', <timeout_ms>) first, or pass force => true to bypass \
-                 (see pinecone.status())"
-            );
+            wrong_state(format!(
+                "{FUNC}: {display} has {backlog} queued pinecone.outbox row(s)"
+            ))
+            .hint(format!(
+                "SELECT pinecone.flush('{display}', <timeout_ms>) first, or pass force => true to \
+                 bypass (see pinecone.status())"
+            ))
+            .raise();
         }
     }
 
@@ -318,13 +340,16 @@ pub(crate) fn detach_storage(tbl: PgRelation, force: bool) {
         );
         "forced"
     } else {
-        error!(
-            "{FUNC}: {display}'s backup gate did not pass: {} — run pinecone.backup_readiness(\
-             '{display}') for the live detail, or pass force => true to bypass (a forced detach \
-             is outside support and may be permanently unrecoverable if Pinecone loses this \
-             index)",
+        wrong_state(format!(
+            "{FUNC}: {display}'s backup gate did not pass: {}",
             failed.join("; ")
-        );
+        ))
+        .hint(format!(
+            "SELECT * FROM pinecone.backup_readiness('{display}') for the live detail, or pass \
+             force => true to bypass (a forced detach is outside support and may be permanently \
+             unrecoverable if Pinecone loses this index)"
+        ))
+        .raise();
     };
     let detach_backup_id = gate.backup_id.clone();
     let rpo_secs = gate
@@ -394,9 +419,9 @@ pub(crate) fn attach_storage(tbl: PgRelation) {
     require_table_owner(relid, &display, FUNC);
 
     let row = registry::lookup(relid).unwrap_or_else(|| {
-        error!(
-            "{FUNC}: {display} is not tracked — run pinecone.track(...) or pinecone.promote(...) first"
-        )
+        undefined(format!("{FUNC}: {display} is not tracked"))
+            .hint(format!("SELECT pinecone.promote('{display}', ...) first"))
+            .raise()
     });
 
     if row.storage != "detached" {
@@ -437,13 +462,15 @@ fn require_plain_table(tbl: &PgRelation, func: &str) {
             b'm' => "a materialized view (relkind 'm')",
             _ => "not an ordinary table",
         };
-        error!(
-            "{func}: {display} is {kind} — detach_storage supports ONLY plain tables. The \
-             detached-mode write guards are statement-level triggers that do not fire for DML \
-             routed directly to a partition, so a detached partitioned table's vector and id \
-             columns would be silently unprotected. Detach the individual leaf partitions \
-             instead, or restructure as a plain table."
-        );
+        unsupported(format!("{func}: {display} is {kind}"))
+            .hint(
+                "detach_storage supports ONLY plain tables: the detached-mode write guards are \
+                 statement-level triggers that do not fire for DML routed directly to a \
+                 partition, so a detached partitioned table's vector and id columns would be \
+                 silently unprotected. Detach the individual leaf partitions instead, or \
+                 restructure as a plain table",
+            )
+            .raise();
     }
 }
 
@@ -502,15 +529,14 @@ fn require_id_uniqueness(tbl: &PgRelation, row: &registry::RegistryRow, func: &s
     }
     let display = catalog::display_name(tbl);
     let id = &row.id_column;
-    error!(
-        "{func}: {display}'s id column '{id}' has no single-column UNIQUE index or PRIMARY KEY \
-         — pinecone.detach_storage REQUIRES one and will not proceed without it (never bypassable, \
-         not even with force => true). Without a continuously-enforced unique constraint, an \
-         INSERT of an existing id with a NULL vector would create two local rows sharing one id, \
-         and pinecone.attach_storage would then write the one fetched remote vector onto BOTH — \
-         fabricating data. Add one first, e.g. CREATE UNIQUE INDEX ON {display} ({id}); (or a \
-         PRIMARY KEY), then retry."
-    );
+    wrong_state(format!(
+        "{func}: {display}'s id column '{id}' has no single-column UNIQUE index or PRIMARY KEY"
+    ))
+    .hint(format!(
+        "CREATE UNIQUE INDEX ON {display} ({id}); (or a PRIMARY KEY), then retry (never \
+         bypassable, not even with force => true)"
+    ))
+    .raise();
 }
 
 /// Human-scale byte formatting for `detach_storage`'s completion NOTICE —

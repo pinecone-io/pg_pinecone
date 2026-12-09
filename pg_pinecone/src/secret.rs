@@ -54,7 +54,12 @@ extension_sql!(
 /// model, no catch/rewrap needed.
 pub(crate) fn set_api_key(key: &str, control_plane_url: &str) {
     if let Err(e) = pg_pinecone_client::require_secure_url(control_plane_url) {
-        error!("pinecone.set_api_key: control_plane_url: {e}");
+        crate::backend::invalid(format!("pinecone.set_api_key: control_plane_url: {e}"))
+            .hint(format!(
+                "use an https:// URL; {}",
+                crate::backend::DOCTOR_HINT
+            ))
+            .raise();
     }
     Spi::run_with_args(
         "INSERT INTO pinecone.secret (id, api_key, control_plane_url) VALUES (true, $1, $2) \

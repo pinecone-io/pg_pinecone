@@ -122,11 +122,13 @@ unsafe extern "C-unwind" fn collect_build_callback(
 fn reject_non_finite(vector: &[f32], tid: pg_sys::ItemPointerData) {
     if let Some(at) = super::metric::first_non_finite(vector) {
         let (block, offset) = pgrx::itemptr::item_pointer_get_both(tid);
-        error!(
+        crate::backend::bad_data(format!(
             "pg_pinecone: the vector at heap tuple ({block},{offset}) has a non-finite value (NaN or \
              Infinity) in component {}: the native engine cannot encode it",
             at + 1
-        );
+        ))
+        .hint(format!("fix or delete the row at ({block},{offset})"))
+        .raise();
     }
 }
 
@@ -171,12 +173,14 @@ pub(crate) unsafe fn ambuild_local(
     // without paying for it. See `pages::max_centroid_dimension`'s own docs
     // for the exact page-format constraint this enforces.
     if pages::dir_entries_per_page(dim as usize) == 0 {
-        error!(
+        crate::backend::limit(format!(
             "pg_pinecone: local mode supports at most {} dimensions (a centroid must fit one \
              {}-byte page); column has {dim}",
             pages::max_centroid_dimension(),
             pg_sys::BLCKSZ,
-        );
+        ))
+        .hint("reduce the dimension, or use engine => 'remote'")
+        .raise();
     }
 
     let (rotation_rounds, bq_bits, code_bits) = metapage::native_codec(dim);
@@ -214,10 +218,12 @@ pub(crate) unsafe fn ambuild_local(
 
     let total = collected.len();
     if u32::try_from(total).is_err() {
-        error!(
+        crate::backend::limit(format!(
             "pg_pinecone: a native index holds at most {} rows, the table has {total}",
             u32::MAX
-        );
+        ))
+        .hint("partition the table, or use engine => 'remote'")
+        .raise();
     }
     let is_flat = total == 0 || total < opts.small_n_threshold as usize;
     let (filter_kind, filter_heap_attnum) = match &filter {

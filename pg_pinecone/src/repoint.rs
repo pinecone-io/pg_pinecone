@@ -40,12 +40,15 @@ pub(crate) fn repoint(tbl: PgRelation, new_index: Option<&str>) {
     // check against a concurrent worker round mid-recover-chunk.
     outbox::lock_relid(relid);
     if outbox::has_queued_op(relid, "recover") {
-        error!(
-            "pinecone.repoint: {display} has a recover job queued or in progress — its persisted \
-             pagination cursor belongs to the current index and would replay against the new \
-             one; wait for it to finish (see pinecone.status()), or pinecone.outbox_discard(...) it \
-             first"
-        );
+        backend::wrong_state(format!(
+            "pinecone.repoint: {display} has a recover job queued or in progress"
+        ))
+        .hint(
+            "its persisted pagination cursor belongs to the current index and would replay \
+             against the new one; wait for it (SELECT * FROM pinecone.status()), or \
+             SELECT pinecone.outbox_discard(...) it first",
+        )
+        .raise();
     }
 
     let namespace = row
@@ -56,45 +59,63 @@ pub(crate) fn repoint(tbl: PgRelation, new_index: Option<&str>) {
     if let Some(owner) = registry::claim_owner(&new_index, claim, relid) {
         partition_registry::refuse_family_clash("pinecone.repoint", &new_index, claim, &owner);
         let owner_display = catalog::display_name_of(owner.relid);
-        error!(
+        backend::duplicate(format!(
             "pinecone.repoint: index '{new_index}' namespace '{namespace}' is already owned by \
-             {owner_display} — repointing {display} there would collide"
-        );
+             {owner_display}"
+        ))
+        .hint(format!(
+            "repointing {display} there would collide; pass a different new_index"
+        ))
+        .raise();
     }
 
     let client = backend::client_for_effective_key();
     let info = client
         .describe_index(&new_index)
         .unwrap_or_else(|e| match e {
-            ClientError::IndexNotFound { .. } => error!(
-                "pinecone.repoint: index '{new_index}' not found — restore the backup to a new index \
-             first (see docs/disaster-recovery.md), then repoint at its real name"
-            ),
+            ClientError::IndexNotFound { .. } => {
+                backend::undefined(format!("pinecone.repoint: index '{new_index}' not found"))
+                    .hint(
+                        "restore the backup to a new index first (see docs/disaster-recovery.md), \
+                         then repoint at its real name",
+                    )
+                    .raise()
+            }
             other => backend::raise(other),
         });
 
     let mapped_metric = promote::map_metric(&row.metric);
     if info.dimension != row.dimension as u32 {
-        error!(
-            "pinecone.repoint: index '{new_index}' has dimension {}, but {display} is registered \
-             with dimension {} — refusing a dimension mismatch",
-            info.dimension, row.dimension
-        );
+        backend::SqlError::new(
+            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+            format!(
+                "pinecone.repoint: index '{new_index}' has dimension {}, but {display} is \
+                 registered with dimension {}",
+                info.dimension, row.dimension
+            ),
+        )
+        .hint("repoint at an index with the same dimension")
+        .raise();
     }
     if info.metric != mapped_metric {
-        error!(
-            "pinecone.repoint: index '{new_index}' has metric '{}', but {display} is registered \
-             with metric '{}' (maps to Pinecone metric '{mapped_metric}') — refusing a metric \
-             mismatch",
-            info.metric, row.metric
-        );
+        backend::SqlError::new(
+            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+            format!(
+                "pinecone.repoint: index '{new_index}' has metric '{}', but {display} is \
+                 registered with metric '{}' (maps to Pinecone metric '{mapped_metric}')",
+                info.metric, row.metric
+            ),
+        )
+        .hint("repoint at an index with the same metric")
+        .raise();
     }
     if info.vector_type != "dense" {
-        error!(
-            "pinecone.repoint: index '{new_index}' has vector_type '{}' — pg_pinecone only supports \
-             dense indexes",
+        backend::unsupported(format!(
+            "pinecone.repoint: index '{new_index}' has vector_type '{}'",
             info.vector_type
-        );
+        ))
+        .hint("pg_pinecone only supports dense indexes")
+        .raise();
     }
 
     // A partitioned table moves as a family: the prefix stays and the index changes, and the new

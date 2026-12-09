@@ -53,35 +53,15 @@ const LANGUAGES: [(&str, &str); 18] = [
     ("tr", "turkish"),
 ];
 
-/// A declaration problem: SQLSTATE, message and HINT, ready for [`backend::error_with_code`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DocsError {
-    pub(crate) code: Code,
-    pub(crate) message: String,
-    pub(crate) hint: Option<String>,
-}
+pub(crate) type DocsError = backend::SqlError;
 
-impl DocsError {
-    pub(crate) fn new(code: Code, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: format!("{PREFIX}{}", message.into()),
-            hint: None,
-        }
-    }
-
-    pub(crate) fn hint(mut self, hint: impl Into<String>) -> Self {
-        self.hint = Some(hint.into());
-        self
-    }
-
-    pub(crate) fn raise(self) -> ! {
-        backend::error_with_code(self.code, self.message, None, self.hint.as_deref())
-    }
+/// A declaration problem under the `pinecone.track_docs: ` prefix.
+pub(crate) fn docs_error(code: Code, message: impl Into<String>) -> DocsError {
+    DocsError::new(code, format!("{PREFIX}{}", message.into()))
 }
 
 fn column_error(name: &str, message: impl std::fmt::Display) -> DocsError {
-    DocsError::new(
+    docs_error(
         Code::ERRCODE_INVALID_PARAMETER_VALUE,
         format!("column \"{name}\": {message}"),
     )
@@ -135,7 +115,7 @@ pub(crate) struct VectorField {
 /// Pinecone's field-name rules plus the reserved prefix; `role` words the error message.
 pub(crate) fn validate_field_name(role: &str, name: &str) -> Result<(), DocsError> {
     if name.starts_with(RESERVED_PREFIX) {
-        return Err(DocsError::new(
+        return Err(docs_error(
             Code::ERRCODE_INVALID_NAME,
             format!("{role} \"{name}\" collides with a reserved field name"),
         )
@@ -144,7 +124,7 @@ pub(crate) fn validate_field_name(role: &str, name: &str) -> Result<(), DocsErro
         )));
     }
     if name.is_empty() || name.starts_with(['_', '$']) || name.len() > MAX_FIELD_NAME_BYTES {
-        return Err(DocsError::new(
+        return Err(docs_error(
             Code::ERRCODE_INVALID_NAME,
             format!(
                 "{role} \"{name}\" is not a valid Pinecone field name — names may not start \
@@ -161,14 +141,14 @@ fn columns_from_names(names: &[Value]) -> Result<Value, DocsError> {
     let mut columns = Map::new();
     for name in names {
         let Some(name) = name.as_str() else {
-            return Err(DocsError::new(
+            return Err(docs_error(
                 Code::ERRCODE_INVALID_PARAMETER_VALUE,
                 "text_columns as a list must hold column names (strings) only",
             )
             .hint(r#"use the object form for options: text_columns => '{"body": {"language": "de"}}'"#));
         };
         if columns.insert(name.to_string(), json!({})).is_some() {
-            return Err(DocsError::new(
+            return Err(docs_error(
                 Code::ERRCODE_INVALID_PARAMETER_VALUE,
                 format!("column \"{name}\" is listed twice in text_columns"),
             ));
@@ -189,14 +169,14 @@ pub(crate) fn parse_text_columns(declared: &Value) -> Result<Vec<TextColumn>, Do
         other => other,
     };
     let Some(map) = declared.as_object().filter(|map| !map.is_empty()) else {
-        return Err(DocsError::new(
+        return Err(docs_error(
             Code::ERRCODE_INVALID_PARAMETER_VALUE,
             "text_columns must be a non-empty JSON object mapping column names to options, or a list of column names",
         )
         .hint(r#"e.g. text_columns => '{"title": {"language": "en"}, "body": {}}'"#));
     };
     if map.len() > MAX_TEXT_FIELDS {
-        return Err(DocsError::new(
+        return Err(docs_error(
             Code::ERRCODE_PROGRAM_LIMIT_EXCEEDED,
             format!(
                 "text_columns declares {} columns — Pinecone allows at most {MAX_TEXT_FIELDS} \
@@ -431,7 +411,7 @@ fn pinecone_metric(metric: &str) -> Result<&'static str, DocsError> {
         "cosine" => Ok("cosine"),
         "l2" => Ok("euclidean"),
         "ip" => Ok("dotproduct"),
-        other => Err(DocsError::new(
+        other => Err(docs_error(
             Code::ERRCODE_INVALID_PARAMETER_VALUE,
             format!("vector metric \"{other}\" is not supported"),
         )
@@ -469,7 +449,7 @@ pub(crate) fn derive_schema(
     vector: Option<&VectorField>,
 ) -> Result<Value, DocsError> {
     if text.is_empty() || text.len() > MAX_TEXT_FIELDS {
-        return Err(DocsError::new(
+        return Err(docs_error(
             Code::ERRCODE_INVALID_PARAMETER_VALUE,
             format!("text_columns must declare 1 to {MAX_TEXT_FIELDS} columns"),
         ));
@@ -480,7 +460,7 @@ pub(crate) fn derive_schema(
         .map(|column| column.name.as_str())
         .collect();
     if embed_columns.len() > 1 {
-        return Err(DocsError::new(
+        return Err(docs_error(
             Code::ERRCODE_INVALID_PARAMETER_VALUE,
             format!(
                 "only one text column may set embed (an index has one dense slot); got {}",
@@ -489,7 +469,7 @@ pub(crate) fn derive_schema(
         ));
     }
     if !embed_columns.is_empty() && vector.is_some() {
-        return Err(DocsError::new(
+        return Err(docs_error(
             Code::ERRCODE_INVALID_PARAMETER_VALUE,
             "embed and vector_column both use the index's single dense slot",
         )
@@ -503,7 +483,7 @@ pub(crate) fn derive_schema(
     if let Some(vector) = vector {
         validate_field_name("vector column", &vector.column)?;
         if fields.contains_key(&vector.column) {
-            return Err(DocsError::new(
+            return Err(docs_error(
                 Code::ERRCODE_INVALID_PARAMETER_VALUE,
                 format!(
                     "column \"{}\" is declared as both a text column and the vector column",
@@ -512,7 +492,7 @@ pub(crate) fn derive_schema(
             ));
         }
         if !(1..=MAX_DIMENSION).contains(&vector.dimension) {
-            return Err(DocsError::new(
+            return Err(docs_error(
                 Code::ERRCODE_INVALID_PARAMETER_VALUE,
                 format!(
                     "vector column \"{}\" has dimension {} — Pinecone supports 1 to {MAX_DIMENSION}",
@@ -876,7 +856,7 @@ pub(crate) fn check_metadata_column(name: &str, type_name: &str) -> Result<MetaK
         let shown = type_name
             .strip_prefix('_')
             .map_or_else(|| type_name.to_string(), |inner| format!("{inner}[]"));
-        DocsError::new(
+        docs_error(
             Code::ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(
                 "metadata column \"{name}\" has type {shown} — supported: {SUPPORTED_METADATA_TYPES}"

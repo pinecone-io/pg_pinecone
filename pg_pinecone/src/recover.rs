@@ -66,7 +66,7 @@ use pgrx::{
 use serde_json::{Value, json};
 
 use crate::{
-    catalog,
+    backend, catalog,
     filter::ColKind,
     outbox,
     partition::Lane,
@@ -486,15 +486,17 @@ fn recoverable_row(tbl: &PgRelation, func: &str) -> RegistryRow {
     let relid = tbl.oid();
     let display = catalog::display_name(tbl);
     let row = registry::lookup(relid).unwrap_or_else(|| {
-        error!(
-            "{func}: {display} is not tracked — run pinecone.track(...) or pinecone.promote(...) first"
-        )
+        backend::undefined(format!("{func}: {display} is not tracked"))
+            .hint(format!("SELECT pinecone.promote('{display}', ...) first"))
+            .raise()
     });
     if row.mode != "remote" && row.mode != "promoting" {
-        error!(
-            "{func}: {display} is not promoted (mode = '{}') — run pinecone.promote(...) first",
+        backend::wrong_state(format!(
+            "{func}: {display} is not promoted (mode = '{}')",
             row.mode
-        );
+        ))
+        .hint(format!("SELECT pinecone.promote('{display}', ...) first"))
+        .raise();
     }
     row
 }
@@ -572,11 +574,15 @@ fn recover_from_remote_with_attach(
         "report"
     });
     let ghosts_policy = GhostPolicy::parse(ghosts_raw).unwrap_or_else(|| {
-        error!("{func}: ghosts '{ghosts_raw}' is not supported — must be 'report' or 'delete'")
+        backend::invalid(format!("{func}: ghosts '{ghosts_raw}' is not supported"))
+            .hint("pass ghosts => 'report' or 'delete'")
+            .raise()
     });
     let on_miss_raw = on_miss.unwrap_or("park");
     let miss_policy = MissPolicy::parse(on_miss_raw).unwrap_or_else(|| {
-        error!("{func}: on_miss '{on_miss_raw}' is not supported — must be 'park' or 'quarantine'")
+        backend::invalid(format!("{func}: on_miss '{on_miss_raw}' is not supported"))
+            .hint("pass on_miss => 'park' or 'quarantine'")
+            .raise()
     });
 
     // Same uniform advisory-then-table lock order every worker-round-adjacent
@@ -1066,14 +1072,16 @@ fn recover_chunk_trigger(
     // `run_write_back_subtransaction` rolls this chunk's UPDATE back (nothing
     // fabricated) and parks the job for an operator to restore the constraint.
     if !fanned_ids.is_empty() {
-        error!(
-            "pinecone.recover_from_remote: id(s) {} each matched MORE THAN ONE local row in {table} \
-             — the id column's UNIQUE index/PRIMARY KEY was dropped while this job was in flight \
-             and a duplicate id inserted. Refusing to fan one remote vector onto multiple rows \
-             (silent data fabrication). Restore the unique constraint (deduplicate the offending \
-             rows first if needed), then pinecone.outbox_retry(...).",
+        backend::wrong_state(format!(
+            "pinecone.recover_from_remote: id(s) {} each matched MORE THAN ONE local row in {table}",
             fanned_ids.join(", ")
-        );
+        ))
+        .hint(
+            "the id column's UNIQUE index/PRIMARY KEY was dropped while this job was in flight \
+             and a duplicate id inserted; restore the unique constraint (deduplicate first if \
+             needed), then SELECT pinecone.outbox_retry(...)",
+        )
+        .raise();
     }
 
     let skipped_non_null = (fetched_count - ghost_ids.len() as i64 - updated_count).max(0);

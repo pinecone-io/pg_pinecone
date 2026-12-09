@@ -701,11 +701,14 @@ pub(crate) fn record_vacuum_error(relid: pg_sys::Oid, message: &str) {
 /// exist" error here).
 pub(crate) fn require_not_am(row: &RegistryRow, func: &str, display: &str) {
     if row.synced_by == "am" {
-        error!(
-            "{func}: {display} is managed by the pg_pinecone index — DROP INDEX to detach; query \
-             with ORDER BY {} <=> <value> instead",
+        backend::wrong_state(format!(
+            "{func}: {display} is managed by the pg_pinecone index"
+        ))
+        .hint(format!(
+            "DROP INDEX to detach, or query with ORDER BY {} <=> <value>",
             row.vector_column
-        );
+        ))
+        .raise();
     }
 }
 
@@ -779,10 +782,14 @@ fn row_from_tuple(row: &pgrx::spi::SpiHeapTupleData<'_>) -> RegistryRow {
 /// flag back, unlike either of these ops.
 pub(crate) fn require_not_detached(row: &RegistryRow, func: &str, display: &str) {
     if row.storage == "detached" {
-        error!(
-            "{func}: {display} is detached (storage = 'detached') — Pinecone holds the only \
-             full copy of its vector column; run pinecone.attach_storage(...) first"
-        );
+        backend::wrong_state(format!(
+            "{func}: {display} is detached (storage = 'detached')"
+        ))
+        .hint(format!(
+            "Pinecone holds the only full copy of its vector column; SELECT \
+             pinecone.attach_storage('{display}') first"
+        ))
+        .raise();
     }
 }
 

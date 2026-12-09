@@ -13,7 +13,7 @@ use crate::{
     docs_outbox,
     docs_registry::{self, DocRegistryRow},
     docs_schema::{self, TextColumn},
-    docs_search::{SearchError, invalid, undeclared_field},
+    docs_search::{SearchError, invalid, search_error, undeclared_field},
     partition::PartitionSpec,
 };
 
@@ -181,7 +181,7 @@ fn tracked(
     field: Option<&str>,
 ) -> Result<Target, SearchError> {
     let columns =
-        declared(row).map_err(|message| SearchError::new(Code::ERRCODE_DATA_CORRUPTED, message))?;
+        declared(row).map_err(|message| search_error(Code::ERRCODE_DATA_CORRUPTED, message))?;
     let columns = select(display, columns, field)?;
     let groups = grouped(&columns).into_iter().map(|(config, names)| Group {
         config,
@@ -214,12 +214,12 @@ fn check_untracked_field(
     column_type: Option<&str>,
 ) -> Result<(), SearchError> {
     match column_type {
-        None => Err(SearchError::new(
+        None => Err(search_error(
             Code::ERRCODE_UNDEFINED_COLUMN,
             format!("column \"{field}\" does not exist in {display}"),
         )),
         Some("text" | "varchar" | "bpchar") => Ok(()),
-        Some(other) => Err(SearchError::new(
+        Some(other) => Err(search_error(
             Code::ERRCODE_DATATYPE_MISMATCH,
             format!(
                 "column \"{field}\" of {display} has type {other} — the local engine searches \
@@ -231,7 +231,7 @@ fn check_untracked_field(
 
 fn untracked_id(display: &str, keys: &[ColumnCatalog]) -> Result<(String, String), SearchError> {
     match keys {
-        [] => Err(SearchError::new(
+        [] => Err(search_error(
             Code::ERRCODE_INVALID_TABLE_DEFINITION,
             format!("{display} has no primary key — its values are the ids of the result"),
         )
@@ -239,7 +239,7 @@ fn untracked_id(display: &str, keys: &[ColumnCatalog]) -> Result<(String, String
         [key] if catalog::DOC_ID_COLUMN_TYPES.contains(&key.type_name.as_str()) => {
             Ok((key.name.clone(), key.type_name.clone()))
         }
-        [key] => Err(SearchError::new(
+        [key] => Err(search_error(
             Code::ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(
                 "id column \"{}\" of {display} has type {} — supported: smallint, integer, \
@@ -247,7 +247,7 @@ fn untracked_id(display: &str, keys: &[ColumnCatalog]) -> Result<(String, String
                 key.name, key.type_name
             ),
         )),
-        keys => Err(SearchError::new(
+        keys => Err(search_error(
             Code::ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(
                 "the primary key of {display} has {} columns — this release supports \
