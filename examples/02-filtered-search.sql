@@ -17,7 +17,7 @@ SELECT pinecone.create_index('docs', 'embedding', filter_column => 'tenant_id');
 SET enable_seqscan = off;
 
 -- Pushed into the search (shows as Index Cond): equality on the filter column,
--- with a constant or a $1 parameter.
+-- with a constant or a $1 parameter (a $1 key is pushed; the planner cannot estimate its selectivity).
 EXPLAIN (COSTS OFF)
 SELECT id FROM docs WHERE tenant_id = 7 ORDER BY embedding <=> '[0.1,0.2,0.3,0.4]' LIMIT 5;
 SELECT id FROM docs WHERE tenant_id = 7 ORDER BY embedding <=> '[0.1,0.2,0.3,0.4]' LIMIT 5;
@@ -42,7 +42,6 @@ SELECT id FROM docs WHERE tenant_id = NULL ORDER BY embedding <=> '[0.1,0.2,0.3,
 SELECT id FROM docs WHERE tenant_id = 1 AND tenant_id = 2 ORDER BY embedding <=> '[0.1,0.2,0.3,0.4]' LIMIT 5;
 
 -- What the last scan did. flat = exact scan (below 10,000 rows; 'h'/'l' appear past that).
--- Run after a filtered query, so this is the tenant_id = 1 AND tenant_id = 2 case or the one before it.
 SELECT id FROM docs WHERE tenant_id = 7 ORDER BY embedding <=> '[0.1,0.2,0.3,0.4]' LIMIT 5;
 SELECT pinecone.last_scan_mode();
 -- Columns: batches, rescored, capped, deepened, lists_probed, scanned, admitted, blocks_skipped.

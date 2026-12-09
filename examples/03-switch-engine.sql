@@ -49,8 +49,8 @@ SELECT pinecone.set_engine('items', 'remote');
 -- Re-run until mode = 'remote'.
 SELECT table_name, mode, backlog, queue_state FROM pinecone.status();
 SELECT id FROM items ORDER BY embedding <=> '[0.1,0.2,0.3,0.4]' LIMIT 5;
--- Demote: the worker runs a queued REINDEX back to native.
-SELECT pinecone.set_engine('items', 'native');
+-- Demote (queues a REINDEX back to native); a no-op while promoting, so wait for mode = 'remote':
+-- SELECT pinecone.set_engine('items', 'native');
 \else
 \echo 'PINECONE_API_KEY not set: skipping the remote steps'
 \endif

@@ -207,4 +207,4 @@ jobs:
           node-version: 22
       - run: npm install && npm run typecheck
         working-directory: examples/typescript
-      - run: pip install psycopg mypy && python3 -m py_compile examples/python/search.py && mypy examples/python/search.py
+      - run: python3 -m venv /tmp/venv && /tmp/venv/bin/pip install psycopg mypy && /tmp/venv/bin/python -m py_compile examples/python/search.py && /tmp/venv/bin/mypy examples/python/search.py

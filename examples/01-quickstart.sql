@@ -13,11 +13,11 @@ INSERT INTO items VALUES
 SELECT pinecone.create_index('items', 'embedding');
 
 -- The operator pairs with the metric: cosine <=>, l2 <-> (metric => 'l2'), ip <#> (metric => 'ip').
+-- Tiny tables would otherwise seqscan; this makes the index serve the queries.
+SET enable_seqscan = off;
 SELECT id, embedding <=> '[1,2,4]' AS distance
 FROM items ORDER BY embedding <=> '[1,2,4]' LIMIT 2;
 
--- Tiny tables would otherwise seqscan; this shows the index is used.
-SET enable_seqscan = off;
 EXPLAIN (COSTS OFF)
 SELECT id FROM items ORDER BY embedding <=> '[1,2,4]' LIMIT 2;
 

@@ -32,7 +32,7 @@ SELECT pinecone.set_engine('tenants_docs', 'remote', partition_column => 'tenant
 SELECT * FROM pinecone.partitions_of('tenants_docs');
 SELECT * FROM pinecone.failed_partitions('tenants_docs');
 SELECT partition_column, partitions, failed_partitions FROM pinecone.status();
-SELECT pinecone.set_engine('tenants_docs', 'native');
+-- Demote is a no-op while promoting; once mode = 'remote': SELECT pinecone.set_engine('tenants_docs', 'native');
 \else
 \echo 'PINECONE_API_KEY not set: skipping the remote steps'
 \endif
