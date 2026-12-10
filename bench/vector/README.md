@@ -22,6 +22,10 @@ Write-ups:
   `box/BOX-2026-10-22-overram.md`).
 - `REPORT-mixed.md`: hnsw and pg_pinecone native 0.13.0 searched while OLTP and vector updates share the Postgres, 1M x 768d, two AWS boxes,
   2026-12-08 (`configs/mixed_1m.yaml`; box facts `box/settings-2026-12-08-split-{server,client}.json`).
+- `REPORT-mixed-0.14.md`: the same on the 0.14.0 release with pgvector's FP16 hnsw added, 2026-12-10 (`configs/mixed_1m_halfvec.yaml`;
+  box facts `box/settings-2026-12-10-split-{server,client}.json`).
+- `REPORT-halfvec-filtered-0.14.md`: the filtered halfvec cells on 0.14.0 and PostgreSQL 17, threshold at its default, 2026-12-10
+  (`configs/halfvec_filtered_1m_0.14.yaml`; same server box).
 
 **Last verified:** 2026-10-14 on an AWS `r6id.4xlarge` (PostgreSQL 17.11 PGDG, pgvector 0.8.7, the pg_pinecone 0.9.0 release tarball, Python 3.12.3):
 `local_1m`, `residual-c1`, `residual-c2`, `residual-ext` (its mode-L system re-run as `residual-ext-model`), `remote_1m`, `remote_filtered`,
