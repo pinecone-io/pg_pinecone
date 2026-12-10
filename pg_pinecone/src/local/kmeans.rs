@@ -114,6 +114,7 @@ impl KMeans {
     /// [`update_step`]'s worker closures ever touches `pg_sys` — required
     /// for spawning bare OS threads safely from inside a Postgres backend
     /// (see `build.rs`'s module docs for why that's the hard constraint).
+    #[cfg(test)]
     pub(crate) fn train<V: AsRef<[f32]> + Sync>(
         vectors: &[V],
         dim: usize,
@@ -126,16 +127,25 @@ impl KMeans {
             !vectors.is_empty(),
             "pg_pinecone: k-means needs at least one vector"
         );
-        // Sample (without replacement, via a partial Fisher-Yates over
-        // indices) at most MAX_SAMPLE_SIZE training points.
-        let sample_size = vectors.len().min(MAX_SAMPLE_SIZE);
-        let mut indices: Vec<usize> = (0..vectors.len()).collect();
-        // `for_domain`, not `new` — see `rng::domain`'s own rustdoc: this
-        // shares the metapage's single `seed` field with `Projector::new`
-        // and must not draw the identical sequence it would.
-        let mut rng = SplitMix64::for_domain(seed, super::rng::domain::KMEANS);
-        partial_shuffle(&mut indices, sample_size, &mut rng);
-        let sample_idx = &indices[..sample_size];
+        let (sample_idx, rng) = draw_sample(vectors.len(), seed);
+        let sample: Vec<&[f32]> = sample_idx.iter().map(|&i| vectors[i].as_ref()).collect();
+        Self::train_sample(&sample, dim, n_lists, metric, rng, parallelism)
+    }
+
+    /// [`train`](Self::train) on the rows [`draw_sample`] chose, in its order, continuing its
+    /// `rng`: the same centroids, without needing every row at hand.
+    pub(crate) fn train_sample(
+        sample: &[&[f32]],
+        dim: usize,
+        n_lists: u32,
+        metric: Metric,
+        mut rng: SplitMix64,
+        parallelism: usize,
+    ) -> Self {
+        let vectors = sample;
+        let sample_size = sample.len();
+        let identity: Vec<usize> = (0..sample_size).collect();
+        let sample_idx = identity.as_slice();
 
         let n_lists = clamp_n_lists(n_lists, sample_size);
 
@@ -224,6 +234,20 @@ fn normalize_in_place(v: &mut [f32]) {
             *x /= norm;
         }
     }
+}
+
+/// The rows k-means trains on (at most [`MAX_SAMPLE_SIZE`] of `rows`, by a partial Fisher-Yates over
+/// row numbers), and the generator [`KMeans::train_sample`] goes on with.
+pub(crate) fn draw_sample(rows: usize, seed: u64) -> (Vec<usize>, SplitMix64) {
+    let sample_size = rows.min(MAX_SAMPLE_SIZE);
+    let mut indices: Vec<usize> = (0..rows).collect();
+    // `for_domain`, not `new` — see `rng::domain`'s own rustdoc: this
+    // shares the metapage's single `seed` field with `Projector::new`
+    // and must not draw the identical sequence it would.
+    let mut rng = SplitMix64::for_domain(seed, super::rng::domain::KMEANS);
+    partial_shuffle(&mut indices, sample_size, &mut rng);
+    indices.truncate(sample_size);
+    (indices, rng)
 }
 
 /// Shuffles just enough of `indices` (via partial Fisher–Yates) that its

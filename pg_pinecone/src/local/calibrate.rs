@@ -17,6 +17,7 @@ use super::{
     metric::{Metric, exact_distance},
     rng::{SplitMix64, domain},
     rotation::Rotation,
+    rows::Rows,
     scan::Scorer,
 };
 
@@ -92,7 +93,7 @@ pub(crate) struct Built<'a> {
     pub(crate) metric: Metric,
     pub(crate) seed: u64,
     pub(crate) kernel: Kernel,
-    pub(crate) vectors: &'a [&'a [f32]],
+    pub(crate) vectors: &'a dyn Rows,
     pub(crate) centroids: &'a [Vec<f32>],
     pub(crate) lists: &'a [Vec<u32>],
     /// `code_bytes` per row, little-endian words, in row order.
@@ -387,6 +388,7 @@ pub(crate) struct Query<'a> {
     pub(crate) leave_out: Option<u32>,
 }
 
+#[cfg(test)]
 pub(crate) fn sample_queries<'a>(vectors: &[&'a [f32]], sample: &[u32]) -> Vec<Query<'a>> {
     sample
         .iter()
@@ -400,17 +402,17 @@ pub(crate) fn sample_queries<'a>(vectors: &[&'a [f32]], sample: &[u32]) -> Vec<Q
 /// Per query: every row but its `leave_out` within its tenth-smallest distance (ties included),
 /// ascending.
 pub(crate) fn exact_neighbours_of(
-    vectors: &[&[f32]],
+    vectors: &dyn Rows,
     metric: Metric,
     queries: &[Query],
     workers: usize,
     interrupt: &dyn Fn(),
 ) -> Vec<Vec<u32>> {
     let mut pass = ExactPass::new(metric, queries, workers);
-    for batch in vectors.chunks(TRUTH_ROUND_ROWS) {
+    vectors.for_each_batch(TRUTH_ROUND_ROWS, &mut |batch| {
         pass.feed(batch);
         interrupt();
-    }
+    });
     pass.finish()
 }
 
@@ -499,7 +501,7 @@ struct Engine<'a> {
 
 impl<'a> Engine<'a> {
     fn new(built: &'a Built<'a>) -> Engine<'a> {
-        let rotation = Rotation::new(built.seed, built.vectors[0].len());
+        let rotation = Rotation::new(built.seed, built.vectors.dim());
         let words_per_code = rotation.padded() / 64;
         let total: usize = built.lists.iter().map(Vec::len).sum();
         let mut engine = Engine {
@@ -746,7 +748,22 @@ pub(crate) fn calibrate(
         return None;
     }
     let sample = sample_rows(rows, sample_size(rows), built.seed);
-    let queries = sample_queries(built.vectors, &sample);
+    let vectors: Vec<Vec<f32>> = sample
+        .iter()
+        .map(|&row| {
+            let mut v = Vec::new();
+            built.vectors.read(row as usize, &mut v);
+            v
+        })
+        .collect();
+    let queries: Vec<Query> = sample
+        .iter()
+        .zip(&vectors)
+        .map(|(&row, vector)| Query {
+            vector,
+            leave_out: Some(row),
+        })
+        .collect();
     Some(calibrate_queries(built, settings, &queries, interrupt))
 }
 
@@ -1608,7 +1625,7 @@ mod tests {
         interrupt: &dyn Fn(),
     ) -> Vec<Vec<u32>> {
         let queries = sample_queries(vectors, sample);
-        exact_neighbours_of(vectors, metric, &queries, workers, interrupt)
+        exact_neighbours_of(&vectors.to_vec(), metric, &queries, workers, interrupt)
     }
 
     fn sample_query<'a>(refs: &[&'a [f32]], row: u32) -> Query<'a> {
@@ -1622,7 +1639,8 @@ mod tests {
         f.vectors.iter().map(Vec::as_slice).collect()
     }
 
-    fn built_of<'a>(f: &'a Fixture, refs: &'a [&'a [f32]]) -> Built<'a> {
+    #[allow(clippy::ptr_arg)]
+    fn built_of<'a>(f: &'a Fixture, refs: &'a Vec<&'a [f32]>) -> Built<'a> {
         Built {
             metric: f.metric,
             seed: f.seed,
