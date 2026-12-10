@@ -129,6 +129,8 @@ CREATE TABLE items (id bigint PRIMARY KEY, embedding vector(768) STORAGE PLAIN);
 
 `UPDATE items SET embedding = embedding` leaves the rows out of line (it keeps the TOAST pointer). A PLAIN row must fit one 8 KB page: a `vector(d)` is `4d + 8` bytes, so about 2,030 dimensions beside a `bigint` id and fewer beside other wide columns (the insert then fails with `row is too big`); the notice stays quiet from 1,998 dimensions, and 3,072-d vectors cannot be PLAIN. Below about 500 dimensions the vector is inline anyway.
 
+**Build memory.** A native `CREATE INDEX` or `REINDEX` holds every vector in the backend until its pages are written: `4 x dimensions` bytes a row, 3,072 at 768 dimensions (3.1 GB a million rows), and an allocation failure kills the build. When that passes half the memory available to Postgres (the smaller of physical memory and the cgroup v2 limit), or `maintenance_work_mem` if larger, the build prints a NOTICE once and goes on; `engine => 'remote'` has no such limit. Linux only: elsewhere the build cannot read the machine's memory and says nothing.
+
 ### Iterative scan
 
 A `pg_pinecone`-AM index scan hands the executor one batch: on the native engine at most the rescore
