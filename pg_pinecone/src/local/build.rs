@@ -689,7 +689,6 @@ fn calibrate_defaults(
         metric,
         seed,
         kernel: super::scan::kernel_for_scan(),
-        vectors,
         centroids: &km.centroids,
         lists,
         codes: &assigned.codes,
@@ -710,9 +709,9 @@ fn calibrate_defaults(
     let outcome = match drawn {
         Some(drawn) => {
             let queries: Vec<&[f32]> = drawn.vectors.iter().map(Vec::as_slice).collect();
-            calibrate::calibrate_on(&built, &settings, &queries, &interrupt)
+            calibrate::calibrate_on(&built, vectors, &settings, &queries, &interrupt)
         }
-        None => calibrate::calibrate(&built, &settings, &interrupt),
+        None => calibrate::calibrate(&built, vectors, &settings, &interrupt),
     }?;
     let seconds = started.elapsed().as_secs_f64();
     let (target, n_lists) = (opts.target_recall, km.centroids.len());

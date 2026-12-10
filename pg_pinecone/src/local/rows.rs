@@ -1,10 +1,7 @@
 //! The build's vectors by row number, so k-means, assignment and calibration need not hold them all.
 
-/// `Sync`: calibration's workers share the build they score.
-pub(crate) trait Rows: Sync {
+pub(crate) trait Rows {
     fn len(&self) -> usize;
-
-    fn dim(&self) -> usize;
 
     fn read(&self, row: usize, out: &mut Vec<f32>);
 
@@ -15,10 +12,6 @@ pub(crate) trait Rows: Sync {
 impl Rows for Vec<&[f32]> {
     fn len(&self) -> usize {
         self.as_slice().len()
-    }
-
-    fn dim(&self) -> usize {
-        self.first().map_or(0, |v| v.len())
     }
 
     fn read(&self, row: usize, out: &mut Vec<f32>) {
@@ -72,10 +65,6 @@ impl ChunkedRows {
 impl Rows for ChunkedRows {
     fn len(&self) -> usize {
         self.rows
-    }
-
-    fn dim(&self) -> usize {
-        self.dim
     }
 
     fn read(&self, row: usize, out: &mut Vec<f32>) {

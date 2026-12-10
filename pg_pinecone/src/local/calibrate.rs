@@ -93,7 +93,6 @@ pub(crate) struct Built<'a> {
     pub(crate) metric: Metric,
     pub(crate) seed: u64,
     pub(crate) kernel: Kernel,
-    pub(crate) vectors: &'a dyn Rows,
     pub(crate) centroids: &'a [Vec<f32>],
     pub(crate) lists: &'a [Vec<u32>],
     /// `code_bytes` per row, little-endian words, in row order.
@@ -501,7 +500,7 @@ struct Engine<'a> {
 
 impl<'a> Engine<'a> {
     fn new(built: &'a Built<'a>) -> Engine<'a> {
-        let rotation = Rotation::new(built.seed, built.vectors.dim());
+        let rotation = Rotation::new(built.seed, built.centroids[0].len());
         let words_per_code = rotation.padded() / 64;
         let total: usize = built.lists.iter().map(Vec::len).sum();
         let mut engine = Engine {
@@ -740,31 +739,34 @@ impl Sweep<'_> {
 /// `None` below [`MIN_ROWS`]. `interrupt` runs between phases on the calling thread.
 pub(crate) fn calibrate(
     built: &Built,
+    vectors: &dyn Rows,
     settings: &Settings,
     interrupt: &dyn Fn(),
 ) -> Option<Outcome> {
-    let rows = built.vectors.len();
+    let rows = vectors.len();
     if rows < MIN_ROWS || built.centroids.is_empty() {
         return None;
     }
     let sample = sample_rows(rows, sample_size(rows), built.seed);
-    let vectors: Vec<Vec<f32>> = sample
+    let sampled: Vec<Vec<f32>> = sample
         .iter()
         .map(|&row| {
             let mut v = Vec::new();
-            built.vectors.read(row as usize, &mut v);
+            vectors.read(row as usize, &mut v);
             v
         })
         .collect();
     let queries: Vec<Query> = sample
         .iter()
-        .zip(&vectors)
+        .zip(&sampled)
         .map(|(&row, vector)| Query {
             vector,
             leave_out: Some(row),
         })
         .collect();
-    Some(calibrate_queries(built, settings, &queries, interrupt))
+    Some(calibrate_queries(
+        built, vectors, settings, &queries, interrupt,
+    ))
 }
 
 /// [`calibrate`] against the user's own `queries` instead of table rows (`calibration_queries`): vectors
@@ -772,15 +774,18 @@ pub(crate) fn calibrate(
 /// ten of the whole table. `None` below [`MIN_ROWS`] or without queries.
 pub(crate) fn calibrate_on(
     built: &Built,
+    vectors: &dyn Rows,
     settings: &Settings,
     queries: &[&[f32]],
     interrupt: &dyn Fn(),
 ) -> Option<Outcome> {
-    if built.vectors.len() < MIN_ROWS || built.centroids.is_empty() || queries.is_empty() {
+    if vectors.len() < MIN_ROWS || built.centroids.is_empty() || queries.is_empty() {
         return None;
     }
     let queries = external_queries(queries);
-    Some(calibrate_queries(built, settings, &queries, interrupt))
+    Some(calibrate_queries(
+        built, vectors, settings, &queries, interrupt,
+    ))
 }
 
 /// The user's own queries: no table row behind them, so nothing is left out of any search.
@@ -796,18 +801,26 @@ pub(crate) fn external_queries<'a>(vectors: &[&'a [f32]]) -> Vec<Query<'a>> {
 
 fn calibrate_queries(
     built: &Built,
+    vectors: &dyn Rows,
     settings: &Settings,
     queries: &[Query],
     interrupt: &dyn Fn(),
 ) -> Outcome {
-    let rows = built.vectors.len();
-    let neighbours = exact_neighbours_of(
-        built.vectors,
-        built.metric,
-        queries,
-        settings.workers,
-        interrupt,
-    );
+    let neighbours =
+        exact_neighbours_of(vectors, built.metric, queries, settings.workers, interrupt);
+    calibrate_with(built, settings, queries, neighbours, interrupt)
+}
+
+/// The search for the cheapest pair, given each query's exact neighbours (`truth`, as
+/// [`exact_neighbours_of`] or [`ExactPass`] finds them).
+pub(crate) fn calibrate_with(
+    built: &Built,
+    settings: &Settings,
+    queries: &[Query],
+    neighbours: Vec<Vec<u32>>,
+    interrupt: &dyn Fn(),
+) -> Outcome {
+    let rows = built.rnorm.len();
     let engine = Engine::new(built);
     let scans: Vec<QueryScan> = queries
         .iter()
@@ -1211,7 +1224,6 @@ mod tests {
             metric: f.metric,
             seed: f.seed,
             kernel: Kernel::detect(),
-            vectors: &refs,
             centroids: &f.centroids,
             lists: &f.lists,
             codes: &f.codes,
@@ -1221,6 +1233,7 @@ mod tests {
         };
         calibrate(
             &built,
+            &refs,
             &Settings {
                 target,
                 pinned_pool,
@@ -1398,7 +1411,6 @@ mod tests {
             metric: f.metric,
             seed: f.seed,
             kernel: Kernel::detect(),
-            vectors: &refs,
             centroids: &f.centroids,
             lists: &f.lists,
             codes: &f.codes,
@@ -1599,7 +1611,6 @@ mod tests {
             metric: f.metric,
             seed: f.seed,
             kernel: Kernel::detect(),
-            vectors: &refs,
             centroids: &f.centroids,
             lists: &f.lists,
             codes: &f.codes,
@@ -1613,7 +1624,7 @@ mod tests {
             pinned_pool: None,
             workers: 2,
         };
-        calibrate(&built, &settings, &|| calls.set(calls.get() + 1)).expect("calibrated");
+        calibrate(&built, &refs, &settings, &|| calls.set(calls.get() + 1)).expect("calibrated");
         assert!(calls.get() >= 2, "{} calls", calls.get());
     }
 
@@ -1639,13 +1650,11 @@ mod tests {
         f.vectors.iter().map(Vec::as_slice).collect()
     }
 
-    #[allow(clippy::ptr_arg)]
-    fn built_of<'a>(f: &'a Fixture, refs: &'a Vec<&'a [f32]>) -> Built<'a> {
+    fn built_of(f: &Fixture) -> Built<'_> {
         Built {
             metric: f.metric,
             seed: f.seed,
             kernel: Kernel::detect(),
-            vectors: refs,
             centroids: &f.centroids,
             lists: &f.lists,
             codes: &f.codes,
@@ -1696,7 +1705,7 @@ mod tests {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let f = mixture_fixture(32, 1200, 35, metric);
             let refs = refs_of(&f);
-            let built = built_of(&f, &refs);
+            let built = built_of(&f);
             let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
             let truth = exact_neighbours(&refs, metric, &sample, 2, &|| {});
             let engine = Engine::new(&built);
@@ -1726,7 +1735,7 @@ mod tests {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let f = mixture_fixture(32, 1200, 35, metric);
             let refs = refs_of(&f);
-            let built = built_of(&f, &refs);
+            let built = built_of(&f);
             let engine = Engine::new(&built);
             let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
             let truth = exact_neighbours(&refs, metric, &sample, 2, &|| {});
@@ -1737,7 +1746,7 @@ mod tests {
             for (&row, truth_in) in sample.iter().zip(truth) {
                 let held_out = without_row(&f, row);
                 let held_refs = refs_of(&held_out);
-                let held_built = built_of(&held_out, &held_refs);
+                let held_built = built_of(&held_out);
                 let outside = Query {
                     vector: &f.vectors[row as usize],
                     leave_out: None,
@@ -2036,10 +2045,11 @@ mod tests {
         workers: usize,
     ) -> Option<Outcome> {
         let refs = refs_of(f);
-        let built = built_of(f, &refs);
+        let built = built_of(f);
         let queries: Vec<&[f32]> = queries.iter().map(Vec::as_slice).collect();
         calibrate_on(
             &built,
+            &refs,
             &Settings {
                 target,
                 pinned_pool,
