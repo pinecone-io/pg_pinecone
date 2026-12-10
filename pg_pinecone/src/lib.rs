@@ -1976,6 +1976,12 @@ mod tests {
     /// subtransaction (around `BEGIN ... EXCEPTION ... END`) is the only way
     /// to get this same rollback shape from a single `Spi::run` call.
     fn capture_notices<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        capture_messages(pg_sys::NOTICE, f)
+    }
+
+    /// Like [`capture_notices`], at `elevel`. `emit_log_hook` sees only what goes to the server log, so
+    /// `elevel` must pass `log_min_messages`.
+    fn capture_messages<T>(elevel: u32, f: impl FnOnce() -> T) -> (T, Vec<String>) {
         static CAPTURED: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
 
         unsafe extern "C-unwind" fn hook(edata: *mut pg_sys::ErrorData) {
@@ -2013,7 +2019,7 @@ mod tests {
             .lock()
             .expect("captured-notices lock poisoned")
             .iter()
-            .filter(|(elevel, _)| *elevel == pg_sys::NOTICE as i32)
+            .filter(|(level, _)| *level == elevel as i32)
             .map(|(_, message)| message.clone())
             .collect();
         (result, notices)
@@ -20544,6 +20550,61 @@ mod tests {
         }
         let mean_recall = total_recall / num_queries as f64;
         assert!(mean_recall >= 0.9, "mean recall@10 = {mean_recall}");
+    }
+
+    /// A native build logs its phases at DEBUG1, and nothing new at NOTICE.
+    #[pg_test]
+    fn am_local_build_logs_phases_at_debug1() {
+        install_am_opclasses();
+        let table = "am_local_build_phases";
+        let dim = 16;
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}))"
+        ))
+        .expect("create table");
+        bulk_insert_vectors(table, &deterministic_clustered_vectors(3, 2_000, dim, 8));
+
+        let phase_lines = |elevel: u32, threshold: u32| {
+            let (_, messages) = capture_messages(elevel, || {
+                Spi::run(&format!(
+                    "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops) \
+                     WITH (mode = 'local', small_n_threshold = {threshold}, seed = 3)"
+                ))
+                .expect("create index");
+            });
+            Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop index");
+            messages
+                .into_iter()
+                .filter(|m| m.starts_with("pg_pinecone: build phases: "))
+                .collect::<Vec<_>>()
+        };
+        let names = |line: &str| -> Vec<String> {
+            line.trim_start_matches("pg_pinecone: build phases: ")
+                .split(", ")
+                .map(|part| part.split(' ').next().unwrap().to_string())
+                .collect()
+        };
+
+        assert!(
+            phase_lines(pg_sys::NOTICE, 100).is_empty(),
+            "logged at NOTICE"
+        );
+
+        Spi::run("SET log_min_messages = debug1").expect("set log_min_messages");
+        let clustered = phase_lines(pg_sys::DEBUG1, 100);
+        let flat = phase_lines(pg_sys::DEBUG1, 10_000);
+        Spi::run("RESET log_min_messages").expect("reset log_min_messages");
+
+        assert_eq!(clustered.len(), 1, "{clustered:?}");
+        assert_eq!(
+            names(&clustered[0]),
+            ["scan", "kmeans", "assign", "calibrate", "write"],
+            "{clustered:?}"
+        );
+        assert_eq!(flat.len(), 1, "{flat:?}");
+        assert_eq!(names(&flat[0]), ["scan", "write"], "{flat:?}");
+        #[cfg(target_os = "linux")]
+        assert!(clustered[0].contains("s (RssAnon "), "{clustered:?}");
     }
 
     #[pg_test]

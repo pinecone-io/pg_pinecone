@@ -49,6 +49,64 @@ use super::{
 
 const P_NEW: pg_sys::BlockNumber = 0xFFFFFFFF;
 
+/// Wall time and `RssAnon` per build phase, logged at `DEBUG1` once the build is done.
+/// `kmeans` includes drawing the `calibration_queries` sample.
+struct Phases {
+    last: std::time::Instant,
+    done: Vec<(&'static str, f64, Option<u64>)>,
+}
+
+impl Phases {
+    fn start() -> Self {
+        Self {
+            last: std::time::Instant::now(),
+            done: Vec::new(),
+        }
+    }
+
+    fn end(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        let seconds = now.duration_since(self.last).as_secs_f64();
+        self.done.push((name, seconds, rss_anon_bytes()));
+        self.last = now;
+    }
+
+    fn report(&self) {
+        let mut line = String::new();
+        for (i, (name, seconds, rss)) in self.done.iter().enumerate() {
+            if i > 0 {
+                line.push_str(", ");
+            }
+            line.push_str(&format!("{name} {seconds:.2} s"));
+            if let Some(bytes) = rss {
+                let label = if i == 0 { "RssAnon " } else { "" };
+                line.push_str(&format!(" ({label}{:.2} GB)", *bytes as f64 / 1e9));
+            }
+        }
+        pgrx::debug1!("pg_pinecone: build phases: {line}");
+    }
+}
+
+/// The backend's private resident memory, which, unlike `ps` RSS, leaves out `shared_buffers`.
+#[cfg(target_os = "linux")]
+fn rss_anon_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb = status
+        .lines()
+        .find_map(|l| l.strip_prefix("RssAnon:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(kb * 1024)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rss_anon_bytes() -> Option<u64> {
+    None
+}
+
 /// The one optional filter key column a composite index carries
 /// (`CREATE INDEX ... USING pinecone (embedding <opclass>, tenant_id)`) —
 /// resolved and validated by `am::ambuild` before this module runs.
@@ -198,6 +256,7 @@ pub(crate) unsafe fn ambuild_local(
     // native index before this runs.
     let rebuild = unsafe { pg_sys::ReindexIsProcessingIndex((*index).rd_id) };
 
+    let mut phases = Phases::start();
     let mut state = CollectState {
         rows: Vec::new(),
         filter_kind: filter.as_ref().map(|f| f.kind),
@@ -215,6 +274,7 @@ pub(crate) unsafe fn ambuild_local(
         );
     }
     let collected = state.rows;
+    phases.end("scan");
 
     let total = collected.len();
     if u32::try_from(total).is_err() {
@@ -277,6 +337,8 @@ pub(crate) unsafe fn ambuild_local(
                 },
             );
         }
+        phases.end("write");
+        phases.report();
         return (total as f64, total as f64);
     }
 
@@ -338,6 +400,7 @@ pub(crate) unsafe fn ambuild_local(
         parallelism,
     );
     let n_lists = km.centroids.len();
+    phases.end("kmeans");
 
     let rotation = Rotation::new(seed, dim as usize);
     let code_bytes = pages::code_bytes(dim as usize);
@@ -361,6 +424,7 @@ pub(crate) unsafe fn ambuild_local(
         lists[cluster as usize].push(row as u32);
     }
     let list_counts: Vec<usize> = lists.iter().map(Vec::len).collect();
+    phases.end("assign");
 
     // Plan the block layout up front (see module docstring): the optional
     // stats page sits at block 1, before the directory, so the directory's
@@ -401,6 +465,7 @@ pub(crate) unsafe fn ambuild_local(
             ),
             None => (0, 0, 0, false, 0.0, QueriesSource::Rows),
         };
+    phases.end("calibrate");
 
     unsafe {
         metapage::write(
@@ -464,6 +529,8 @@ pub(crate) unsafe fn ambuild_local(
             write_list_pages(index, &source, list_heads[i], rows);
         }
     }
+    phases.end("write");
+    phases.report();
 
     (total as f64, total as f64)
 }

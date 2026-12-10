@@ -98,6 +98,9 @@ def drop_all_secondary_indexes(conn, table: str) -> list[str]:
     return dropped
 
 
+BUILD_PHASES_PREFIX = "pg_pinecone: build phases: "
+
+
 def build_index(pg, table: str, column: str, metric: str, system: System, n_rows: int,
                 remote: dict | None = None) -> dict:
     """Builds `system`'s index, tracking wall time, leader-backend peak RSS, and
@@ -134,7 +137,16 @@ def build_index(pg, table: str, column: str, metric: str, system: System, n_rows
         pid = local_backend_pid(conn)
         sql = system.build_sql(table, column, metric, n_rows)
         notices: list[str] = []
-        conn.add_notice_handler(lambda diag: notices.append(diag.message_primary))
+        if system.kind == "pg_pinecone_native":
+            # The build's per-phase time and RssAnon line is DEBUG1; keep it and drop other DEBUG noise.
+            conn.execute("SET client_min_messages = debug1")
+
+        def on_notice(diag):
+            msg = diag.message_primary
+            if diag.severity_nonlocalized != "DEBUG" or (msg or "").startswith(BUILD_PHASES_PREFIX):
+                notices.append(msg)
+
+        conn.add_notice_handler(on_notice)
         with RssSampler(pid) as sampler, timed() as t:
             conn.execute(sql)
         size_bytes = conn.execute(
