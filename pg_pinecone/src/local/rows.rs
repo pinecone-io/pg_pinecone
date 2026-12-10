@@ -56,6 +56,10 @@ impl ChunkedRows {
         self.rows += 1;
     }
 
+    pub(crate) fn dim(&self) -> usize {
+        self.dim
+    }
+
     pub(crate) fn row(&self, row: usize) -> &[f32] {
         let at = (row % CHUNK_ROWS) * self.dim;
         &self.chunks[row / CHUNK_ROWS][at..at + self.dim]

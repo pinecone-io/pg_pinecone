@@ -18,6 +18,13 @@
 - **A native build logs its phases at `DEBUG1`.** With `client_min_messages = debug1`, `CREATE INDEX` and `REINDEX`
   print one line with each phase's wall time (scan, k-means, assign, calibrate, write; a flat index: scan, write)
   and, on Linux, the backend's `RssAnon` after it, to size build memory. Nothing new at the default level.
+- **A native build fits its memory budget.** When the table's estimated vectors exceed half the memory available to
+  Postgres (or `maintenance_work_mem`, if larger), the build trains k-means on a block sample (Postgres's `ANALYZE`
+  sampler) and encodes every row in one pass, keeping only the codes. 500,000 x 768-d on Linux: peak `RssAnon` 1.64 GB
+  to 0.42 GB, build 13.5 s to 12.6 s; recall@10 at the calibrated default within noise over three seeds (0.965 to 0.974
+  in memory, 0.967 to 0.989 bounded; 200 held-out queries). A build within
+  the budget is unchanged (same pages). The `DEBUG1` phase line names the bounded phases `sample`, `kmeans`, `scan`,
+  `calibrate`, `write`.
 - **A native build warns before it runs out of memory.** It holds every vector until its pages are written (3.1 GB a
   million rows at 768-d); once that passes half the memory available to Postgres (physical memory, or the cgroup v2
   limit if lower), or `maintenance_work_mem` if larger, it prints a NOTICE naming `engine => 'remote'`. Linux only. A

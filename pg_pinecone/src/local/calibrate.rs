@@ -407,12 +407,12 @@ pub(crate) fn exact_neighbours_of(
     workers: usize,
     interrupt: &dyn Fn(),
 ) -> Vec<Vec<u32>> {
-    let mut pass = ExactPass::new(metric, queries, workers);
+    let mut pass = ExactPass::new(metric, queries.to_vec(), workers);
     vectors.for_each_batch(TRUTH_ROUND_ROWS, &mut |batch| {
         pass.feed(batch);
         interrupt();
     });
-    pass.finish()
+    pass.finish().1
 }
 
 /// [`exact_neighbours_of`] over rows fed in batches, numbered in the order fed, so a build can stream
@@ -420,25 +420,33 @@ pub(crate) fn exact_neighbours_of(
 /// rows by a total order.
 pub(crate) struct ExactPass<'a> {
     metric: Metric,
-    queries: &'a [Query<'a>],
+    queries: Vec<Query<'a>>,
     workers: usize,
     total: Vec<Nearest>,
     next_row: u32,
 }
 
 impl<'a> ExactPass<'a> {
-    pub(crate) fn new(metric: Metric, queries: &'a [Query<'a>], workers: usize) -> Self {
+    pub(crate) fn new(metric: Metric, queries: Vec<Query<'a>>, workers: usize) -> Self {
+        let total = vec![Nearest::default(); queries.len()];
         Self {
             metric,
             queries,
             workers,
-            total: vec![Nearest::default(); queries.len()],
+            total,
             next_row: 0,
         }
     }
 
+    /// Leaves `row` out of `query`'s search: a streaming build learns a sampled query's row number
+    /// only when the scan reaches it. Call before the batch holding `row` is fed.
+    pub(crate) fn leave_out(&mut self, query: usize, row: u32) {
+        self.queries[query].leave_out = Some(row);
+    }
+
     pub(crate) fn feed(&mut self, batch: &[&[f32]]) {
-        let (metric, queries, first) = (self.metric, self.queries, self.next_row as usize);
+        let (metric, queries, first) =
+            (self.metric, self.queries.as_slice(), self.next_row as usize);
         let scan = |rows: std::ops::Range<usize>| -> Vec<Nearest> {
             let mut local = vec![Nearest::default(); queries.len()];
             for i in rows {
@@ -478,8 +486,10 @@ impl<'a> ExactPass<'a> {
         self.next_row += len as u32;
     }
 
-    pub(crate) fn finish(self) -> Vec<Vec<u32>> {
-        self.total.iter().map(Nearest::neighbours).collect()
+    /// The queries, with the rows left out, and each one's neighbours.
+    pub(crate) fn finish(self) -> (Vec<Query<'a>>, Vec<Vec<u32>>) {
+        let neighbours = self.total.iter().map(Nearest::neighbours).collect();
+        (self.queries, neighbours)
     }
 }
 
@@ -1362,7 +1372,7 @@ mod tests {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let want = exact_neighbours_of(&refs, metric, &queries, 1, &|| {});
             for workers in [0, 1, 3] {
-                let mut pass = ExactPass::new(metric, &queries, workers);
+                let mut pass = ExactPass::new(metric, queries.clone(), workers);
                 let mut at = 0;
                 for size in [1, 7, 0, 300, 2].into_iter().chain(std::iter::repeat(97)) {
                     let end = (at + size).min(refs.len());
@@ -1372,9 +1382,48 @@ mod tests {
                         break;
                     }
                 }
-                assert_eq!(pass.finish(), want, "{metric:?}, {workers} workers");
+                assert_eq!(pass.finish().1, want, "{metric:?}, {workers} workers");
             }
         }
+    }
+
+    #[test]
+    fn leaving_rows_out_as_the_stream_reaches_them_equals_leaving_them_out_up_front() {
+        let mut rng = tk::Rng::new(13);
+        let vectors: Vec<Vec<f32>> = (0..700)
+            .map(|_| (0..5).map(|_| rng.below(3) as f32).collect())
+            .collect();
+        let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
+        let sample = sample_rows(refs.len(), 30, 9);
+        let want = exact_neighbours_of(
+            &refs,
+            Metric::L2,
+            &sample_queries(&refs, &sample),
+            2,
+            &|| {},
+        );
+        let unknown: Vec<Query> = sample
+            .iter()
+            .map(|&row| Query {
+                vector: refs[row as usize],
+                leave_out: None,
+            })
+            .collect();
+        let mut pass = ExactPass::new(Metric::L2, unknown, 2);
+        for (at, batch) in refs.chunks(64).enumerate() {
+            let rows = (at * 64) as u32..(at * 64 + batch.len()) as u32;
+            for (query, &row) in sample.iter().enumerate() {
+                if rows.contains(&row) {
+                    pass.leave_out(query, row);
+                }
+            }
+            pass.feed(batch);
+        }
+        let (queries, got) = pass.finish();
+        assert_eq!(got, want);
+        let left_out: Vec<Option<u32>> = queries.iter().map(|q| q.leave_out).collect();
+        let expected: Vec<Option<u32>> = sample.iter().map(|&row| Some(row)).collect();
+        assert_eq!(left_out, expected);
     }
 
     #[test]
