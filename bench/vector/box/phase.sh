@@ -12,6 +12,7 @@
 #         data_wikidpr10m local_10m_prep local_10m   (wiki_dpr 10M unfiltered and 1%/10% filtered: configs/local_10m.yaml)
 #         mixed_prep mixed_smoke mixed_1m   (search under background OLTP and vector updates: configs/mixed_1m.yaml, PostgreSQL 17, no Pinecone)
 #         mixed_split_smoke mixed_split   (the same from a client box against box/mixed-pg.sh on MIXED_PG_HOST; MIXED_REPEATS, default 3; MIXED_CONFIG, default configs/mixed_1m.yaml)
+#         w10m_prep w10m   (configs/local_10m_0.15.yaml on build B of ab_build: internal issue 154)
 #         ab_build ab_prep ab_1m ab_5m ab_10m ab_10m_bounded ab_vector_dims   (native build-memory A/B: ~/pg_pinecone-src-A and -B
 #             as box/README.md "Native build-memory A/B" says; A, B, A on one loaded table per size, no Pinecone)
 #         settings   (settings-<label>.json of the run; BOX_LABEL required)
@@ -164,6 +165,8 @@ phase() {
             done
             for f in "$HOME"/ab/A/*.sql; do cmp "$f" "$HOME/ab/B/$(basename "$f")"; done
             ;;
+        w10m_prep) for c in ab_native_10m local_10m_0.15; do env -u PINECONE_API_KEY "$PY" run.py --config "configs/$c.yaml" --prep-only -v; done ;;
+        w10m) ab_use B; run w10m local_10m_0.15 ;;
         ab_prep) for c in ab_native_1m ab_native_5m ab_native_10m; do env -u PINECONE_API_KEY "$PY" run.py --config "configs/$c.yaml" --prep-only -v; done ;;
         ab_1m) ab_aba ab1m ab_native_1m ;;
         ab_5m) ab_aba ab5m ab_native_5m ;;
