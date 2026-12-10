@@ -1,0 +1,73 @@
+# mixed_1m.yaml plus pgvector's FP16 hnsw (an expression index over the same FP32 column, as REPORT-halfvec.md), so the
+# load writes the same column for every arm. ef 320 brackets FP16's matched-recall point near 0.98.
+name: mixed_1m_halfvec
+seed: 42
+k: 10
+warmup_queries: 10
+hardness_recall_threshold: 1.0
+min_throughput_seconds: 10.0
+settle_after_build: true
+
+postgres:
+  fsync: "on"
+  synchronous_commit: "on"
+  full_page_writes: "on"
+  wal_level: replica
+  autovacuum: "on"
+  maintenance_work_mem: 8GB
+  min_wal_size: 1GB
+  max_wal_size: 4GB
+
+dataset:
+  kind: real
+  artifact: wikidpr_768d_1m.npz
+  n: 1000000
+  dim: 768
+  n_centers: 1000
+  kmeans_sample: 100000
+  kmeans_iters: 15
+  n_queries: 500
+
+metric: l2
+
+filters:
+  run: []
+
+background_load:
+  oltp_tps: 500
+  oltp_clients: 16
+  oltp_scale: 64
+  vector_updates_per_sec: 50
+  vector_writers: 2
+  baseline_seconds: 30
+
+systems:
+  - name: pgvector_hnsw
+    type: hnsw
+    build_params: {m: 16, ef_construction: 64}
+    sweep_param: ef_search
+    sweep_values: [80, 160]
+
+  - name: pgvector_fp16_expression
+    type: hnsw
+    storage_type: vector
+    index_type: halfvec
+    build_params: {m: 16, ef_construction: 64}
+    sweep_param: ef_search
+    sweep_values: [80, 160, 320]
+
+  - name: pg_pinecone_native
+    type: pg_pinecone_native
+    record_scan_stats: true
+    build_params: {seed: 42, target_recall: 0.95}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    scan_fraction_values: [0, 0.025]
+
+concurrency: [1, 4, 16]
+
+churn:
+  enabled: false
+
+sift1m:
+  enabled: false

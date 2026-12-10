@@ -10,7 +10,7 @@
 #         overram_prep overram_smoke overram_1m   (search under a memory cap: box/overram-pg.sh, PostgreSQL 17, no Pinecone)
 #         data_wikidpr10m local_10m_prep local_10m   (wiki_dpr 10M unfiltered and 1%/10% filtered: configs/local_10m.yaml)
 #         mixed_prep mixed_smoke mixed_1m   (search under background OLTP and vector updates: configs/mixed_1m.yaml, PostgreSQL 17, no Pinecone)
-#         mixed_split_smoke mixed_split   (the same from a client box against box/mixed-pg.sh on MIXED_PG_HOST; MIXED_REPEATS, default 3)
+#         mixed_split_smoke mixed_split   (the same from a client box against box/mixed-pg.sh on MIXED_PG_HOST; MIXED_REPEATS, default 3; MIXED_CONFIG, default configs/mixed_1m.yaml)
 #         settings   (settings-<label>.json of the run; BOX_LABEL required)
 # local_1m, c1, c2 and ext run the configs/*-0.10.yaml variants; remote_filtered keeps its index (remote_filtered_keep.yaml).
 # No key sits in any environment: remote legs read it from the file $EE_ENV. Finished phases leave $STATE/done-<phase>.
@@ -104,7 +104,7 @@ phase() {
             ;;
         local_10m_prep) env -u PINECONE_API_KEY "$PY" run.py --config configs/local_10m.yaml --prep-only -v ;;
         local_10m) run local10m local_10m ;;
-        mixed_prep) env -u PINECONE_API_KEY "$PY" run.py --config configs/mixed_1m.yaml --prep-only -v ;;
+        mixed_prep) env -u PINECONE_API_KEY "$PY" run.py --config "${MIXED_CONFIG:-configs/mixed_1m.yaml}" --prep-only -v ;;
         mixed_smoke) run mixedsmoke smoke-mixed --set external_pg=null ;;
         mixed_1m)
             run mixed1m mixed_1m --set name=mixed_1m_none --set background_load=null
@@ -115,9 +115,9 @@ phase() {
         mixed_split_smoke) "$PY" run.py --config configs/smoke-mixed.yaml -v --set "$(split_pg)" ;;
         mixed_split)
             for r in $(seq 1 "${MIXED_REPEATS:-3}"); do
-                "$PY" run.py --config configs/mixed_1m.yaml -v --set "$(split_pg)" --set name=mixed_split_r${r}_none --set background_load=null
-                "$PY" run.py --config configs/mixed_1m.yaml -v --set "$(split_pg)" --set name=mixed_split_r${r}_load1x
-                "$PY" run.py --config configs/mixed_1m.yaml -v --set "$(split_pg)" --set name=mixed_split_r${r}_load4x \
+                "$PY" run.py --config "${MIXED_CONFIG:-configs/mixed_1m.yaml}" -v --set "$(split_pg)" --set name=mixed_split_r${r}_none --set background_load=null
+                "$PY" run.py --config "${MIXED_CONFIG:-configs/mixed_1m.yaml}" -v --set "$(split_pg)" --set name=mixed_split_r${r}_load1x
+                "$PY" run.py --config "${MIXED_CONFIG:-configs/mixed_1m.yaml}" -v --set "$(split_pg)" --set name=mixed_split_r${r}_load4x \
                     --set background_load/oltp_tps=2000 --set background_load/oltp_clients=64 \
                     --set background_load/vector_updates_per_sec=200 --set background_load/vector_writers=4
             done
