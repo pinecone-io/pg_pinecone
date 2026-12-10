@@ -4,8 +4,8 @@ set -euxo pipefail
 exec > >(tee -a /var/log/pg_pinecone-bench-userdata.log) 2>&1
 export DEBIAN_FRONTEND=noninteractive
 
-PG_VER=17.11-1.pgdg24.04+2
-PGVECTOR_VER=0.8.7-1.pgdg24.04+1
+PG_VER=17.12-1.pgdg24.04+1
+PGVECTOR_VER=0.8.7-1.pgdg24.04+2
 PGCOMMON_VER=297.pgdg24.04+1
 APT="apt-get -o DPkg::Lock::Timeout=900 -y"
 
