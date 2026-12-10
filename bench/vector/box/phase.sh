@@ -143,8 +143,8 @@ phase() {
             done
             ;;
         ab_build)
-            # Both trees with the workspace's cargo-pgrx pin and x86-64-v3, as hv_install; the generated SQL must be identical
-            # (the stack adds no SQL), so only the library is swapped between runs.
+            # Both trees with the workspace's cargo-pgrx pin and x86-64-v3, as hv_install; the generated SQL must hold the same
+            # statements (the stack adds no SQL), so only the library is swapped between runs.
             PGC=$PG_PINECONE_BENCH_PG/bin/pg_config
             PGRX=$(sed -n 's/^pgrx = "=\([0-9.]*\)".*/\1/p' "$HOME/pg_pinecone-src-A/pg_pinecone/Cargo.toml")
             CPGRX=$HOME/.cargo-pgrx-$PGRX/bin/cargo-pgrx
@@ -163,7 +163,9 @@ phase() {
                 cp "$("$PGC" --sharedir)"/extension/pg_pinecone--*.sql "$HOME/ab/$v/"
                 echo "$v $(cat "$SRC/COMMIT") $(sha256sum "$HOME/ab/$v/pg_pinecone.so" | cut -d' ' -f1)" | tee -a "$STATE/ab-builds.txt"
             done
-            for f in "$HOME"/ab/A/*.sql; do cmp "$f" "$HOME/ab/B/$(basename "$f")"; done
+            # Same statements: pgrx orders entities by source location, so compare without comments, in sorted order.
+            sql() { grep -vE '^[[:space:]]*--|^/\*|^[[:space:]]*$' "$1" | sort; }
+            for f in "$HOME"/ab/A/*.sql; do diff -q <(sql "$f") <(sql "$HOME/ab/B/$(basename "$f")"); done
             ;;
         w10m_prep) for c in ab_native_10m local_10m_0.15; do env -u PINECONE_API_KEY "$PY" run.py --config "configs/$c.yaml" --prep-only -v; done ;;
         w10m) ab_use B; run w10m local_10m_0.15 ;;
