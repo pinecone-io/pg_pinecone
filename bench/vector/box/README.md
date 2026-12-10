@@ -111,6 +111,35 @@ As the filtered halfvec session, with the pg17 tarball only, then on the box: `$
 
 The run of `../REPORT-mixed.md` puts the harness on its own box: provision a second one with `INSTANCE_TYPE=c6id.8xlarge` (it needs an instance-store NVMe), allow its security group to the server's on TCP 55434, start the server with `box/mixed-pg.sh start <client private IP>/32`, then on the client `echo "export MIXED_PG_HOST=<server private IP>" >> ~/.bench-env` and `$S split $P data mixed_prep mixed_split_smoke mixed_split` (about 1 h with the download). `MIXED_CONFIG=configs/mixed_1m_halfvec.yaml` adds pgvector's FP16 hnsw arm (the run of `../REPORT-mixed-0.14.md`). `BOX_LABEL=<date>-split-client $P settings` writes to `/data/raw`. Revoke the cross-group rule before `teardown.sh`, or the server's group cannot be deleted. A run killed mid-sweep can leave a backend on the server that blocks the next run's `DROP DATABASE` until it finishes.
 
+## Native build-memory A/B
+
+The gate of the native build-memory stack (pinecone-io/pg_pinecone #67 to #74, internal issues 148, 149 and 151): build A
+is `origin/main`, build B the top of the stack, both pg17 from source, no Pinecone, no key file. Configs
+`ab_native_{1m,5m,10m}.yaml`. Each size loads its table once and runs A, B, A on it (`--reuse`), so the A-A spread is the
+noise floor; 10M runs A and B for the `DEBUG1` build-phase line (time and `RssAnon` per phase), then B in a 48G cgroup
+(the bounded path), then the cold and warm `sum(vector_dims(embedding))` over the 10M table.
+
+```
+curl -fsSLO https://github.com/pinecone-io/pg_pinecone/releases/download/v0.14.0/pg_pinecone-0.14.0-pg17-linux-x86_64.tar.gz
+export BOX_DATE=<date>-ab BOX_JSON=$HOME/.pg_pinecone-bench/box-<date>-ab.json BOX_OWNER=<you> AWS_PROFILE=<profile>
+bench/vector/box/provision.sh
+TARBALL=$PWD/pg_pinecone-0.14.0-pg17-linux-x86_64.tar.gz bench/vector/box/upload.sh
+git fetch origin && bench/vector/box/upload-ab-src.sh origin/main origin/aMahanna/native-build-bounded
+```
+
+On the box (`B=~/pg_pinecone/bench`, `S=$B/vector/box/step.sh`, `P=$B/vector/box/phase.sh`): `$B/vector/box/install-pg_pinecone.sh`,
+`$B/vector/box/setup-box.sh`, then
+
+```
+$S ab $P ab_build data data_wikidpr10m ab_prep ab_1m ab_5m ab_10m ab_10m_bounded ab_vector_dims
+```
+
+`ab_build` writes both commits and library checksums to `/data/state/ab-builds.txt` and fails if their SQL differs;
+`ab-in-use.txt` logs every swap. Read the results in `/data/raw/results` (`ab_native_<size>_{A1,B,A2}`, `ab_native_10m_{A,B,B_bounded}`):
+build time, index size, the phase line in `build_notices`, recall@10 at the calibrated default (rescore 0, fraction 0.0),
+p50/p99 at recall 0.95/0.99 and `pinecone.index_calibration`; and `/data/state/ab-vector-dims.txt`. Then
+`BOX_LABEL=<date>-ab $P settings`, copy `/data/{raw,logs,state}` off and check them, and tear down as below.
+
 ## Teardown
 
 ```

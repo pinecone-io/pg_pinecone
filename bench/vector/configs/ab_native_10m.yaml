@@ -1,0 +1,51 @@
+# wiki_dpr 10M x 768d, native build only (one sweep point: the calibrated default). For the build-memory issues: the DEBUG1
+# phase line (time and RssAnon per phase) on build A (origin/main) and B (the stack, which frees each detoasted copy). The
+# 10M session of REPORT-wikidpr-10m.md peaked at 83 GB ps RSS on 0.11.0. shared_buffers 16 GB as local_10m.yaml.
+# phase.sh ab_10m: A then B on one loaded table; ab_10m_bounded: B under a 48G cgroup, whose budget (24 GB) is below
+# the 31 GB of floats, so the build takes the bounded path (its NOTICE is in build_notices).
+name: ab_native_10m
+seed: 42
+k: 10
+k_values: [10]
+warmup_queries: 10
+hardness_recall_threshold: 1.0
+min_throughput_seconds: 5.0
+
+postgres:
+  shared_buffers: 16GB
+  maintenance_work_mem: 8GB
+  min_wal_size: 2GB
+  max_wal_size: 16GB
+
+dataset:
+  kind: real
+  artifact: wikidpr_768d_10m.npz
+  n: 10000000
+  dim: 768
+  n_centers: 1000
+  kmeans_sample: 100000
+  kmeans_iters: 15
+  n_queries: 500
+
+metric: l2
+
+filters:
+  run: []
+
+systems:
+  - name: pg_pinecone_native
+    type: pg_pinecone_native
+    k_values: [10]
+    record_scan_stats: true
+    build_params: {seed: 42}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    scan_fraction_values: [0.0]
+
+concurrency: [1]
+
+churn:
+  enabled: false
+
+sift1m:
+  enabled: false
