@@ -433,7 +433,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
     if uses_halfvec and cfg.get("churn", {}).get("enabled"):
         raise ValueError("halfvec comparison does not support the churn workload")
     bg_load = load_mod.normalize(cfg["background_load"]) if cfg.get("background_load") else None
-    if bg_load and (uses_halfvec or any(s.kind in remote_mod.REMOTE_KINDS for s in systems)):
+    if bg_load and any(s.storage_type == "halfvec" or s.kind in remote_mod.REMOTE_KINDS for s in systems):
         raise ValueError("background_load supports FP32 heaps and local systems only")
     # `fp32_column_storage: plain` keeps a 768d FP32 vector (3,080 bytes) in the heap tuple instead of
     # pgvector's default out-of-line TOAST, which an FP16 vector (1,544 bytes) never needs: without it the

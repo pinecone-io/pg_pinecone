@@ -1,4 +1,4 @@
-# Rehearsal of the background-load workload (harness/load.py): pgvector hnsw and pg_pinecone native
+# Rehearsal of the background-load workload (harness/load.py): pgvector hnsw (FP32 and FP16) and pg_pinecone native
 # searched while OLTP transactions and vector updates run against the same Postgres. Not a result worth reporting.
 # On a laptop, against the release image:
 #   docker run -d --name pgp-mixed -e POSTGRES_PASSWORD=secret -p 127.0.0.1:55432:5432 pineconeteam/pg_pinecone:pg17
@@ -46,6 +46,14 @@ background_load:
 systems:
   - name: pgvector_hnsw
     type: hnsw
+    build_params: {m: 16, ef_construction: 64}
+    sweep_param: ef_search
+    sweep_values: [40]
+
+  - name: pgvector_fp16_expression
+    type: hnsw
+    storage_type: vector
+    index_type: halfvec
     build_params: {m: 16, ef_construction: 64}
     sweep_param: ef_search
     sweep_values: [40]

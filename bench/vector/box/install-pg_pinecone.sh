@@ -9,6 +9,7 @@ case "$VERSION/$PG_MAJOR" in
     0.10.0/18) SHA256=6c7589f7f34f0c0819e767187ed875e796cdb8e77d10e7bdc343a2966ecdcb09 ;;
     0.11.0/17) SHA256=2d0834297085303f66de3bdc3f41c2e5f68d9a60c35e0ad18bc84f717bf6bf86 ;;
     0.13.0/17) SHA256=c5b7c0bb784a379e7699302a16e69157452c33b8348c6dedbeb18f0c90d48dc8 ;;
+    0.14.0/17) SHA256=e87ce06e8a0e401f714836f96f80d95fb2cd06df7036602be94ebf74b0ae6364 ;;
     *) echo "no checksum for pg_pinecone $VERSION on PostgreSQL $PG_MAJOR (17 or 18)" >&2; exit 1 ;;
 esac
 REPO=${PG_PINECONE_REPO:-pinecone-io/pg_pinecone}
