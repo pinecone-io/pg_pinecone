@@ -43,8 +43,10 @@ use super::{
     pages::{self, ListBody, ListRecord},
     queries::{self, Draw, Drawn},
     rabitq::{self, Code, EncodeScratch},
+    rng::{SplitMix64, domain},
     rotation::Rotation,
     rows::{ChunkedRows, Rows},
+    sample::{self, BottomK},
     scan::ASSUMED_TOP_K,
     stats::FilterStats,
 };
@@ -127,6 +129,14 @@ impl MemoryBudget {
         let mwm = unsafe { pg_sys::maintenance_work_mem } as u64 * 1024;
         Self {
             limit: budget_bytes(usable_memory_bytes(), mwm),
+            held: 0,
+            noticed: false,
+        }
+    }
+
+    fn unlimited() -> Self {
+        Self {
+            limit: None,
             held: 0,
             noticed: false,
         }
@@ -220,7 +230,7 @@ struct CollectedRow {
     fnull: bool,
 }
 
-struct CollectState {
+struct CollectState<'s, 'a> {
     rows: Vec<CollectedRow>,
     vectors: ChunkedRows,
     filter_kind: Option<FilterKind>,
@@ -228,6 +238,8 @@ struct CollectState {
     /// copy would otherwise live until the statement ends.
     per_row: PgMemoryContexts,
     budget: MemoryBudget,
+    /// Set on the bounded path: rows are encoded a batch at a time and dropped.
+    stream: Option<&'s mut Stream<'a>>,
 }
 
 #[pg_guard]
@@ -266,9 +278,10 @@ unsafe extern "C-unwind" fn collect_build_callback(
         });
         state.per_row.reset();
         reject_non_finite(&vector, *tid);
-        if state
-            .budget
-            .hold(std::mem::size_of_val(vector.as_slice()) as u64)
+        if state.stream.is_none()
+            && state
+                .budget
+                .hold(std::mem::size_of_val(vector.as_slice()) as u64)
         {
             notice_over_budget(state.rows.len() + 1, &state.budget);
         }
@@ -278,6 +291,16 @@ unsafe extern "C-unwind" fn collect_build_callback(
             fval,
             fnull,
         });
+        if let Some(stream) = state.stream.as_deref_mut() {
+            let row = (state.rows.len() - 1) as u32;
+            if let Some(&query) = stream.query_at.get(&tid_key(*tid)) {
+                stream.pass.leave_out(query, row);
+            }
+            if state.vectors.len() == ASSIGN_BATCH_ROWS {
+                stream.flush(&state.vectors);
+                state.vectors = ChunkedRows::new(state.vectors.dim());
+            }
+        }
     }
 }
 
@@ -381,13 +404,39 @@ pub(crate) unsafe fn ambuild_local(
     // native index before this runs.
     let rebuild = unsafe { pg_sys::ReindexIsProcessingIndex((*index).rd_id) };
 
+    let (filter_kind, filter_heap_attnum) = match &filter {
+        Some(f) => (f.kind, f.heap_attnum),
+        None => (FilterKind::None, 0),
+    };
+    let shape = Shape {
+        index,
+        metric,
+        heap_attnum,
+        dim,
+        opts,
+        rotation_rounds,
+        bq_bits,
+        code_bits,
+        filter_kind,
+        filter_heap_attnum,
+    };
+    let budget = MemoryBudget::new();
+    let estimated_bytes = unsafe { estimated_vector_bytes(heap, dim) };
+    if (bounded_forced() || budget.limit.is_some_and(|limit| estimated_bytes > limit))
+        && let Some(built) =
+            unsafe { ambuild_bounded(heap, index_info, &shape, rebuild, budget.limit) }
+    {
+        return built;
+    }
+
     let mut phases = Phases::start();
     let mut state = CollectState {
         rows: Vec::new(),
         vectors: ChunkedRows::new(dim as usize),
         filter_kind: filter.as_ref().map(|f| f.kind),
         per_row: PgMemoryContexts::new("pg_pinecone build row"),
-        budget: MemoryBudget::new(),
+        budget,
+        stream: None,
     };
     unsafe {
         pg_sys::table_index_build_scan(
@@ -406,101 +455,16 @@ pub(crate) unsafe fn ambuild_local(
     phases.end("scan");
 
     let total = collected.len();
-    if u32::try_from(total).is_err() {
-        crate::backend::limit(format!(
-            "pg_pinecone: a native index holds at most {} rows, the table has {total}",
-            u32::MAX
-        ))
-        .hint("partition the table, or use engine => 'remote'")
-        .raise();
-    }
-    let is_flat = total == 0 || total < opts.small_n_threshold as usize;
-    let (filter_kind, filter_heap_attnum) = match &filter {
-        Some(f) => (f.kind, f.heap_attnum),
-        None => (FilterKind::None, 0),
-    };
-
-    if is_flat {
-        if opts.calibration_queries.is_some() && !rebuild {
-            notice!(
-                "pg_pinecone: calibration_queries is not used: the index is flat ({total} rows, \
-                 fewer than small_n_threshold = {})",
-                opts.small_n_threshold
-            );
-        }
-        // A flat (small-N bootstrap) index stores no per-record pages at all
-        // — filtered or not — so it needs no stats page either: its scan
-        // path reads the filter column straight off live heap tuples
-        // (`scan.rs`'s flat path), exact by construction.
-        unsafe {
-            metapage::write(
-                index,
-                &MetaPage {
-                    mode: Mode::Local,
-                    metric,
-                    is_flat: true,
-                    heap_attnum,
-                    dim,
-                    n_lists: 0,
-                    format: metapage::FORMAT_VERSION,
-                    layout: metapage::LAYOUT_VERSION,
-                    rotation_rounds,
-                    bq_bits,
-                    code_bits,
-                    rescore_multiplier: opts.rescore_multiplier,
-                    small_n_threshold: opts.small_n_threshold,
-                    calib_nprobe: 0,
-                    calib_pool: 0,
-                    calib_samples: 0,
-                    calib_reached: false,
-                    calib_recall: 0.0,
-                    calib_queries: QueriesSource::Rows,
-                    target_recall: 0.0,
-                    total_vectors: total as u32,
-                    seed: 0,
-                    centroid_dir_start: INVALID_BLOCK,
-                    filter_kind,
-                    filter_heap_attnum,
-                    stats_start: INVALID_BLOCK,
-                    inserted_since_build: 0,
-                },
-            );
-        }
+    check_row_limit(total);
+    if total == 0 || total < opts.small_n_threshold as usize {
+        unsafe { write_flat(&shape, total, rebuild) };
         phases.end("write");
         phases.report();
         return (total as f64, total as f64);
     }
 
-    let seed = if opts.seed == 0 {
-        derive_seed(unsafe { (*index).rd_id })
-    } else {
-        opts.seed as u64
-    };
-    // Before k-means, so a table of queries that cannot be used fails a CREATE INDEX early.
-    let (drawn, queries_source) = if total < calibrate::MIN_ROWS {
-        if opts.calibration_queries.is_some() && !rebuild {
-            notice!(
-                "pg_pinecone: calibration_queries is not used: calibrating needs at least {} rows, \
-                 the table has {total}",
-                calibrate::MIN_ROWS
-            );
-        }
-        (None, QueriesSource::Rows)
-    } else {
-        match queries::draw(
-            opts.calibration_queries.as_deref(),
-            heap,
-            heap_attnum,
-            dim,
-            seed,
-            calibrate::query_sample_size(total),
-            rebuild,
-        ) {
-            Draw::Unset => (None, QueriesSource::Rows),
-            Draw::Fallback => (None, QueriesSource::Fallback),
-            Draw::Drawn(drawn) => (Some(drawn), QueriesSource::Table),
-        }
-    };
+    let seed = build_seed(opts, index);
+    let (drawn, queries_source) = draw_calibration_queries(heap, &shape, seed, total, rebuild);
     let n_lists_requested = if opts.n_lists == 0 {
         kmeans::default_n_lists(total)
     } else {
@@ -524,12 +488,9 @@ pub(crate) unsafe fn ambuild_local(
         parallelism,
     );
     drop(sample);
-    let n_lists = km.centroids.len();
     phases.end("kmeans");
 
     let rotation = Rotation::new(seed, dim as usize);
-    let code_bytes = pages::code_bytes(dim as usize);
-    let has_filter = filter.is_some();
 
     // Assign every collected vector (not just the k-means sample) to its
     // nearest final centroid and encode it against that centroid, in parallel
@@ -553,12 +514,186 @@ pub(crate) unsafe fn ambuild_local(
             parallelism,
         ));
     });
+    let lists = lists_of(&assigned, km.centroids.len());
+    phases.end("assign");
+
+    let calibration = calibrate_defaults(
+        opts,
+        metric,
+        seed,
+        &km,
+        &lists,
+        &assigned,
+        parallelism,
+        drawn.as_ref(),
+        |built, settings, interrupt| match &drawn {
+            Some(drawn) => {
+                let queries: Vec<&[f32]> = drawn.vectors.iter().map(Vec::as_slice).collect();
+                calibrate::calibrate_on(built, &vectors, settings, &queries, interrupt)
+            }
+            None => calibrate::calibrate(built, &vectors, settings, interrupt),
+        },
+    );
+    phases.end("calibrate");
+
+    unsafe {
+        write_clustered(
+            &shape,
+            seed,
+            &km,
+            &lists,
+            &assigned,
+            &collected,
+            calibration.as_ref(),
+            queries_source,
+        )
+    };
+    phases.end("write");
+    phases.report();
+
+    (total as f64, total as f64)
+}
+
+/// What every page of the index describes, fixed before the scan.
+struct Shape<'a> {
+    index: pg_sys::Relation,
+    metric: Metric,
+    heap_attnum: i16,
+    dim: u32,
+    opts: &'a Options,
+    rotation_rounds: u32,
+    bq_bits: u32,
+    code_bits: u32,
+    filter_kind: FilterKind,
+    filter_heap_attnum: i16,
+}
+
+fn check_row_limit(total: usize) {
+    if u32::try_from(total).is_err() {
+        crate::backend::limit(format!(
+            "pg_pinecone: a native index holds at most {} rows, the table has {total}",
+            u32::MAX
+        ))
+        .hint("partition the table, or use engine => 'remote'")
+        .raise();
+    }
+}
+
+fn build_seed(opts: &Options, index: pg_sys::Relation) -> u64 {
+    if opts.seed == 0 {
+        derive_seed(unsafe { (*index).rd_id })
+    } else {
+        opts.seed as u64
+    }
+}
+
+/// Before k-means, so a table of queries that cannot be used fails a CREATE INDEX early.
+fn draw_calibration_queries(
+    heap: pg_sys::Relation,
+    shape: &Shape,
+    seed: u64,
+    total: usize,
+    rebuild: bool,
+) -> (Option<Drawn>, QueriesSource) {
+    let opts = shape.opts;
+    if total < calibrate::MIN_ROWS {
+        if opts.calibration_queries.is_some() && !rebuild {
+            notice!(
+                "pg_pinecone: calibration_queries is not used: calibrating needs at least {} rows, \
+                 the table has {total}",
+                calibrate::MIN_ROWS
+            );
+        }
+        return (None, QueriesSource::Rows);
+    }
+    match queries::draw(
+        opts.calibration_queries.as_deref(),
+        heap,
+        shape.heap_attnum,
+        shape.dim,
+        seed,
+        calibrate::query_sample_size(total),
+        rebuild,
+    ) {
+        Draw::Unset => (None, QueriesSource::Rows),
+        Draw::Fallback => (None, QueriesSource::Fallback),
+        Draw::Drawn(drawn) => (Some(drawn), QueriesSource::Table),
+    }
+}
+
+fn lists_of(assigned: &Assigned, n_lists: usize) -> Vec<Vec<u32>> {
     let mut lists: Vec<Vec<u32>> = (0..n_lists).map(|_| Vec::new()).collect();
     for (row, &cluster) in assigned.cluster.iter().enumerate() {
         lists[cluster as usize].push(row as u32);
     }
+    lists
+}
+
+unsafe fn write_flat(shape: &Shape, total: usize, rebuild: bool) {
+    let opts = shape.opts;
+    if opts.calibration_queries.is_some() && !rebuild {
+        notice!(
+            "pg_pinecone: calibration_queries is not used: the index is flat ({total} rows, \
+             fewer than small_n_threshold = {})",
+            opts.small_n_threshold
+        );
+    }
+    // A flat (small-N bootstrap) index stores no per-record pages at all
+    // — filtered or not — so it needs no stats page either: its scan
+    // path reads the filter column straight off live heap tuples
+    // (`scan.rs`'s flat path), exact by construction.
+    unsafe {
+        metapage::write(
+            shape.index,
+            &MetaPage {
+                mode: Mode::Local,
+                metric: shape.metric,
+                is_flat: true,
+                heap_attnum: shape.heap_attnum,
+                dim: shape.dim,
+                n_lists: 0,
+                format: metapage::FORMAT_VERSION,
+                layout: metapage::LAYOUT_VERSION,
+                rotation_rounds: shape.rotation_rounds,
+                bq_bits: shape.bq_bits,
+                code_bits: shape.code_bits,
+                rescore_multiplier: opts.rescore_multiplier,
+                small_n_threshold: opts.small_n_threshold,
+                calib_nprobe: 0,
+                calib_pool: 0,
+                calib_samples: 0,
+                calib_reached: false,
+                calib_recall: 0.0,
+                calib_queries: QueriesSource::Rows,
+                target_recall: 0.0,
+                total_vectors: total as u32,
+                seed: 0,
+                centroid_dir_start: INVALID_BLOCK,
+                filter_kind: shape.filter_kind,
+                filter_heap_attnum: shape.filter_heap_attnum,
+                stats_start: INVALID_BLOCK,
+                inserted_since_build: 0,
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // one arg per build output
+unsafe fn write_clustered(
+    shape: &Shape,
+    seed: u64,
+    km: &KMeans,
+    lists: &[Vec<u32>],
+    assigned: &Assigned,
+    collected: &[CollectedRow],
+    calibration: Option<&calibrate::Outcome>,
+    queries_source: QueriesSource,
+) {
+    let (index, dim, opts) = (shape.index, shape.dim, shape.opts);
+    let n_lists = km.centroids.len();
+    let code_bytes = pages::code_bytes(dim as usize);
+    let has_filter = shape.filter_kind != FilterKind::None;
     let list_counts: Vec<usize> = lists.iter().map(Vec::len).collect();
-    phases.end("assign");
 
     // Plan the block layout up front (see module docstring): the optional
     // stats page sits at block 1, before the directory, so the directory's
@@ -576,19 +711,8 @@ pub(crate) unsafe fn ambuild_local(
         }
     }
 
-    let calibration = calibrate_defaults(
-        opts,
-        metric,
-        seed,
-        &vectors,
-        &km,
-        &lists,
-        &assigned,
-        parallelism,
-        drawn.as_ref(),
-    );
     let (calib_nprobe, calib_pool, calib_samples, calib_reached, calib_recall, calib_queries) =
-        match &calibration {
+        match calibration {
             Some(c) => (
                 c.nprobe,
                 c.pool,
@@ -599,23 +723,22 @@ pub(crate) unsafe fn ambuild_local(
             ),
             None => (0, 0, 0, false, 0.0, QueriesSource::Rows),
         };
-    phases.end("calibrate");
 
     unsafe {
         metapage::write(
             index,
             &MetaPage {
                 mode: Mode::Local,
-                metric,
+                metric: shape.metric,
                 is_flat: false,
-                heap_attnum,
+                heap_attnum: shape.heap_attnum,
                 dim,
                 n_lists: n_lists as u32,
                 format: metapage::FORMAT_VERSION,
                 layout: metapage::LAYOUT_VERSION,
-                rotation_rounds,
-                bq_bits,
-                code_bits,
+                rotation_rounds: shape.rotation_rounds,
+                bq_bits: shape.bq_bits,
+                code_bits: shape.code_bits,
                 rescore_multiplier: opts.rescore_multiplier,
                 small_n_threshold: opts.small_n_threshold,
                 calib_nprobe,
@@ -625,11 +748,11 @@ pub(crate) unsafe fn ambuild_local(
                 calib_recall,
                 calib_queries,
                 target_recall: opts.target_recall as f32,
-                total_vectors: total as u32,
+                total_vectors: collected.len() as u32,
                 seed,
                 centroid_dir_start: dir_start,
-                filter_kind,
-                filter_heap_attnum,
+                filter_kind: shape.filter_kind,
+                filter_heap_attnum: shape.filter_heap_attnum,
                 stats_start: if has_filter { 1 } else { INVALID_BLOCK },
                 inserted_since_build: 0,
             },
@@ -651,8 +774,8 @@ pub(crate) unsafe fn ambuild_local(
         );
 
         let source = ListSource {
-            collected: &collected,
-            assigned: &assigned,
+            collected,
+            assigned,
             code_bytes,
             has_filter,
         };
@@ -663,10 +786,433 @@ pub(crate) unsafe fn ambuild_local(
             write_list_pages(index, &source, list_heads[i], rows);
         }
     }
+}
+
+/// The planner's row estimate times `4 x dim`, capped by the heap and TOAST bytes the vectors live in:
+/// on a table never analyzed (`reltuples = -1`) the planner takes a vector to be 32 bytes wide, so an
+/// inline vector's rows come out many times too many (20k x 384-d: 480k).
+pub(crate) unsafe fn estimated_vector_bytes(heap: pg_sys::Relation, dim: u32) -> u64 {
+    let (mut pages, mut tuples, mut allvisfrac) = (0, 0.0, 0.0);
+    unsafe {
+        pg_sys::estimate_rel_size(
+            heap,
+            std::ptr::null_mut(),
+            &mut pages,
+            &mut tuples,
+            &mut allvisfrac,
+        )
+    };
+    let planner = tuples.max(0.0) as u64 * dim as u64 * 4;
+    planner.min(unsafe { heap_and_toast_bytes(heap) })
+}
+
+unsafe fn heap_and_toast_bytes(heap: pg_sys::Relation) -> u64 {
+    let blocks = |rel: pg_sys::Relation| unsafe {
+        pg_sys::RelationGetNumberOfBlocksInFork(rel, pg_sys::ForkNumber::MAIN_FORKNUM) as u64
+    };
+    let mut total = blocks(heap);
+    let toast = unsafe { (*(*heap).rd_rel).reltoastrelid };
+    if toast != pg_sys::InvalidOid {
+        unsafe {
+            let rel = pg_sys::relation_open(toast, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+            total += blocks(rel);
+            pg_sys::relation_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        }
+    }
+    total * pg_sys::BLCKSZ as u64
+}
+
+/// Rows of a table of `nblocks`, from the rows seen in `blocks_read` sampled blocks, as `ANALYZE`
+/// scales its sample.
+fn scaled_rows(rows_seen: usize, blocks_read: usize, nblocks: u32) -> usize {
+    if blocks_read == 0 {
+        return 0;
+    }
+    (rows_seen as f64 / blocks_read as f64 * nblocks as f64).round() as usize
+}
+
+#[cfg(feature = "pg_test")]
+pub(crate) static FORCE_BOUNDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn bounded_forced() -> bool {
+    #[cfg(feature = "pg_test")]
+    {
+        FORCE_BOUNDED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(feature = "pg_test"))]
+    {
+        false
+    }
+}
+
+fn tid_key(tid: pg_sys::ItemPointerData) -> u64 {
+    let (block, offset) = pgrx::itemptr::item_pointer_get_both(tid);
+    ((block as u64) << 16) | offset as u64
+}
+
+/// The bounded path's scan state: each full batch is encoded and offered to the calibration
+/// queries, then dropped.
+struct Stream<'a> {
+    km: &'a KMeans,
+    rotation: &'a Rotation,
+    metric: Metric,
+    parallelism: usize,
+    assigned: Assigned,
+    pass: calibrate::ExactPass<'a>,
+    query_at: std::collections::HashMap<u64, usize>,
+}
+
+impl Stream<'_> {
+    fn flush(&mut self, batch: &ChunkedRows) {
+        batch.for_each_batch(ASSIGN_BATCH_ROWS, &mut |rows| {
+            self.assigned.append(assign_rows_parallel(
+                rows,
+                self.km,
+                self.rotation,
+                self.metric,
+                self.parallelism,
+            ));
+            self.pass.feed(rows);
+        });
+        pg_sys::check_for_interrupts!();
+    }
+}
+
+struct SampleState {
+    tids: Vec<u64>,
+    vectors: ChunkedRows,
+    per_row: PgMemoryContexts,
+    seed: u64,
+    domain: u64,
+    block: BottomK<Vec<f32>>,
+    rows_seen: usize,
+    blocks_read: usize,
+    nblocks: u32,
+}
+
+impl SampleState {
+    fn end_block(&mut self, keep: usize) {
+        let block = std::mem::replace(&mut self.block, BottomK::new(keep));
+        for (tid, vector) in block.into_sorted() {
+            self.tids.push(tid);
+            self.vectors.push(&vector);
+        }
+        self.blocks_read += 1;
+    }
+
+    /// Rows of the table, scaled from the sample as `ANALYZE` does.
+    fn rows(&self) -> usize {
+        scaled_rows(self.rows_seen, self.blocks_read, self.nblocks)
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn sample_callback(
+    _index: pg_sys::Relation,
+    tid: pg_sys::ItemPointer,
+    values: *mut pg_sys::Datum,
+    isnull: *mut bool,
+    _tuple_is_alive: bool,
+    state: *mut c_void,
+) {
+    unsafe {
+        if *isnull {
+            return;
+        }
+        let state = &mut *(state as *mut SampleState);
+        state.rows_seen += 1;
+        let tid_key = tid_key(*tid);
+        let key = sample::key(state.seed, state.domain, tid_key);
+        let per_row = &mut state.per_row;
+        state.block.offer(key, tid_key, || {
+            let vector = per_row.switch_to(|_| crate::am::parse_vector(*values));
+            per_row.reset();
+            reject_non_finite(&vector, *tid);
+            vector
+        });
+    }
+}
+
+/// About `rows` rows chosen as `ANALYZE` and pgvector's IVFFlat build choose them: Postgres's block
+/// sampler picks up to `rows` blocks and each keeps the rows with the smallest keys of `domain`, one a
+/// block once the table has `rows` blocks. Whole blocks would be far less varied than their size
+/// suggests on rows stored in a correlated order (wiki_dpr: consecutive passages of one article).
+/// Only the chosen blocks are read, with the build scan's own visibility rules, and only a row that
+/// enters its block's sample is detoasted.
+unsafe fn sample_blocks(
+    heap: pg_sys::Relation,
+    index: pg_sys::Relation,
+    index_info: *mut pg_sys::IndexInfo,
+    dim: usize,
+    seed: u64,
+    domain: u64,
+    rows: usize,
+) -> SampleState {
+    let nblocks =
+        unsafe { pg_sys::RelationGetNumberOfBlocksInFork(heap, pg_sys::ForkNumber::MAIN_FORKNUM) };
+    let want = (rows.max(1) as u64).min(nblocks as u64) as u32;
+    let keep = rows.div_ceil(want.max(1) as usize).max(1);
+    let mut state = SampleState {
+        tids: Vec::new(),
+        vectors: ChunkedRows::new(dim),
+        per_row: PgMemoryContexts::new("pg_pinecone build sample row"),
+        seed,
+        domain,
+        block: BottomK::new(keep),
+        rows_seen: 0,
+        blocks_read: 0,
+        nblocks,
+    };
+    if nblocks == 0 {
+        return state;
+    }
+    let mut sampler: pg_sys::BlockSamplerData = unsafe { std::mem::zeroed() };
+    unsafe {
+        pg_sys::BlockSampler_Init(&mut sampler, nblocks, want as i32, (seed ^ domain) as u32);
+        while pg_sys::BlockSampler_HasMore(&mut sampler) {
+            let block = pg_sys::BlockSampler_Next(&mut sampler);
+            pg_sys::table_index_build_range_scan(
+                heap,
+                index,
+                index_info,
+                false,
+                false,
+                false,
+                block,
+                1,
+                Some(sample_callback),
+                &mut state as *mut SampleState as *mut c_void,
+                std::ptr::null_mut(),
+            );
+            state.end_block(keep);
+            pg_sys::check_for_interrupts!();
+        }
+    }
+    state
+}
+
+/// The positions in `tids` of the `k` rows with the smallest keys in `domain`, by ascending key.
+fn bottom_k(tids: &[u64], seed: u64, domain: u64, k: usize) -> Vec<usize> {
+    let mut chosen = BottomK::new(k);
+    for (at, &tid) in tids.iter().enumerate() {
+        chosen.offer(sample::key(seed, domain, tid), tid, || at);
+    }
+    chosen.into_sorted().into_iter().map(|(_, at)| at).collect()
+}
+
+/// The build for a table whose vectors exceed the memory budget: k-means trains on a block sample,
+/// and one scan encodes every row and finds the calibration queries' exact neighbours, keeping
+/// only the codes. The samples differ from an in-memory build's, so its pages do too. `None` when the
+/// sample holds no rows (its blocks all dead or empty): the build then runs in memory, as clustering on
+/// nothing would leave every row in a flat index.
+unsafe fn ambuild_bounded(
+    heap: pg_sys::Relation,
+    index_info: *mut pg_sys::IndexInfo,
+    shape: &Shape,
+    rebuild: bool,
+    budget: Option<u64>,
+) -> Option<(f64, f64)> {
+    let (opts, metric, dim) = (shape.opts, shape.metric, shape.dim as usize);
+    let mut phases = Phases::start();
+    let seed = build_seed(opts, shape.index);
+    let sampled = unsafe {
+        sample_blocks(
+            heap,
+            shape.index,
+            index_info,
+            dim,
+            seed,
+            domain::SAMPLE_KMEANS,
+            kmeans::MAX_SAMPLE_SIZE,
+        )
+    };
+    // The sample counts the table better than the planner can before ANALYZE: if the vectors fit after
+    // all, the build runs in memory.
+    let rows = sampled.rows();
+    let vector_bytes = rows as u64 * dim as u64 * 4;
+    if sampled.tids.is_empty() || (!bounded_forced() && budget.is_some_and(|b| vector_bytes <= b)) {
+        return None;
+    }
+    notice!(
+        "pg_pinecone: the table's vectors (about {:.1} GB) exceed the build's memory budget, so it \
+         trains on a sample and encodes the rows in one pass",
+        vector_bytes as f64 / 1e9
+    );
+    // Read only for a table the sample says will be clustered, as the in-memory path reads it only
+    // past `small_n_threshold`.
+    let (drawn, queries_source) = if rows >= opts.small_n_threshold as usize {
+        draw_calibration_queries(heap, shape, seed, rows, rebuild)
+    } else {
+        (None, QueriesSource::Rows)
+    };
+    // The calibration queries come from blocks k-means did not read where it can: drawn from the k-means
+    // sample, they and their block neighbours are training rows, the centroids fit them, and calibration
+    // then picks far fewer lists than unseen queries need (wiki_dpr 10M: 8 against 68, recall 0.888).
+    let query_rows = calibrate::sample_size(rows);
+    let for_queries = match &drawn {
+        Some(_) => None,
+        None => Some(unsafe {
+            sample_blocks(
+                heap,
+                shape.index,
+                index_info,
+                dim,
+                seed,
+                domain::SAMPLE_CALIBRATION,
+                4 * query_rows,
+            )
+        }),
+    };
+    let training_blocks: std::collections::HashSet<u64> =
+        sampled.tids.iter().map(|tid| tid >> 16).collect();
+    phases.end("sample");
+
+    let parallelism = crate::local::options::build_parallelism();
+    let n_lists_requested = if opts.n_lists == 0 {
+        kmeans::default_n_lists(rows.max(1))
+    } else {
+        opts.n_lists
+    };
+    // By key, not block order: the first rows seed the centroids.
+    let train_on: Vec<&[f32]> = bottom_k(
+        &sampled.tids,
+        seed,
+        domain::SAMPLE_KMEANS,
+        kmeans::MAX_SAMPLE_SIZE,
+    )
+    .into_iter()
+    .map(|at| sampled.vectors.row(at))
+    .collect();
+    let km = KMeans::train_sample(
+        &train_on,
+        dim,
+        n_lists_requested,
+        metric,
+        SplitMix64::for_domain(seed, domain::KMEANS),
+        parallelism,
+    );
+    drop(train_on);
+
+    drop(sampled);
+    let (query_vectors, query_tids): (Vec<Vec<f32>>, Vec<Option<u64>>) =
+        match (&drawn, &for_queries) {
+            (Some(drawn), _) => (drawn.vectors.clone(), vec![None; drawn.vectors.len()]),
+            (None, Some(sample)) => {
+                // Rows of blocks k-means read rank after every other: a small table has few others.
+                let mut chosen = BottomK::new(query_rows);
+                for (at, &tid) in sample.tids.iter().enumerate() {
+                    let trained = u64::from(training_blocks.contains(&(tid >> 16))) << 63;
+                    let key = (sample::key(seed, domain::SAMPLE_CALIBRATION, tid) >> 1) | trained;
+                    chosen.offer(key, tid, || at);
+                }
+                chosen
+                    .into_sorted()
+                    .into_iter()
+                    .map(|(_, at)| (sample.vectors.row(at).to_vec(), Some(sample.tids[at])))
+                    .unzip()
+            }
+            (None, None) => (Vec::new(), Vec::new()),
+        };
+    drop(for_queries);
+    phases.end("kmeans");
+
+    let rotation = Rotation::new(seed, dim);
+    let queries: Vec<calibrate::Query> = query_vectors
+        .iter()
+        .map(|vector| calibrate::Query {
+            vector,
+            leave_out: None,
+        })
+        .collect();
+    let query_at = query_tids
+        .iter()
+        .enumerate()
+        .filter_map(|(at, tid)| tid.map(|tid| (tid, at)))
+        .collect();
+
+    let mut stream = Stream {
+        km: &km,
+        rotation: &rotation,
+        metric,
+        parallelism,
+        assigned: Assigned::with_capacity(rows, pages::code_bytes(dim)),
+        pass: calibrate::ExactPass::new(metric, queries, parallelism),
+        query_at,
+    };
+    let collected = {
+        let mut state = CollectState {
+            rows: Vec::new(),
+            vectors: ChunkedRows::new(dim),
+            filter_kind: (shape.filter_kind != FilterKind::None).then_some(shape.filter_kind),
+            per_row: PgMemoryContexts::new("pg_pinecone build row"),
+            budget: MemoryBudget::unlimited(),
+            stream: None,
+        };
+        state.stream = Some(&mut stream);
+        unsafe {
+            pg_sys::table_index_build_scan(
+                heap,
+                shape.index,
+                index_info,
+                true,
+                true,
+                Some(collect_build_callback),
+                &mut state as *mut CollectState as *mut c_void,
+                std::ptr::null_mut(),
+            );
+        }
+        if let Some(stream) = state.stream.take() {
+            stream.flush(&state.vectors);
+        }
+        state.rows
+    };
+    phases.end("scan");
+
+    let total = collected.len();
+    check_row_limit(total);
+    let Stream { assigned, pass, .. } = stream;
+    if total == 0 || total < opts.small_n_threshold as usize {
+        unsafe { write_flat(shape, total, rebuild) };
+        phases.end("write");
+        phases.report();
+        return Some((total as f64, total as f64));
+    }
+
+    let lists = lists_of(&assigned, km.centroids.len());
+    let (queries, truth) = pass.finish();
+    let calibration = calibrate_defaults(
+        opts,
+        metric,
+        seed,
+        &km,
+        &lists,
+        &assigned,
+        parallelism,
+        drawn.as_ref(),
+        |built, settings, interrupt| {
+            (total >= calibrate::MIN_ROWS && !queries.is_empty())
+                .then(|| calibrate::calibrate_with(built, settings, &queries, truth, interrupt))
+        },
+    );
+    phases.end("calibrate");
+
+    unsafe {
+        write_clustered(
+            shape,
+            seed,
+            &km,
+            &lists,
+            &assigned,
+            &collected,
+            calibration.as_ref(),
+            queries_source,
+        )
+    };
     phases.end("write");
     phases.report();
 
-    (total as f64, total as f64)
+    Some((total as f64, total as f64))
 }
 
 /// The sample the defaults are calibrated on (the `drawn` queries, else table rows), and what it
@@ -677,19 +1223,18 @@ fn calibrate_defaults(
     opts: &Options,
     metric: Metric,
     seed: u64,
-    vectors: &dyn Rows,
     km: &KMeans,
     lists: &[Vec<u32>],
     assigned: &Assigned,
     parallelism: usize,
     drawn: Option<&Drawn>,
+    run: impl FnOnce(&calibrate::Built, &calibrate::Settings, &dyn Fn()) -> Option<calibrate::Outcome>,
 ) -> Option<calibrate::Outcome> {
     let started = std::time::Instant::now();
     let built = calibrate::Built {
         metric,
         seed,
         kernel: super::scan::kernel_for_scan(),
-        vectors,
         centroids: &km.centroids,
         lists,
         codes: &assigned.codes,
@@ -707,13 +1252,7 @@ fn calibrate_defaults(
     let interrupt = || {
         pg_sys::check_for_interrupts!();
     };
-    let outcome = match drawn {
-        Some(drawn) => {
-            let queries: Vec<&[f32]> = drawn.vectors.iter().map(Vec::as_slice).collect();
-            calibrate::calibrate_on(&built, &settings, &queries, &interrupt)
-        }
-        None => calibrate::calibrate(&built, &settings, &interrupt),
-    }?;
+    let outcome = run(&built, &settings, &interrupt)?;
     let seconds = started.elapsed().as_secs_f64();
     let (target, n_lists) = (opts.target_recall, km.centroids.len());
     let sample = match drawn {
@@ -1066,6 +1605,13 @@ mod tests {
         assert_eq!(budget_bytes(Some(128 << 30), 64 << 20), Some(64 << 30));
         assert_eq!(budget_bytes(Some(8 << 30), 16 << 30), Some(16 << 30));
         assert_eq!(budget_bytes(None, 16 << 30), None);
+    }
+
+    #[test]
+    fn rows_scale_from_the_sampled_blocks_to_the_table() {
+        assert_eq!(scaled_rows(500, 100, 4_000), 20_000);
+        assert_eq!(scaled_rows(0, 100, 4_000), 0);
+        assert_eq!(scaled_rows(10, 0, 4_000), 0);
     }
 
     #[test]

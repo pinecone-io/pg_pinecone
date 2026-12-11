@@ -20607,6 +20607,232 @@ mod tests {
         assert!(clustered[0].contains("s (RssAnon "), "{clustered:?}");
     }
 
+    fn mean_recall_at_10(table: &str, vectors: &[Vec<f32>], queries: usize) -> f64 {
+        let step = vectors.len() / queries;
+        let mut total = 0.0;
+        for qi in 0..queries {
+            let query = &vectors[qi * step];
+            let exact: std::collections::HashSet<i64> =
+                nearest_ids(table, query, 10, true).into_iter().collect();
+            let approx: std::collections::HashSet<i64> =
+                nearest_ids(table, query, 10, false).into_iter().collect();
+            total += exact.intersection(&approx).count() as f64 / 10.0;
+        }
+        total / queries as f64
+    }
+
+    /// A build over the memory budget (forced here) trains on a block sample and encodes the rows in
+    /// one pass; at its calibrated default it reaches the recall of an in-memory build of the same rows.
+    #[pg_test]
+    fn am_local_bounded_build_reaches_the_in_memory_recall() {
+        use std::sync::atomic::Ordering;
+        install_am_opclasses();
+        let table = "am_local_bounded";
+        let dim = 32;
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}))"
+        ))
+        .expect("create table");
+        let vectors = deterministic_clustered_vectors(9, 20_000, dim, 40);
+        bulk_insert_vectors(table, &vectors);
+        Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+
+        let build = |bounded: bool| -> (f64, Vec<String>, i32) {
+            crate::local::build::FORCE_BOUNDED.store(bounded, Ordering::Relaxed);
+            Spi::run("SET log_min_messages = debug1").expect("set log_min_messages");
+            let (_, messages) = capture_messages(pg_sys::DEBUG1, || {
+                Spi::run(&format!(
+                    "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops) \
+                     WITH (mode = 'local', seed = 7, small_n_threshold = 1000)"
+                ))
+                .expect("create index");
+            });
+            Spi::run("RESET log_min_messages").expect("reset log_min_messages");
+            crate::local::build::FORCE_BOUNDED.store(false, Ordering::Relaxed);
+            let samples = Spi::get_one::<i32>(&format!(
+                "SELECT calib_samples::int FROM pinecone.index_calibration('{table}_idx'::regclass)"
+            ))
+            .expect("index_calibration")
+            .expect("calibrated");
+            let recall = mean_recall_at_10(table, &vectors, 40);
+            Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop index");
+            let phases = messages
+                .into_iter()
+                .filter_map(|m| {
+                    m.strip_prefix("pg_pinecone: build phases: ")
+                        .map(str::to_owned)
+                })
+                .collect();
+            (recall, phases, samples)
+        };
+
+        let (in_memory, _, _) = build(false);
+        let (bounded, phases, samples) = build(true);
+        let names: Vec<&str> = phases[0]
+            .split(", ")
+            .map(|part| part.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["sample", "kmeans", "scan", "calibrate", "write"],
+            "{phases:?}"
+        );
+        assert!(samples > 0, "bounded build calibrated on {samples} queries");
+        assert!(
+            bounded >= in_memory - 0.05,
+            "recall@10: bounded {bounded}, in memory {in_memory}"
+        );
+    }
+
+    /// On a table never analyzed the planner takes a vector to be 32 bytes wide: 20k inline 384-d rows read
+    /// as 480k. The build caps that by the heap and TOAST bytes, and a bounded build sizes its lists from
+    /// the rows its sample counts.
+    #[pg_test]
+    fn am_local_bounded_build_sizes_from_the_sample_on_a_table_never_analyzed() {
+        use std::sync::atomic::Ordering;
+        install_am_opclasses();
+        let table = "am_local_bounded_unanalyzed";
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector(384))"
+        ))
+        .expect("create table");
+        bulk_insert_vectors(table, &deterministic_clustered_vectors(6, 20_000, 384, 30));
+        let planner_rows = Spi::get_one::<f32>(&format!(
+            "SELECT reltuples FROM pg_class WHERE oid = '{table}'::regclass"
+        ))
+        .expect("reltuples")
+        .expect("a row");
+        assert!(
+            planner_rows < 0.0,
+            "never analyzed: reltuples {planner_rows}"
+        );
+
+        let heap_oid = Spi::get_one::<pg_sys::Oid>(&format!("SELECT '{table}'::regclass::oid"))
+            .expect("oid")
+            .expect("a row");
+        let heap = unsafe { pgrx::PgRelation::with_lock(heap_oid, pg_sys::AccessShareLock as i32) };
+        let bytes = unsafe { crate::local::build::estimated_vector_bytes(heap.as_ptr(), 384) };
+        drop(heap);
+        let floats = 20_000u64 * 384 * 4;
+        assert!(
+            bytes < 2 * floats,
+            "estimate {bytes} B against {floats} B of floats"
+        );
+
+        crate::local::build::FORCE_BOUNDED.store(true, Ordering::Relaxed);
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops) \
+             WITH (mode = 'local', seed = 6)"
+        ))
+        .expect("create index");
+        crate::local::build::FORCE_BOUNDED.store(false, Ordering::Relaxed);
+        let index_oid =
+            Spi::get_one::<pg_sys::Oid>(&format!("SELECT '{table}_idx'::regclass::oid"))
+                .expect("oid")
+                .expect("a row");
+        let index =
+            unsafe { pgrx::PgRelation::with_lock(index_oid, pg_sys::AccessShareLock as i32) };
+        let n_lists = crate::local::metapage::read(index.as_ptr()).n_lists;
+        assert_eq!(
+            n_lists,
+            crate::local::kmeans::default_n_lists(20_000),
+            "n_lists"
+        );
+    }
+
+    /// A bounded build whose block sample finds no rows builds in memory instead of going flat on nothing.
+    #[pg_test]
+    fn am_local_bounded_build_with_an_empty_sample_builds_in_memory() {
+        use std::sync::atomic::Ordering;
+        install_am_opclasses();
+        let table = "am_local_bounded_empty";
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector(8))"
+        ))
+        .expect("create table");
+        crate::local::build::FORCE_BOUNDED.store(true, Ordering::Relaxed);
+        let (_, notices) = capture_notices(|| {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops) \
+                 WITH (mode = 'local')"
+            ))
+            .expect("create index")
+        });
+        crate::local::build::FORCE_BOUNDED.store(false, Ordering::Relaxed);
+        assert!(
+            !notices
+                .iter()
+                .any(|n| n.contains("exceed the build's memory budget")),
+            "{notices:?}"
+        );
+        bulk_insert_vectors(table, &deterministic_clustered_vectors(5, 50, 8, 3));
+        let rows = Spi::get_one::<i64>(&format!(
+            "SELECT count(*) FROM (SELECT id FROM {table} ORDER BY embedding <-> '[0,0,0,0,0,0,0,0]' LIMIT 5) t"
+        ))
+        .expect("query");
+        assert_eq!(rows, Some(5));
+    }
+
+    /// The bounded path keeps the filter column, and a table it finds below `small_n_threshold` gets a
+    /// flat index.
+    #[pg_test]
+    fn am_local_bounded_build_keeps_the_filter_and_goes_flat_when_small() {
+        use std::sync::atomic::Ordering;
+        install_am_opclasses();
+        let table = "am_local_bounded_filter";
+        let dim = 16;
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, tenant int, embedding vector({dim}))"
+        ))
+        .expect("create table");
+        let vectors = deterministic_clustered_vectors(4, 3_000, dim, 12);
+        bulk_insert_vectors_with_tenant(table, &vectors, |i| ((i + 1) % 5).to_string());
+
+        crate::local::build::FORCE_BOUNDED.store(true, Ordering::Relaxed);
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops, tenant) \
+             WITH (mode = 'local', seed = 3, small_n_threshold = 500)"
+        ))
+        .expect("create filtered index");
+        Spi::run(&format!(
+            "CREATE INDEX {table}_flat ON {table} USING pinecone (embedding vector_l2_ops) \
+             WITH (mode = 'local', seed = 3, small_n_threshold = 5000)"
+        ))
+        .expect("create flat index");
+        crate::local::build::FORCE_BOUNDED.store(false, Ordering::Relaxed);
+
+        let rows = Spi::get_one::<i64>(&format!(
+            "SELECT count(*) FROM pinecone.index_calibration('{table}_idx'::regclass) WHERE nprobe IS NOT NULL"
+        ))
+        .expect("calibration row");
+        assert_eq!(rows, Some(1));
+        let flat_nprobe = Spi::get_one::<i32>(&format!(
+            "SELECT nprobe::int FROM pinecone.index_calibration('{table}_flat'::regclass)"
+        ))
+        .expect("flat calibration row");
+        assert_eq!(flat_nprobe, None, "a flat index reports no probe count");
+        Spi::run(&format!("DROP INDEX {table}_flat")).expect("drop flat index");
+
+        Spi::run("SET enable_seqscan = off").expect("set enable_seqscan");
+        let tenants = Spi::connect(|client| {
+            client
+                .select(
+                    &format!(
+                        "SELECT tenant FROM {table} WHERE tenant = 2 \
+                         ORDER BY embedding <-> '{}'::vector LIMIT 20",
+                        vector_literal(&vectors[7])
+                    ),
+                    None,
+                    &[],
+                )
+                .expect("filtered query")
+                .map(|row| row.get_by_name::<i32, _>("tenant").unwrap().unwrap())
+                .collect::<Vec<_>>()
+        });
+        Spi::run("RESET enable_seqscan").expect("reset enable_seqscan");
+        assert_eq!(tenants, vec![2; 20]);
+    }
+
     #[pg_test]
     fn am_local_scan_results_are_sorted_by_true_distance() {
         install_am_opclasses();
