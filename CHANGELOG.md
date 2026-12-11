@@ -19,8 +19,10 @@
   print one line with each phase's wall time (scan, k-means, assign, calibrate, write; a flat index: scan, write)
   and, on Linux, the backend's `RssAnon` after it, to size build memory. Nothing new at the default level.
 - **A native build fits its memory budget.** When the table's estimated vectors exceed half the memory available to
-  Postgres (or `maintenance_work_mem`, if larger), the build trains k-means on a block sample (Postgres's `ANALYZE`
-  sampler) and encodes every row in one pass, keeping only the codes. 500,000 x 768-d on Linux: peak `RssAnon` 1.64 GB
+  Postgres (or `maintenance_work_mem`, if larger), the build samples the table as `ANALYZE` does (about one row from each
+  of up to 100,000 blocks), counts its rows from the sample, trains k-means on it, takes the calibration queries from
+  blocks k-means did not read, and encodes every row in one pass, keeping only the codes. The estimate is capped by the
+  heap and TOAST size, which a table never analyzed needs. 500,000 x 768-d on Linux: peak `RssAnon` 1.64 GB
   to 0.42 GB, build 13.5 s to 12.6 s; recall@10 at the calibrated default within noise over three seeds (0.965 to 0.974
   in memory, 0.967 to 0.989 bounded; 200 held-out queries). wiki_dpr 10M x 768-d (AWS `r6id.4xlarge`, the bounded
   build in a 48 GB cgroup): peak `RssAnon` 32.4 GB to 1.8 GB, build 685 s to 683 s, recall@10 0.990 in both. A build within
