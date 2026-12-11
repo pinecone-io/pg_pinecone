@@ -44,11 +44,14 @@ use super::{
     queries::{self, Draw, Drawn},
     rabitq::{self, Code, EncodeScratch},
     rotation::Rotation,
+    rows::{ChunkedRows, Rows},
     scan::ASSUMED_TOP_K,
     stats::FilterStats,
 };
 
 const P_NEW: pg_sys::BlockNumber = 0xFFFFFFFF;
+
+const ASSIGN_BATCH_ROWS: usize = 65_536;
 
 /// Wall time and `RssAnon` per build phase, logged at `DEBUG1` once the build is done.
 /// `kmeans` includes drawing the `calibration_queries` sample.
@@ -213,13 +216,13 @@ pub(crate) struct FilterSpec {
 /// (`0` + `fnull = true` for SQL NULL; see `pages.rs`'s filter-array docs).
 struct CollectedRow {
     tid: pg_sys::ItemPointerData,
-    vector: Vec<f32>,
     fval: i64,
     fnull: bool,
 }
 
 struct CollectState {
     rows: Vec<CollectedRow>,
+    vectors: ChunkedRows,
     filter_kind: Option<FilterKind>,
     /// Reset after every row: the scan calls back in the build's context, so a detoasted
     /// copy would otherwise live until the statement ends.
@@ -269,9 +272,9 @@ unsafe extern "C-unwind" fn collect_build_callback(
         {
             notice_over_budget(state.rows.len() + 1, &state.budget);
         }
+        state.vectors.push(&vector);
         state.rows.push(CollectedRow {
             tid: *tid,
-            vector,
             fval,
             fnull,
         });
@@ -381,6 +384,7 @@ pub(crate) unsafe fn ambuild_local(
     let mut phases = Phases::start();
     let mut state = CollectState {
         rows: Vec::new(),
+        vectors: ChunkedRows::new(dim as usize),
         filter_kind: filter.as_ref().map(|f| f.kind),
         per_row: PgMemoryContexts::new("pg_pinecone build row"),
         budget: MemoryBudget::new(),
@@ -398,6 +402,7 @@ pub(crate) unsafe fn ambuild_local(
         );
     }
     let collected = state.rows;
+    let vectors = state.vectors;
     phases.end("scan");
 
     let total = collected.len();
@@ -508,21 +513,17 @@ pub(crate) unsafe fn ambuild_local(
     // why it's a session GUC, not a persisted reloption.
     let parallelism = crate::local::options::build_parallelism();
 
-    // Borrowed slices into `collected`'s own `Vec<f32>`s — NOT a clone of
-    // the underlying float data (this used to be
-    // `collected.iter().map(|(_, v)| v.clone()).collect()`, an O(N *
-    // dim) copy of the entire build's vectors on every `ambuild`; see
-    // `KMeans::train`'s own rustdoc for why this is now generic enough to
-    // accept borrows directly).
-    let vector_refs: Vec<&[f32]> = collected.iter().map(|r| r.vector.as_slice()).collect();
-    let km = KMeans::train(
-        &vector_refs,
+    let (sample, rng) = kmeans::draw_sample(total, seed);
+    let sample: Vec<&[f32]> = sample.iter().map(|&row| vectors.row(row)).collect();
+    let km = KMeans::train_sample(
+        &sample,
         dim as usize,
         n_lists_requested,
         metric,
-        seed,
+        rng,
         parallelism,
     );
+    drop(sample);
     let n_lists = km.centroids.len();
     phases.end("kmeans");
 
@@ -542,7 +543,16 @@ pub(crate) unsafe fn ambuild_local(
     // of the same data must still land identical bytes on disk (this module's
     // own determinism contract) — so the per-list row lists below are filled by
     // a single, ordinary sequential pass over `collected` in its original order.
-    let assigned = assign_rows_parallel(&collected, &km, &rotation, metric, parallelism);
+    let mut assigned = Assigned::with_capacity(total, pages::code_bytes(rotation.dim()));
+    vectors.for_each_batch(ASSIGN_BATCH_ROWS, &mut |batch| {
+        assigned.append(assign_rows_parallel(
+            batch,
+            &km,
+            &rotation,
+            metric,
+            parallelism,
+        ));
+    });
     let mut lists: Vec<Vec<u32>> = (0..n_lists).map(|_| Vec::new()).collect();
     for (row, &cluster) in assigned.cluster.iter().enumerate() {
         lists[cluster as usize].push(row as u32);
@@ -570,7 +580,7 @@ pub(crate) unsafe fn ambuild_local(
         opts,
         metric,
         seed,
-        &vector_refs,
+        &vectors,
         &km,
         &lists,
         &assigned,
@@ -667,7 +677,7 @@ fn calibrate_defaults(
     opts: &Options,
     metric: Metric,
     seed: u64,
-    vectors: &[&[f32]],
+    vectors: &dyn Rows,
     km: &KMeans,
     lists: &[Vec<u32>],
     assigned: &Assigned,
@@ -774,12 +784,7 @@ impl Assigned {
 /// One worker's share: `rows` assigned to their nearest centroid and encoded against it, with
 /// one [`EncodeScratch`] and one [`Code`] for the whole chunk. A cosine index encodes the unit
 /// vector (`x / |x|`); the assignment itself uses the stored vector, by [`Metric::partition`].
-fn assign_chunk(
-    rows: &[CollectedRow],
-    km: &KMeans,
-    rotation: &Rotation,
-    metric: Metric,
-) -> Assigned {
+fn assign_chunk(rows: &[&[f32]], km: &KMeans, rotation: &Rotation, metric: Metric) -> Assigned {
     let mut out = Assigned::with_capacity(rows.len(), pages::code_bytes(rotation.dim()));
     let mut scratch = EncodeScratch::default();
     let mut code = Code {
@@ -789,13 +794,13 @@ fn assign_chunk(
         rc: 0.0,
     };
     let mut unit = Vec::new();
-    for row in rows {
-        let cluster = km.assign(&row.vector, metric);
+    for &row in rows {
+        let cluster = km.assign(row, metric);
         let x: &[f32] = if metric == Metric::Cosine {
-            normalise_into(&row.vector, &mut unit);
+            normalise_into(row, &mut unit);
             &unit
         } else {
-            &row.vector
+            row
         };
         rabitq::encode_into(rotation, x, &km.centroids[cluster], &mut scratch, &mut code);
         out.cluster.push(cluster as u32);
@@ -826,7 +831,7 @@ fn assign_chunk(
 /// has to run in a fixed order for the on-disk bytes to be
 /// parallelism-invariant — see the call site's own comment).
 fn assign_rows_parallel(
-    collected: &[CollectedRow],
+    collected: &[&[f32]],
     km: &KMeans,
     rotation: &Rotation,
     metric: Metric,
