@@ -143,8 +143,9 @@ fn budget_bytes(usable: Option<u64>, maintenance_work_mem: u64) -> Option<u64> {
     usable.map(|bytes| (bytes / 2).max(maintenance_work_mem))
 }
 
-/// Physical memory, or this process's cgroup v2 limit if lower: in a container the cgroup is
-/// what the OOM killer enforces. `None` where neither can be read (not Linux).
+/// Physical memory, or the cgroup v2 limit if lower: in a container the cgroup is what the OOM
+/// killer enforces, and the limit in force is the smallest `memory.max` on the way to the root.
+/// `None` where neither can be read (not Linux).
 fn usable_memory_bytes() -> Option<u64> {
     let total = std::fs::read_to_string("/proc/meminfo")
         .ok()
@@ -152,8 +153,14 @@ fn usable_memory_bytes() -> Option<u64> {
     let cgroup = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
         .and_then(|t| cgroup_v2_path(&t).map(str::to_owned))
-        .and_then(|path| std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.max")).ok())
-        .and_then(|t| cgroup_limit(&t));
+        .and_then(|path| {
+            cgroup_and_ancestors(&path)
+                .filter_map(|dir| {
+                    std::fs::read_to_string(format!("/sys/fs/cgroup{dir}/memory.max")).ok()
+                })
+                .filter_map(|t| cgroup_limit(&t))
+                .min()
+        });
     match (total, cgroup) {
         (Some(t), Some(c)) => Some(t.min(c)),
         (t, c) => t.or(c),
@@ -174,6 +181,12 @@ fn meminfo_total(meminfo: &str) -> Option<u64> {
 
 fn cgroup_v2_path(proc_self_cgroup: &str) -> Option<&str> {
     proc_self_cgroup.lines().find_map(|l| l.strip_prefix("0::"))
+}
+
+fn cgroup_and_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path.trim_end_matches('/')), |dir| {
+        (!dir.is_empty()).then(|| &dir[..dir.rfind('/').unwrap_or(0)])
+    })
 }
 
 /// `max` means no limit.
@@ -1079,6 +1092,11 @@ mod tests {
         assert_eq!(cgroup_v2_path("12:memory:/docker/abc\n"), None);
 
         assert_eq!(cgroup_limit("2147483648\n"), Some(2_147_483_648));
+        assert_eq!(
+            cgroup_and_ancestors("/system.slice/postgresql.service").collect::<Vec<_>>(),
+            ["/system.slice/postgresql.service", "/system.slice", ""]
+        );
+        assert_eq!(cgroup_and_ancestors("/").collect::<Vec<_>>(), [""]);
         assert_eq!(cgroup_limit("max\n"), None);
     }
 }
