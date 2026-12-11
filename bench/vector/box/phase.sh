@@ -157,14 +157,19 @@ phase() {
             : > "$STATE/ab-builds.txt"
             for v in A B; do
                 SRC=$HOME/pg_pinecone-src-$v
+                EXT=$("$PGC" --sharedir)/extension
+                rm -f "$EXT"/pg_pinecone.control "$EXT"/pg_pinecone--*.sql    # so each copy below is this build's own set
                 (cd "$SRC/pg_pinecone" && RUSTFLAGS='-C target-cpu=x86-64-v3' "$CPGRX" pgrx install --release --pg-config "$PGC")
                 mkdir -p "$HOME/ab/$v"
                 cp "$("$PGC" --pkglibdir)/pg_pinecone.so" "$HOME/ab/$v/"
-                cp "$("$PGC" --sharedir)"/extension/pg_pinecone--*.sql "$HOME/ab/$v/"
+                rm -f "$HOME/ab/$v"/*.sql "$HOME/ab/$v"/*.control
+                cp "$EXT"/pg_pinecone.control "$EXT"/pg_pinecone--*.sql "$HOME/ab/$v/"
                 echo "$v $(cat "$SRC/COMMIT") $(sha256sum "$HOME/ab/$v/pg_pinecone.so" | cut -d' ' -f1)" | tee -a "$STATE/ab-builds.txt"
             done
             # Same statements: pgrx orders entities by source location, so compare without comments, in sorted order.
             sql() { grep -vE '^[[:space:]]*--|^/\*|^[[:space:]]*$' "$1" | sort; }
+            diff <(cd "$HOME/ab/A" && ls ./*.sql ./*.control) <(cd "$HOME/ab/B" && ls ./*.sql ./*.control)
+            cmp "$HOME/ab/A/pg_pinecone.control" "$HOME/ab/B/pg_pinecone.control"
             for f in "$HOME"/ab/A/*.sql; do diff -q <(sql "$f") <(sql "$HOME/ab/B/$(basename "$f")"); done
             ;;
         w10m_prep) for c in ab_native_10m local_10m_0.15; do env -u PINECONE_API_KEY "$PY" run.py --config "configs/$c.yaml" --prep-only -v; done ;;
