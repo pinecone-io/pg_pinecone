@@ -40,7 +40,7 @@ to switch between them.
 **Requirements:** PostgreSQL 17 or 18, superuser access, and [pgvector][pgvector] installed on the
 server.
 
-Install it one of four ways:
+Install it one of five ways:
 
 - **Prebuilt release**: download the archive for your platform (`linux-x86_64`, `linux-arm64` or
   `darwin-arm64`) and Postgres version from the
@@ -60,6 +60,9 @@ Install it one of four ways:
 - **PGXN**: with Rust, cargo-pgrx 0.19.2, and the [PGXN client](https://pgxn.github.io/pgxnclient/),
   `pgxn install pg_pinecone` builds the [PGXN release](https://pgxn.org/dist/pg_pinecone/) for the
   `pg_config` on your `PATH`.
+- **Homebrew** (Homebrew's `postgresql@18`): `brew install pinecone-io/tap/pgpinecone` builds it from
+  source and installs `pgvector` too (add `shared_preload_libraries = 'pg_pinecone'` to
+  `postgresql.conf` for the `remote` engine).
 
 Then create the extensions and index a vector column:
 
