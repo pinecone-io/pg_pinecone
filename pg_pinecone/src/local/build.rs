@@ -423,13 +423,11 @@ pub(crate) unsafe fn ambuild_local(
     let budget = MemoryBudget::new();
     let estimated_rows = unsafe { estimated_rows(heap) };
     let estimated_bytes = estimated_rows as u64 * dim as u64 * 4;
-    if bounded_forced() || budget.limit.is_some_and(|limit| estimated_bytes > limit) {
-        notice!(
-            "pg_pinecone: the table's vectors (about {:.1} GB) exceed the build's memory budget, \
-             so it trains on a sample and encodes the rows in one pass",
-            estimated_bytes as f64 / 1e9
-        );
-        return unsafe { ambuild_bounded(heap, index_info, &shape, rebuild, estimated_rows) };
+    if (bounded_forced() || budget.limit.is_some_and(|limit| estimated_bytes > limit))
+        && let Some(built) =
+            unsafe { ambuild_bounded(heap, index_info, &shape, rebuild, estimated_rows) }
+    {
+        return built;
     }
 
     let mut phases = Phases::start();
@@ -946,14 +944,16 @@ fn bottom_k(tids: &[u64], seed: u64, domain: u64, k: usize) -> Vec<usize> {
 
 /// The build for a table whose vectors exceed the memory budget: k-means trains on a block sample,
 /// and one scan encodes every row and finds the calibration queries' exact neighbours, keeping
-/// only the codes. The samples differ from an in-memory build's, so its pages do too.
+/// only the codes. The samples differ from an in-memory build's, so its pages do too. `None` when the
+/// sample holds no rows (its blocks all dead or empty): the build then runs in memory, as clustering on
+/// nothing would leave every row in a flat index.
 unsafe fn ambuild_bounded(
     heap: pg_sys::Relation,
     index_info: *mut pg_sys::IndexInfo,
     shape: &Shape,
     rebuild: bool,
     estimated_rows: usize,
-) -> (f64, f64) {
+) -> Option<(f64, f64)> {
     let (opts, metric, dim) = (shape.opts, shape.metric, shape.dim as usize);
     let mut phases = Phases::start();
     let seed = build_seed(opts, shape.index);
@@ -968,6 +968,14 @@ unsafe fn ambuild_bounded(
             KMEANS_SAMPLE_ROWS,
         )
     };
+    if sampled.tids.is_empty() {
+        return None;
+    }
+    notice!(
+        "pg_pinecone: the table's vectors (about {:.1} GB) exceed the build's memory budget, so it \
+         trains on a sample and encodes the rows in one pass",
+        (estimated_rows * dim * 4) as f64 / 1e9
+    );
     // Read only for a table the estimate says will be clustered, as the in-memory path reads it only
     // past `small_n_threshold`.
     let (drawn, queries_source) = if estimated_rows >= opts.small_n_threshold as usize {
@@ -1014,18 +1022,14 @@ unsafe fn ambuild_bounded(
             .into_iter()
             .map(|at| sampled.vectors.row(at))
             .collect();
-    let km = if train_on.is_empty() {
-        None
-    } else {
-        Some(KMeans::train_sample(
-            &train_on,
-            dim,
-            n_lists_requested,
-            metric,
-            SplitMix64::for_domain(seed, domain::KMEANS),
-            parallelism,
-        ))
-    };
+    let km = KMeans::train_sample(
+        &train_on,
+        dim,
+        n_lists_requested,
+        metric,
+        SplitMix64::for_domain(seed, domain::KMEANS),
+        parallelism,
+    );
     drop(train_on);
 
     drop(sampled);
@@ -1065,11 +1069,8 @@ unsafe fn ambuild_bounded(
         .filter_map(|(at, tid)| tid.map(|tid| (tid, at)))
         .collect();
 
-    let empty = KMeans {
-        centroids: Vec::new(),
-    };
     let mut stream = Stream {
-        km: km.as_ref().unwrap_or(&empty),
+        km: &km,
         rotation: &rotation,
         metric,
         parallelism,
@@ -1086,9 +1087,7 @@ unsafe fn ambuild_bounded(
             budget: MemoryBudget::unlimited(),
             stream: None,
         };
-        if km.is_some() {
-            state.stream = Some(&mut stream);
-        }
+        state.stream = Some(&mut stream);
         unsafe {
             pg_sys::table_index_build_scan(
                 heap,
@@ -1111,15 +1110,12 @@ unsafe fn ambuild_bounded(
     let total = collected.len();
     check_row_limit(total);
     let Stream { assigned, pass, .. } = stream;
-    let Some(km) = km
-        .as_ref()
-        .filter(|_| total > 0 && total >= opts.small_n_threshold as usize)
-    else {
+    if total == 0 || total < opts.small_n_threshold as usize {
         unsafe { write_flat(shape, total, rebuild) };
         phases.end("write");
         phases.report();
-        return (total as f64, total as f64);
-    };
+        return Some((total as f64, total as f64));
+    }
 
     let lists = lists_of(&assigned, km.centroids.len());
     let (queries, truth) = pass.finish();
@@ -1127,7 +1123,7 @@ unsafe fn ambuild_bounded(
         opts,
         metric,
         seed,
-        km,
+        &km,
         &lists,
         &assigned,
         parallelism,
@@ -1143,7 +1139,7 @@ unsafe fn ambuild_bounded(
         write_clustered(
             shape,
             seed,
-            km,
+            &km,
             &lists,
             &assigned,
             &collected,
@@ -1154,7 +1150,7 @@ unsafe fn ambuild_bounded(
     phases.end("write");
     phases.report();
 
-    (total as f64, total as f64)
+    Some((total as f64, total as f64))
 }
 
 /// The sample the defaults are calibrated on (the `drawn` queries, else table rows), and what it

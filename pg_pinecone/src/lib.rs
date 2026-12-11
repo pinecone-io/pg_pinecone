@@ -20684,6 +20684,39 @@ mod tests {
         );
     }
 
+    /// A bounded build whose block sample finds no rows builds in memory instead of going flat on nothing.
+    #[pg_test]
+    fn am_local_bounded_build_with_an_empty_sample_builds_in_memory() {
+        use std::sync::atomic::Ordering;
+        install_am_opclasses();
+        let table = "am_local_bounded_empty";
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector(8))"
+        ))
+        .expect("create table");
+        crate::local::build::FORCE_BOUNDED.store(true, Ordering::Relaxed);
+        let (_, notices) = capture_notices(|| {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops) \
+                 WITH (mode = 'local')"
+            ))
+            .expect("create index")
+        });
+        crate::local::build::FORCE_BOUNDED.store(false, Ordering::Relaxed);
+        assert!(
+            !notices
+                .iter()
+                .any(|n| n.contains("exceed the build's memory budget")),
+            "{notices:?}"
+        );
+        bulk_insert_vectors(table, &deterministic_clustered_vectors(5, 50, 8, 3));
+        let rows = Spi::get_one::<i64>(&format!(
+            "SELECT count(*) FROM (SELECT id FROM {table} ORDER BY embedding <-> '[0,0,0,0,0,0,0,0]' LIMIT 5) t"
+        ))
+        .expect("query");
+        assert_eq!(rows, Some(5));
+    }
+
     /// The bounded path keeps the filter column, and a table it finds below `small_n_threshold` gets a
     /// flat index.
     #[pg_test]
