@@ -791,9 +791,9 @@ unsafe fn write_clustered(
     }
 }
 
-/// The rows a bounded build samples: k-means trains on [`kmeans::MAX_SAMPLE_SIZE`] of them and
-/// calibration draws its queries from the rest of the same sample, so a quarter more.
-const SAMPLE_ROWS: usize = kmeans::MAX_SAMPLE_SIZE + kmeans::MAX_SAMPLE_SIZE / 4;
+/// The rows a bounded build reads for k-means, which keeps [`kmeans::MAX_SAMPLE_SIZE`] of them: rows per
+/// block are an estimate, so a quarter more.
+const KMEANS_SAMPLE_ROWS: usize = kmeans::MAX_SAMPLE_SIZE + kmeans::MAX_SAMPLE_SIZE / 4;
 
 unsafe fn estimated_rows(heap: pg_sys::Relation) -> usize {
     let (mut pages, mut tuples, mut allvisfrac) = (0, 0.0, 0.0);
@@ -887,9 +887,9 @@ unsafe extern "C-unwind" fn sample_callback(
     }
 }
 
-/// About [`SAMPLE_ROWS`] rows from blocks chosen by Postgres's block sampler (the one `ANALYZE` and
-/// pgvector's IVFFlat build use), read with the build scan's own visibility rules. Only the chosen
-/// blocks are read.
+/// About `rows` rows from blocks chosen by Postgres's block sampler (the one `ANALYZE` and pgvector's
+/// IVFFlat build use), read with the build scan's own visibility rules. Only the chosen blocks are read.
+#[allow(clippy::too_many_arguments)] // one arg per sample input
 unsafe fn sample_blocks(
     heap: pg_sys::Relation,
     index: pg_sys::Relation,
@@ -897,6 +897,7 @@ unsafe fn sample_blocks(
     estimated_rows: usize,
     dim: usize,
     seed: u64,
+    rows: usize,
 ) -> SampleState {
     let mut state = SampleState {
         tids: Vec::new(),
@@ -909,7 +910,7 @@ unsafe fn sample_blocks(
         return state;
     }
     let rows_per_block = (estimated_rows as f64 / nblocks as f64).max(1.0);
-    let want = ((SAMPLE_ROWS as f64 / rows_per_block).ceil() as u32).clamp(1, nblocks);
+    let want = ((rows as f64 / rows_per_block).ceil() as u32).clamp(1, nblocks);
     let mut sampler: pg_sys::BlockSamplerData = unsafe { std::mem::zeroed() };
     unsafe {
         pg_sys::BlockSampler_Init(&mut sampler, nblocks, want as i32, seed as u32);
@@ -956,8 +957,17 @@ unsafe fn ambuild_bounded(
     let (opts, metric, dim) = (shape.opts, shape.metric, shape.dim as usize);
     let mut phases = Phases::start();
     let seed = build_seed(opts, shape.index);
-    let sampled =
-        unsafe { sample_blocks(heap, shape.index, index_info, estimated_rows, dim, seed) };
+    let sampled = unsafe {
+        sample_blocks(
+            heap,
+            shape.index,
+            index_info,
+            estimated_rows,
+            dim,
+            seed ^ domain::KMEANS,
+            KMEANS_SAMPLE_ROWS,
+        )
+    };
     let (drawn, queries_source) = draw_calibration_queries(
         heap,
         shape,
@@ -965,6 +975,24 @@ unsafe fn ambuild_bounded(
         estimated_rows.max(sampled.tids.len()),
         rebuild,
     );
+    // The calibration queries come from blocks of their own: drawn from the k-means sample, they and
+    // their block neighbours are training rows, the centroids fit them, and calibration then picks
+    // far fewer lists than unseen queries need (wiki_dpr 10M: 8 against 68, recall 0.888).
+    let query_rows = calibrate::sample_size(estimated_rows);
+    let for_queries = match &drawn {
+        Some(_) => None,
+        None => Some(unsafe {
+            sample_blocks(
+                heap,
+                shape.index,
+                index_info,
+                estimated_rows,
+                dim,
+                seed ^ domain::CALIBRATION,
+                2 * query_rows,
+            )
+        }),
+    };
     phases.end("sample");
 
     let parallelism = crate::local::options::build_parallelism();
@@ -992,19 +1020,17 @@ unsafe fn ambuild_bounded(
     };
     drop(train_on);
 
-    let (query_vectors, query_tids): (Vec<Vec<f32>>, Vec<Option<u64>>) = match &drawn {
-        Some(drawn) => (drawn.vectors.clone(), vec![None; drawn.vectors.len()]),
-        None => bottom_k(
-            &sampled.tids,
-            seed,
-            domain::CALIBRATION,
-            calibrate::sample_size(estimated_rows),
-        )
-        .into_iter()
-        .map(|at| (sampled.vectors.row(at).to_vec(), Some(sampled.tids[at])))
-        .unzip(),
-    };
     drop(sampled);
+    let (query_vectors, query_tids): (Vec<Vec<f32>>, Vec<Option<u64>>) =
+        match (&drawn, &for_queries) {
+            (Some(drawn), _) => (drawn.vectors.clone(), vec![None; drawn.vectors.len()]),
+            (None, Some(rows)) => bottom_k(&rows.tids, seed, domain::CALIBRATION, query_rows)
+                .into_iter()
+                .map(|at| (rows.vectors.row(at).to_vec(), Some(rows.tids[at])))
+                .unzip(),
+            (None, None) => (Vec::new(), Vec::new()),
+        };
+    drop(for_queries);
     phases.end("kmeans");
 
     let rotation = Rotation::new(seed, dim);
