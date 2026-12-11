@@ -20684,6 +20684,62 @@ mod tests {
         );
     }
 
+    /// On a table never analyzed the planner takes a vector to be 32 bytes wide: 20k inline 384-d rows read
+    /// as 480k. The build caps that by the heap and TOAST bytes, and a bounded build sizes its lists from
+    /// the rows its sample counts.
+    #[pg_test]
+    fn am_local_bounded_build_sizes_from_the_sample_on_a_table_never_analyzed() {
+        use std::sync::atomic::Ordering;
+        install_am_opclasses();
+        let table = "am_local_bounded_unanalyzed";
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector(384))"
+        ))
+        .expect("create table");
+        bulk_insert_vectors(table, &deterministic_clustered_vectors(6, 20_000, 384, 30));
+        let planner_rows = Spi::get_one::<f32>(&format!(
+            "SELECT reltuples FROM pg_class WHERE oid = '{table}'::regclass"
+        ))
+        .expect("reltuples")
+        .expect("a row");
+        assert!(
+            planner_rows < 0.0,
+            "never analyzed: reltuples {planner_rows}"
+        );
+
+        let heap_oid = Spi::get_one::<pg_sys::Oid>(&format!("SELECT '{table}'::regclass::oid"))
+            .expect("oid")
+            .expect("a row");
+        let heap = unsafe { pgrx::PgRelation::with_lock(heap_oid, pg_sys::AccessShareLock as i32) };
+        let bytes = unsafe { crate::local::build::estimated_vector_bytes(heap.as_ptr(), 384) };
+        drop(heap);
+        let floats = 20_000u64 * 384 * 4;
+        assert!(
+            bytes < 2 * floats,
+            "estimate {bytes} B against {floats} B of floats"
+        );
+
+        crate::local::build::FORCE_BOUNDED.store(true, Ordering::Relaxed);
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops) \
+             WITH (mode = 'local', seed = 6)"
+        ))
+        .expect("create index");
+        crate::local::build::FORCE_BOUNDED.store(false, Ordering::Relaxed);
+        let index_oid =
+            Spi::get_one::<pg_sys::Oid>(&format!("SELECT '{table}_idx'::regclass::oid"))
+                .expect("oid")
+                .expect("a row");
+        let index =
+            unsafe { pgrx::PgRelation::with_lock(index_oid, pg_sys::AccessShareLock as i32) };
+        let n_lists = crate::local::metapage::read(index.as_ptr()).n_lists;
+        assert_eq!(
+            n_lists,
+            crate::local::kmeans::default_n_lists(20_000),
+            "n_lists"
+        );
+    }
+
     /// A bounded build whose block sample finds no rows builds in memory instead of going flat on nothing.
     #[pg_test]
     fn am_local_bounded_build_with_an_empty_sample_builds_in_memory() {

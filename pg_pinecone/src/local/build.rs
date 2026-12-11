@@ -421,11 +421,10 @@ pub(crate) unsafe fn ambuild_local(
         filter_heap_attnum,
     };
     let budget = MemoryBudget::new();
-    let estimated_rows = unsafe { estimated_rows(heap) };
-    let estimated_bytes = estimated_rows as u64 * dim as u64 * 4;
+    let estimated_bytes = unsafe { estimated_vector_bytes(heap, dim) };
     if (bounded_forced() || budget.limit.is_some_and(|limit| estimated_bytes > limit))
         && let Some(built) =
-            unsafe { ambuild_bounded(heap, index_info, &shape, rebuild, estimated_rows) }
+            unsafe { ambuild_bounded(heap, index_info, &shape, rebuild, budget.limit) }
     {
         return built;
     }
@@ -789,11 +788,10 @@ unsafe fn write_clustered(
     }
 }
 
-/// The rows a bounded build reads for k-means, which keeps [`kmeans::MAX_SAMPLE_SIZE`] of them: rows per
-/// block are an estimate, so a quarter more.
-const KMEANS_SAMPLE_ROWS: usize = kmeans::MAX_SAMPLE_SIZE + kmeans::MAX_SAMPLE_SIZE / 4;
-
-unsafe fn estimated_rows(heap: pg_sys::Relation) -> usize {
+/// The planner's row estimate times `4 x dim`, capped by the heap and TOAST bytes the vectors live in:
+/// on a table never analyzed (`reltuples = -1`) the planner takes a vector to be 32 bytes wide, so an
+/// inline vector's rows come out many times too many (20k x 384-d: 480k).
+pub(crate) unsafe fn estimated_vector_bytes(heap: pg_sys::Relation, dim: u32) -> u64 {
     let (mut pages, mut tuples, mut allvisfrac) = (0, 0.0, 0.0);
     unsafe {
         pg_sys::estimate_rel_size(
@@ -804,7 +802,33 @@ unsafe fn estimated_rows(heap: pg_sys::Relation) -> usize {
             &mut allvisfrac,
         )
     };
-    tuples.max(0.0) as usize
+    let planner = tuples.max(0.0) as u64 * dim as u64 * 4;
+    planner.min(unsafe { heap_and_toast_bytes(heap) })
+}
+
+unsafe fn heap_and_toast_bytes(heap: pg_sys::Relation) -> u64 {
+    let blocks = |rel: pg_sys::Relation| unsafe {
+        pg_sys::RelationGetNumberOfBlocksInFork(rel, pg_sys::ForkNumber::MAIN_FORKNUM) as u64
+    };
+    let mut total = blocks(heap);
+    let toast = unsafe { (*(*heap).rd_rel).reltoastrelid };
+    if toast != pg_sys::InvalidOid {
+        unsafe {
+            let rel = pg_sys::relation_open(toast, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+            total += blocks(rel);
+            pg_sys::relation_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        }
+    }
+    total * pg_sys::BLCKSZ as u64
+}
+
+/// Rows of a table of `nblocks`, from the rows seen in `blocks_read` sampled blocks, as `ANALYZE`
+/// scales its sample.
+fn scaled_rows(rows_seen: usize, blocks_read: usize, nblocks: u32) -> usize {
+    if blocks_read == 0 {
+        return 0;
+    }
+    (rows_seen as f64 / blocks_read as f64 * nblocks as f64).round() as usize
 }
 
 #[cfg(feature = "pg_test")]
@@ -859,6 +883,28 @@ struct SampleState {
     tids: Vec<u64>,
     vectors: ChunkedRows,
     per_row: PgMemoryContexts,
+    seed: u64,
+    domain: u64,
+    block: BottomK<Vec<f32>>,
+    rows_seen: usize,
+    blocks_read: usize,
+    nblocks: u32,
+}
+
+impl SampleState {
+    fn end_block(&mut self, keep: usize) {
+        let block = std::mem::replace(&mut self.block, BottomK::new(keep));
+        for (tid, vector) in block.into_sorted() {
+            self.tids.push(tid);
+            self.vectors.push(&vector);
+        }
+        self.blocks_read += 1;
+    }
+
+    /// Rows of the table, scaled from the sample as `ANALYZE` does.
+    fn rows(&self) -> usize {
+        scaled_rows(self.rows_seen, self.blocks_read, self.nblocks)
+    }
 }
 
 #[pg_guard]
@@ -875,43 +921,55 @@ unsafe extern "C-unwind" fn sample_callback(
             return;
         }
         let state = &mut *(state as *mut SampleState);
-        let vector = state
-            .per_row
-            .switch_to(|_| crate::am::parse_vector(*values));
-        state.per_row.reset();
-        reject_non_finite(&vector, *tid);
-        state.tids.push(tid_key(*tid));
-        state.vectors.push(&vector);
+        state.rows_seen += 1;
+        let tid_key = tid_key(*tid);
+        let key = sample::key(state.seed, state.domain, tid_key);
+        let per_row = &mut state.per_row;
+        state.block.offer(key, tid_key, || {
+            let vector = per_row.switch_to(|_| crate::am::parse_vector(*values));
+            per_row.reset();
+            reject_non_finite(&vector, *tid);
+            vector
+        });
     }
 }
 
-/// About `rows` rows from blocks chosen by Postgres's block sampler (the one `ANALYZE` and pgvector's
-/// IVFFlat build use), read with the build scan's own visibility rules. Only the chosen blocks are read.
-#[allow(clippy::too_many_arguments)] // one arg per sample input
+/// About `rows` rows chosen as `ANALYZE` and pgvector's IVFFlat build choose them: Postgres's block
+/// sampler picks up to `rows` blocks and each keeps the rows with the smallest keys of `domain`, one a
+/// block once the table has `rows` blocks. Whole blocks would be far less varied than their size
+/// suggests on rows stored in a correlated order (wiki_dpr: consecutive passages of one article).
+/// Only the chosen blocks are read, with the build scan's own visibility rules, and only a row that
+/// enters its block's sample is detoasted.
 unsafe fn sample_blocks(
     heap: pg_sys::Relation,
     index: pg_sys::Relation,
     index_info: *mut pg_sys::IndexInfo,
-    estimated_rows: usize,
     dim: usize,
     seed: u64,
+    domain: u64,
     rows: usize,
 ) -> SampleState {
+    let nblocks =
+        unsafe { pg_sys::RelationGetNumberOfBlocksInFork(heap, pg_sys::ForkNumber::MAIN_FORKNUM) };
+    let want = (rows.max(1) as u64).min(nblocks as u64) as u32;
+    let keep = rows.div_ceil(want.max(1) as usize).max(1);
     let mut state = SampleState {
         tids: Vec::new(),
         vectors: ChunkedRows::new(dim),
         per_row: PgMemoryContexts::new("pg_pinecone build sample row"),
+        seed,
+        domain,
+        block: BottomK::new(keep),
+        rows_seen: 0,
+        blocks_read: 0,
+        nblocks,
     };
-    let nblocks =
-        unsafe { pg_sys::RelationGetNumberOfBlocksInFork(heap, pg_sys::ForkNumber::MAIN_FORKNUM) };
     if nblocks == 0 {
         return state;
     }
-    let rows_per_block = (estimated_rows as f64 / nblocks as f64).max(1.0);
-    let want = ((rows as f64 / rows_per_block).ceil() as u32).clamp(1, nblocks);
     let mut sampler: pg_sys::BlockSamplerData = unsafe { std::mem::zeroed() };
     unsafe {
-        pg_sys::BlockSampler_Init(&mut sampler, nblocks, want as i32, seed as u32);
+        pg_sys::BlockSampler_Init(&mut sampler, nblocks, want as i32, (seed ^ domain) as u32);
         while pg_sys::BlockSampler_HasMore(&mut sampler) {
             let block = pg_sys::BlockSampler_Next(&mut sampler);
             pg_sys::table_index_build_range_scan(
@@ -927,6 +985,7 @@ unsafe fn sample_blocks(
                 &mut state as *mut SampleState as *mut c_void,
                 std::ptr::null_mut(),
             );
+            state.end_block(keep);
             pg_sys::check_for_interrupts!();
         }
     }
@@ -952,7 +1011,7 @@ unsafe fn ambuild_bounded(
     index_info: *mut pg_sys::IndexInfo,
     shape: &Shape,
     rebuild: bool,
-    estimated_rows: usize,
+    budget: Option<u64>,
 ) -> Option<(f64, f64)> {
     let (opts, metric, dim) = (shape.opts, shape.metric, shape.dim as usize);
     let mut phases = Phases::start();
@@ -962,37 +1021,35 @@ unsafe fn ambuild_bounded(
             heap,
             shape.index,
             index_info,
-            estimated_rows,
             dim,
-            seed ^ domain::KMEANS,
-            KMEANS_SAMPLE_ROWS,
+            seed,
+            domain::SAMPLE_KMEANS,
+            kmeans::MAX_SAMPLE_SIZE,
         )
     };
-    if sampled.tids.is_empty() {
+    // The sample counts the table better than the planner can before ANALYZE: if the vectors fit after
+    // all, the build runs in memory.
+    let rows = sampled.rows();
+    let vector_bytes = rows as u64 * dim as u64 * 4;
+    if sampled.tids.is_empty() || (!bounded_forced() && budget.is_some_and(|b| vector_bytes <= b)) {
         return None;
     }
     notice!(
         "pg_pinecone: the table's vectors (about {:.1} GB) exceed the build's memory budget, so it \
          trains on a sample and encodes the rows in one pass",
-        (estimated_rows * dim * 4) as f64 / 1e9
+        vector_bytes as f64 / 1e9
     );
-    // Read only for a table the estimate says will be clustered, as the in-memory path reads it only
+    // Read only for a table the sample says will be clustered, as the in-memory path reads it only
     // past `small_n_threshold`.
-    let (drawn, queries_source) = if estimated_rows >= opts.small_n_threshold as usize {
-        draw_calibration_queries(
-            heap,
-            shape,
-            seed,
-            estimated_rows.max(sampled.tids.len()),
-            rebuild,
-        )
+    let (drawn, queries_source) = if rows >= opts.small_n_threshold as usize {
+        draw_calibration_queries(heap, shape, seed, rows, rebuild)
     } else {
         (None, QueriesSource::Rows)
     };
-    // The calibration queries come from blocks k-means did not read where it can: drawn from the k-means sample, they
-    // and their block neighbours are training rows, the centroids fit them, and calibration then picks
-    // far fewer lists than unseen queries need (wiki_dpr 10M: 8 against 68, recall 0.888).
-    let query_rows = calibrate::sample_size(estimated_rows);
+    // The calibration queries come from blocks k-means did not read where it can: drawn from the k-means
+    // sample, they and their block neighbours are training rows, the centroids fit them, and calibration
+    // then picks far fewer lists than unseen queries need (wiki_dpr 10M: 8 against 68, recall 0.888).
+    let query_rows = calibrate::sample_size(rows);
     let for_queries = match &drawn {
         Some(_) => None,
         None => Some(unsafe {
@@ -1000,9 +1057,9 @@ unsafe fn ambuild_bounded(
                 heap,
                 shape.index,
                 index_info,
-                estimated_rows,
                 dim,
-                seed ^ domain::CALIBRATION,
+                seed,
+                domain::SAMPLE_CALIBRATION,
                 4 * query_rows,
             )
         }),
@@ -1013,15 +1070,20 @@ unsafe fn ambuild_bounded(
 
     let parallelism = crate::local::options::build_parallelism();
     let n_lists_requested = if opts.n_lists == 0 {
-        kmeans::default_n_lists(estimated_rows.max(1))
+        kmeans::default_n_lists(rows.max(1))
     } else {
         opts.n_lists
     };
-    let train_on: Vec<&[f32]> =
-        bottom_k(&sampled.tids, seed, domain::KMEANS, kmeans::MAX_SAMPLE_SIZE)
-            .into_iter()
-            .map(|at| sampled.vectors.row(at))
-            .collect();
+    // By key, not block order: the first rows seed the centroids.
+    let train_on: Vec<&[f32]> = bottom_k(
+        &sampled.tids,
+        seed,
+        domain::SAMPLE_KMEANS,
+        kmeans::MAX_SAMPLE_SIZE,
+    )
+    .into_iter()
+    .map(|at| sampled.vectors.row(at))
+    .collect();
     let km = KMeans::train_sample(
         &train_on,
         dim,
@@ -1036,18 +1098,18 @@ unsafe fn ambuild_bounded(
     let (query_vectors, query_tids): (Vec<Vec<f32>>, Vec<Option<u64>>) =
         match (&drawn, &for_queries) {
             (Some(drawn), _) => (drawn.vectors.clone(), vec![None; drawn.vectors.len()]),
-            (None, Some(rows)) => {
+            (None, Some(sample)) => {
                 // Rows of blocks k-means read rank after every other: a small table has few others.
                 let mut chosen = BottomK::new(query_rows);
-                for (at, &tid) in rows.tids.iter().enumerate() {
+                for (at, &tid) in sample.tids.iter().enumerate() {
                     let trained = u64::from(training_blocks.contains(&(tid >> 16))) << 63;
-                    let key = (sample::key(seed, domain::CALIBRATION, tid) >> 1) | trained;
+                    let key = (sample::key(seed, domain::SAMPLE_CALIBRATION, tid) >> 1) | trained;
                     chosen.offer(key, tid, || at);
                 }
                 chosen
                     .into_sorted()
                     .into_iter()
-                    .map(|(_, at)| (rows.vectors.row(at).to_vec(), Some(rows.tids[at])))
+                    .map(|(_, at)| (sample.vectors.row(at).to_vec(), Some(sample.tids[at])))
                     .unzip()
             }
             (None, None) => (Vec::new(), Vec::new()),
@@ -1074,7 +1136,7 @@ unsafe fn ambuild_bounded(
         rotation: &rotation,
         metric,
         parallelism,
-        assigned: Assigned::with_capacity(0, pages::code_bytes(dim)),
+        assigned: Assigned::with_capacity(rows, pages::code_bytes(dim)),
         pass: calibrate::ExactPass::new(metric, queries, parallelism),
         query_at,
     };
@@ -1543,6 +1605,13 @@ mod tests {
         assert_eq!(budget_bytes(Some(128 << 30), 64 << 20), Some(64 << 30));
         assert_eq!(budget_bytes(Some(8 << 30), 16 << 30), Some(16 << 30));
         assert_eq!(budget_bytes(None, 16 << 30), None);
+    }
+
+    #[test]
+    fn rows_scale_from_the_sampled_blocks_to_the_table() {
+        assert_eq!(scaled_rows(500, 100, 4_000), 20_000);
+        assert_eq!(scaled_rows(0, 100, 4_000), 0);
+        assert_eq!(scaled_rows(10, 0, 4_000), 0);
     }
 
     #[test]
