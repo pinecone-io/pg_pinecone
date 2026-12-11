@@ -31,6 +31,7 @@
 use std::borrow::Cow;
 use std::{ffi::c_void, thread};
 
+use pgrx::PgMemoryContexts;
 use pgrx::prelude::*;
 
 use super::{
@@ -131,6 +132,9 @@ struct CollectedRow {
 struct CollectState {
     rows: Vec<CollectedRow>,
     filter_kind: Option<FilterKind>,
+    /// Reset after every row: the scan calls back in the build's context, so a detoasted
+    /// copy would otherwise live until the statement ends.
+    per_row: PgMemoryContexts,
 }
 
 #[pg_guard]
@@ -152,18 +156,23 @@ unsafe extern "C-unwind" fn collect_build_callback(
             return;
         }
         let state = &mut *(state as *mut CollectState);
-        let vector = crate::am::parse_vector(*values);
-        reject_non_finite(&vector, *tid);
-        let (fval, fnull) = match state.filter_kind {
-            None => (0, false),
-            Some(kind) => {
-                if *isnull.add(1) {
-                    (0, true)
-                } else {
-                    (kind.datum_to_value(*values.add(1)), false)
+        let filter_kind = state.filter_kind;
+        let (vector, fval, fnull) = state.per_row.switch_to(|_| {
+            let vector = crate::am::parse_vector(*values);
+            let (fval, fnull) = match filter_kind {
+                None => (0, false),
+                Some(kind) => {
+                    if *isnull.add(1) {
+                        (0, true)
+                    } else {
+                        (kind.datum_to_value(*values.add(1)), false)
+                    }
                 }
-            }
-        };
+            };
+            (vector, fval, fnull)
+        });
+        state.per_row.reset();
+        reject_non_finite(&vector, *tid);
         state.rows.push(CollectedRow {
             tid: *tid,
             vector,
@@ -260,6 +269,7 @@ pub(crate) unsafe fn ambuild_local(
     let mut state = CollectState {
         rows: Vec::new(),
         filter_kind: filter.as_ref().map(|f| f.kind),
+        per_row: PgMemoryContexts::new("pg_pinecone build row"),
     };
     unsafe {
         pg_sys::table_index_build_scan(
