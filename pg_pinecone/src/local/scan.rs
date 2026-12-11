@@ -2071,7 +2071,7 @@ pub(crate) unsafe fn test_corrupt_directory_n_entries(
         pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-        let contents = pg_sys::PageGetContents(page) as *mut u8;
+        let contents = pg_sys::PageGetContents(page).cast::<u8>();
         // `n_entries` is the directory page header's second `u32` (right
         // after `next_block`) — see `pages::DIR_HEADER_SIZE`/module docs.
         std::ptr::copy_nonoverlapping(n_entries.to_le_bytes().as_ptr(), contents.add(4), 4);
