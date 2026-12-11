@@ -1,12 +1,15 @@
-# Vector benchmark: pg_pinecone's native build-memory stack against pgvector HNSW (FP32 and FP16) on wiki_dpr 10M (2026-12-10)
+# Vector benchmark: pg_pinecone's native build-memory stack against pgvector HNSW (FP32 and FP16) on wiki_dpr 10M (2026-12-10, 2026-12-11)
 
 *One AWS box (`r6id.4xlarge`, 16 vCPU, 123.8 GiB), PostgreSQL 17.12, pgvector 0.8.7, wiki_dpr 10M x 768d (the same base as
 `REPORT-wikidpr-10m.md`, dataset `real_bb037a694f880840`), L2, k = 10, 500 held-out queries (the exact scan 50). pg_pinecone
 built from source, pg17, x86-64-v3: **A** = `main` `512f31f`, **B** = the build-memory stack (pinecone-io/pg_pinecone #67 to
-#74) at `eb550ba`, **C** = B plus its calibration fix `e520bd4`. C changes only the bounded path, so the in-memory numbers of B
-are C's. `configs/local_10m_0.15.yaml` (`local_10m.yaml` plus an FP16 hnsw expression arm, `pinecone.mode_l_threshold` at its
+#74) at `eb550ba`, **C** = B plus its calibration fix `e520bd4`, **D** = #74 at `85489f3` (sampling as `ANALYZE` does, rows
+counted from the sample, after review). C and D change only the bounded path, so the in-memory numbers of B are theirs. D ran
+on 2026-12-11 on a second box of the same type, PostgreSQL 17.12 with pgvector 1.0.0 (PGDG no longer has 0.8.7): one
+in-memory build, the bounded build, and another in-memory build, on one loaded table. `configs/local_10m_0.15.yaml` (`local_10m.yaml` plus an FP16 hnsw expression arm, `pinecone.mode_l_threshold` at its
 0.01 default) ran on B; `configs/ab_native_10m.yaml` built A, B and the bounded builds on one loaded table. The 0.15.0 release
-builds the same library if no other extension change lands before it. Box facts: `box/settings-2026-12-10-w10m.json`;
+builds the same library if no other extension change lands before it. Box facts: `box/settings-2026-12-10-w10m.json`,
+`box/settings-2026-12-11-r74.json`;
 recipe: `box/README.md`, "Native build-memory A/B".*
 
 ## Verdict
@@ -14,10 +17,13 @@ recipe: `box/README.md`, "Native build-memory A/B".*
 1. **The native build holds half the memory and builds the same index.** A to B: private memory (`RssAnon`) after the scan
    62.65 GB to 30.90 GB, build 690 s to 685 s, same size (1,306 MB), calibration (68 lists, pool 100) and recall (0.990).
    The 31.75 GB was one detoasted copy per row, never freed.
-2. **A build over its memory budget fits in 1.8 GB at the same recall.** In a 48 GB cgroup (budget 24 GB, floats 31 GB) C
-   trained on a block sample and encoded the rows in one pass: peak `RssAnon` 1.77 GB, build 683 s, recall@10 0.990 at its
-   calibrated default (49 lists, pool 200). B's bounded build drew its calibration queries from the k-means sample: it picked
-   8 lists and read 0.888, below its 0.95 target. C draws them from blocks of their own.
+2. **A build over its memory budget fits in 1.7 GB with centroids as good.** In a 48 GB cgroup (budget 24 GB, floats 31 GB),
+   lifted before the queries, D trained on a sample of about one row per block and encoded the rows in one pass: peak
+   `RssAnon` 1.74 GB against 32.4 GB in memory, build 625 s against 621 s. At its calibrated default it probes 23 lists and
+   reads recall@10 0.968 at 282 QPS; the in-memory index probes 68 and reads 0.990 at 132 to 142 QPS. At about 23 lists the
+   in-memory index reads 0.967 too (4.26 ms), so the difference is calibration stopping nearer its 0.95 target, not the
+   centroids; `target_recall` sets that target. Earlier versions: B's bounded build drew its calibration queries from the
+   k-means sample and read 0.888 (8 lists); C drew them from blocks of their own and read 0.990 (49 lists, pool 200).
 3. **Unfiltered, native is ahead at recall 0.97 and above; FP16 halves HNSW's index and is between the two.** One session:
    near 0.97 native 4.3 ms (0.967), FP16 hnsw 4.8 ms (0.970), FP32 hnsw 5.6 ms (0.969); near 0.985 native 6.4 ms (0.987),
    FP16 7.8 ms (0.986), FP32 9.4 ms (0.985). Neither hnsw reaches 0.99 by `ef_search` 320; native reads 0.993 at 8.6 ms.
@@ -40,6 +46,14 @@ recipe: `box/README.md`, "Native build-memory A/B".*
 | B, in memory | 65.0 / 55.7 / 551.8 / 7.4 / 3.1 (685) | 30.90, 32.44 GB | 51.1 GB | 68 / 100 | 0.990 |
 | B, bounded | sample 0.9 / kmeans 55.6 / scan 609.4 / 1.1 / 3.0 (670) | 0.39, 1.89 GB | 20.3 GB | 8 / 100 | **0.888** |
 | C, bounded | sample 2.1 / kmeans 55.2 / scan 621.2 / 1.2 / 2.9 (683) | 0.39, 1.77 GB | 20.4 GB | 49 / 200 | 0.990 |
+| D, in memory (second box) | 58.4 / 50.9 / 500.3 / 7.3 / 2.9 (621) | 30.90, 32.44 GB | 51.0 GB | 68 / 100 | 0.990 |
+| D, bounded (second box) | sample 7.0 / kmeans 50.4 / scan 562.9 / 1.1 / 2.9 (625) | 0.46, 1.74 GB | 20.3 GB | 23 / 100 | 0.968 |
+| D, in memory again (second box) | 60.9 / 50.4 / 500.9 / 7.1 / 2.7 (624) | 30.90, 32.51 GB | 51.1 GB | 68 / 100 | 0.990 |
+
+On the second box, queries at the calibrated default, one session: D in memory 8.19 and 7.77 ms p50, 132 and 142 QPS; D
+bounded 4.35 ms, 282 QPS. The bounded build's queries ran with the cgroup lifted (a harness `before_measure` hook), from
+the same cache as the in-memory runs. The two boxes' builds differ by about 10 % in time (690 against 621 s for the same
+in-memory build): compare within a box.
 
 Assignment (nearest of 3,163 centroids for every row, then the RaBitQ code) is 80 % of a build; the heap scan is 10 %. One more
 detoasting pass over the table, `SELECT sum(vector_dims(embedding))`, is 32.4 s cold and 15.6 s warm. The bounded build's
@@ -82,6 +96,7 @@ worst; here the one point (pool 1,000, the ramp's lists) reads 0.943. A larger p
 
 - The 1 % key at more than one native point: its recall below 0.95 is one pool and the ramp's lists.
 - A bounded build on more rows than fit in the box (it ran at 10M under a cgroup), and above 10M at all.
+- A bounded build with `target_recall` above 0.95; the in-memory sweep reads 0.993 at about 78 lists.
 - A repeated A after B: the A-B latency differences at 10M (p50 16.7 against 9.0 ms at the default point) follow the cache
   order, not the build; the pages are the same.
 - `STORAGE PLAIN` for the vector column, `ef_search` above 320, k other than 10.
