@@ -108,6 +108,95 @@ fn rss_anon_bytes() -> Option<u64> {
     None
 }
 
+/// A build holds every vector until its pages are written. Past half the memory it can use (or
+/// `maintenance_work_mem`, if larger) it risks being killed for memory, so it says so once. It counts
+/// the floats only: each row's TID and filter value, chunk slack, and later its code and assignment
+/// come on top, a fair share at low dimensions. The other half of memory is what covers them, so do
+/// not raise the limit to all of it.
+struct MemoryBudget {
+    limit: Option<u64>,
+    held: u64,
+    noticed: bool,
+}
+
+impl MemoryBudget {
+    fn new() -> Self {
+        let mwm = unsafe { pg_sys::maintenance_work_mem } as u64 * 1024;
+        Self {
+            limit: budget_bytes(usable_memory_bytes(), mwm),
+            held: 0,
+            noticed: false,
+        }
+    }
+
+    /// True the first time the bytes held pass the limit.
+    fn hold(&mut self, bytes: u64) -> bool {
+        self.held += bytes;
+        match self.limit {
+            Some(limit) if !self.noticed && self.held > limit => {
+                self.noticed = true;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn budget_bytes(usable: Option<u64>, maintenance_work_mem: u64) -> Option<u64> {
+    usable.map(|bytes| (bytes / 2).max(maintenance_work_mem))
+}
+
+/// Physical memory, or the cgroup v2 limit if lower: in a container the cgroup is what the OOM
+/// killer enforces, and the limit in force is the smallest `memory.max` on the way to the root.
+/// `None` where neither can be read (not Linux).
+fn usable_memory_bytes() -> Option<u64> {
+    let total = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|t| meminfo_total(&t));
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|t| cgroup_v2_path(&t).map(str::to_owned))
+        .and_then(|path| {
+            cgroup_and_ancestors(&path)
+                .filter_map(|dir| {
+                    std::fs::read_to_string(format!("/sys/fs/cgroup{dir}/memory.max")).ok()
+                })
+                .filter_map(|t| cgroup_limit(&t))
+                .min()
+        });
+    match (total, cgroup) {
+        (Some(t), Some(c)) => Some(t.min(c)),
+        (t, c) => t.or(c),
+    }
+}
+
+fn meminfo_total(meminfo: &str) -> Option<u64> {
+    let kb = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(kb * 1024)
+}
+
+fn cgroup_v2_path(proc_self_cgroup: &str) -> Option<&str> {
+    proc_self_cgroup.lines().find_map(|l| l.strip_prefix("0::"))
+}
+
+fn cgroup_and_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path.trim_end_matches('/')), |dir| {
+        (!dir.is_empty()).then(|| &dir[..dir.rfind('/').unwrap_or(0)])
+    })
+}
+
+/// `max` means no limit.
+fn cgroup_limit(memory_max: &str) -> Option<u64> {
+    memory_max.trim().parse().ok()
+}
+
 /// The one optional filter key column a composite index carries
 /// (`CREATE INDEX ... USING pinecone (embedding <opclass>, tenant_id)`) —
 /// resolved and validated by `am::ambuild` before this module runs.
@@ -135,6 +224,7 @@ struct CollectState {
     /// Reset after every row: the scan calls back in the build's context, so a detoasted
     /// copy would otherwise live until the statement ends.
     per_row: PgMemoryContexts,
+    budget: MemoryBudget,
 }
 
 #[pg_guard]
@@ -173,6 +263,12 @@ unsafe extern "C-unwind" fn collect_build_callback(
         });
         state.per_row.reset();
         reject_non_finite(&vector, *tid);
+        if state
+            .budget
+            .hold(std::mem::size_of_val(vector.as_slice()) as u64)
+        {
+            notice_over_budget(state.rows.len() + 1, &state.budget);
+        }
         state.rows.push(CollectedRow {
             tid: *tid,
             vector,
@@ -180,6 +276,23 @@ unsafe extern "C-unwind" fn collect_build_callback(
             fnull,
         });
     }
+}
+
+fn notice_over_budget(rows: usize, budget: &MemoryBudget) {
+    pgrx::pg_sys::panic::ErrorReport::new(
+        PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+        format!(
+            "pg_pinecone: the build's vectors passed its memory budget of {:.2} GB at {rows} rows \
+             (half the memory available to Postgres, or maintenance_work_mem if larger)",
+            budget.limit.unwrap_or(0) as f64 / 1e9,
+        ),
+        pgrx::function_name!(),
+    )
+    .set_hint(
+        "a native build that runs out of memory is killed; build on a machine with more memory, \
+         or use engine => 'remote' for a table this size",
+    )
+    .report(PgLogLevel::NOTICE);
 }
 
 /// Raises for a vector with a NaN or infinite component, which the native engine cannot encode:
@@ -270,6 +383,7 @@ pub(crate) unsafe fn ambuild_local(
         rows: Vec::new(),
         filter_kind: filter.as_ref().map(|f| f.kind),
         per_row: PgMemoryContexts::new("pg_pinecone build row"),
+        budget: MemoryBudget::new(),
     };
     unsafe {
         pg_sys::table_index_build_scan(
@@ -935,5 +1049,57 @@ pub(crate) unsafe fn test_overwrite_directory_entry(
         pg_sys::UnlockReleaseBuffer(buffer);
 
         pg_sys::CacheInvalidateRelcacheByRelid((*index).rd_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_budget_is_half_of_memory_or_maintenance_work_mem_if_larger() {
+        assert_eq!(budget_bytes(Some(128 << 30), 64 << 20), Some(64 << 30));
+        assert_eq!(budget_bytes(Some(8 << 30), 16 << 30), Some(16 << 30));
+        assert_eq!(budget_bytes(None, 16 << 30), None);
+    }
+
+    #[test]
+    fn hold_reports_crossing_the_limit_once() {
+        let mut b = MemoryBudget {
+            limit: Some(100),
+            held: 0,
+            noticed: false,
+        };
+        assert!(!b.hold(60));
+        assert!(!b.hold(40));
+        assert!(b.hold(1));
+        assert!(!b.hold(1_000));
+        let mut unknown = MemoryBudget {
+            limit: None,
+            held: 0,
+            noticed: false,
+        };
+        assert!(!unknown.hold(u64::MAX / 2));
+    }
+
+    #[test]
+    fn reads_memtotal_and_the_cgroup_v2_limit() {
+        let meminfo = "MemTotal:       131072000 kB\nMemFree:         1000 kB\n";
+        assert_eq!(meminfo_total(meminfo), Some(131_072_000 * 1024));
+        assert_eq!(meminfo_total("MemFree: 1 kB\n"), None);
+
+        assert_eq!(
+            cgroup_v2_path("0::/system.slice/postgresql.service\n"),
+            Some("/system.slice/postgresql.service")
+        );
+        assert_eq!(cgroup_v2_path("12:memory:/docker/abc\n"), None);
+
+        assert_eq!(cgroup_limit("2147483648\n"), Some(2_147_483_648));
+        assert_eq!(
+            cgroup_and_ancestors("/system.slice/postgresql.service").collect::<Vec<_>>(),
+            ["/system.slice/postgresql.service", "/system.slice", ""]
+        );
+        assert_eq!(cgroup_and_ancestors("/").collect::<Vec<_>>(), [""]);
+        assert_eq!(cgroup_limit("max\n"), None);
     }
 }
