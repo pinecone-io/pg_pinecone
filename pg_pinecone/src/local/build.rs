@@ -109,7 +109,10 @@ fn rss_anon_bytes() -> Option<u64> {
 }
 
 /// A build holds every vector until its pages are written. Past half the memory it can use (or
-/// `maintenance_work_mem`, if larger) it risks being killed for memory, so it says so once.
+/// `maintenance_work_mem`, if larger) it risks being killed for memory, so it says so once. It counts
+/// the floats only: each row's TID and filter value, chunk slack, and later its code and assignment
+/// come on top, a fair share at low dimensions. The other half of memory is what covers them, so do
+/// not raise the limit to all of it.
 struct MemoryBudget {
     limit: Option<u64>,
     held: u64,
