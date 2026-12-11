@@ -129,8 +129,8 @@ Pinecone:
   `create_index` built survives `REINDEX CONCURRENTLY` and goes with `DROP INDEX` (the update deletes the one the base
   kept); the `track()`ed table keeps its row.
 
-CI runs restart-first only, on x86_64 Linux: macOS is drilled by hand, linux-arm64 (also a release tarball)
-not at all.
+CI runs restart-first only, on Linux: x86_64 for pg17 and pg18, arm64 for pg18 (`upgrade-test-pg18-arm64`).
+macOS is drilled by hand.
 
 ## Errors
 

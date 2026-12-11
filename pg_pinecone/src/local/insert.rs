@@ -445,7 +445,7 @@ unsafe fn append_to_chain(
             let state = pg_sys::GenericXLogStart(index);
             // The old tail: delta mode — only its next_block word changes.
             let tail_page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-            let tail_contents = pg_sys::PageGetContents(tail_page) as *mut u8;
+            let tail_contents = pg_sys::PageGetContents(tail_page).cast::<u8>();
             std::ptr::copy_nonoverlapping(fresh_block.to_le_bytes().as_ptr(), tail_contents, 4);
             // The fresh page: full image.
             let fresh_page = pg_sys::GenericXLogRegisterBuffer(
@@ -468,7 +468,7 @@ unsafe fn append_to_chain(
 unsafe fn write_body(page: pg_sys::Page, body: &[u8]) {
     unsafe {
         pg_sys::PageInit(page, pg_sys::BLCKSZ as usize, 0);
-        let dest = pg_sys::PageGetContents(page) as *mut u8;
+        let dest = pg_sys::PageGetContents(page).cast::<u8>();
         std::ptr::copy_nonoverlapping(body.as_ptr(), dest, body.len());
         let header = page as *mut pg_sys::PageHeaderData;
         (*header).pd_lower += body.len() as u16;

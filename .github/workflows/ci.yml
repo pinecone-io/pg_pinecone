@@ -46,18 +46,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p pg_pinecone-client
 
+  # The arm64 leg runs the NEON kernels; nothing else tests them on Linux.
   pgrx-tests:
-    name: pgrx-tests-pg${{ matrix.pg }}
-    runs-on: ubuntu-latest
+    name: pgrx-tests-pg${{ matrix.pg }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
         pg: [17, 18]
+        arch: [x86_64]
+        include:
+          - pg: 18
+            arch: arm64
     steps:
       - uses: actions/checkout@v7
       - name: Runner CPU
         run: |
-          grep -m1 'model name' /proc/cpuinfo
+          lscpu | grep -E '^(Architecture|Model name|Flags)'
           grep -o -m1 avx512vpopcntdq /proc/cpuinfo || echo 'no avx512vpopcntdq'
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -81,12 +86,13 @@ jobs:
       - name: Install pgvector
         run: sudo ./scripts/install-pgvector.sh "$PG_CONFIG"
 
+      # Keyed by arch too: an x86_64 cargo-pgrx restored on the arm64 runner won't execute.
       - name: Cache cargo-pgrx
         id: cargo-pgrx-cache
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-pgrx
-          key: cargo-pgrx-0.19.2-${{ runner.os }}
+          key: cargo-pgrx-0.19.2-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install cargo-pgrx
         if: steps.cargo-pgrx-cache.outputs.cache-hit != 'true'
@@ -118,13 +124,17 @@ jobs:
   # catalog identical to a fresh install and keeps the lanes working (scripts/upgrade-drill.sh,
   # docs/contributing.md).
   upgrade-test:
-    name: upgrade-test-pg${{ matrix.pg }}
-    runs-on: ubuntu-latest
+    name: upgrade-test-pg${{ matrix.pg }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         pg: [17, 18]
+        arch: [x86_64]
+        include:
+          - pg: 18
+            arch: arm64
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -171,7 +181,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-pgrx
-          key: cargo-pgrx-0.19.2-${{ runner.os }}
+          key: cargo-pgrx-0.19.2-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install cargo-pgrx
         if: env.UPGRADE_BASES != '' && steps.cargo-pgrx-cache.outputs.cache-hit != 'true'
@@ -186,7 +196,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /tmp/pg_pinecone-upgrade-base
-          key: upgrade-base-${{ env.UPGRADE_BASES }}-pg${{ matrix.pg }}-${{ runner.os }}
+          key: upgrade-base-${{ env.UPGRADE_BASES }}-pg${{ matrix.pg }}-${{ runner.os }}-${{ runner.arch }}
 
       - name: Upgrade drills
         if: env.UPGRADE_BASES != ''
@@ -199,7 +209,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: upgrade-drill-pg${{ matrix.pg }}
+          name: upgrade-drill-pg${{ matrix.pg }}-${{ matrix.arch }}
           path: |
             /tmp/pg_pinecone-upgrade-drill.*
             !/tmp/pg_pinecone-upgrade-drill.*/data
