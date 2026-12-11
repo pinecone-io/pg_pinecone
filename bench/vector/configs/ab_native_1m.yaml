@@ -1,0 +1,50 @@
+# A/B gate of the native build-memory stack (pinecone-io/pg_pinecone #67 to #74): pg_pinecone native only, unfiltered,
+# wiki_dpr 1M x 768d, the same sweep as local_10m's native arm. phase.sh ab_1m runs it on build A (origin/main), B (the
+# stack) and A again on one loaded table (--reuse), so A-A spread is the noise floor. Under the memory budget the stack
+# builds the same pages as main: build time, index size, recall@10 at the calibrated default (rescore 0, fraction 0.0),
+# p50/p99 at recall 0.95/0.99 and pinecone.index_calibration must match within that spread.
+name: ab_native_1m
+seed: 42
+k: 10
+k_values: [10]
+warmup_queries: 10
+hardness_recall_threshold: 1.0
+min_throughput_seconds: 5.0
+
+postgres:
+  maintenance_work_mem: 8GB
+  min_wal_size: 1GB
+  max_wal_size: 4GB
+
+dataset:
+  kind: real
+  artifact: wikidpr_768d_1m.npz
+  n: 1000000
+  dim: 768
+  n_centers: 1000
+  kmeans_sample: 100000
+  kmeans_iters: 15
+  n_queries: 500
+
+metric: l2
+
+filters:
+  run: []
+
+systems:
+  - name: pg_pinecone_native
+    type: pg_pinecone_native
+    k_values: [10]
+    record_scan_stats: true
+    build_params: {seed: 42}
+    sweep_param: rescore_multiplier
+    sweep_values: [0, 3, 10]
+    scan_fraction_values: [0.0, 0.0076, 0.0116, 0.0156, 0.0246, 0.0366, 0.0496, 0.0746, 0.0996]
+
+concurrency: [1, 4]
+
+churn:
+  enabled: false
+
+sift1m:
+  enabled: false

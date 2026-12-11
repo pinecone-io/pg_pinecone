@@ -1,0 +1,103 @@
+# wiki_dpr 10M x 768d on the native build-memory stack (internal issue 154): configs/local_10m.yaml with an FP16 hnsw
+# expression arm (hnsw over embedding::halfvec(768) on the FP32 heap, as halfvec_filtered_1m_0.10.yaml) and
+# pinecone.mode_l_threshold at its default (0.01 from 0.14.0; local_10m.yaml pinned the old 0.03). Run on the
+# library of the stack's top commit (phase.sh w10m, after ab_build), named in the report; the 0.15.0 release builds
+# the same library if no other extension change lands first.
+#
+# Otherwise as local_10m.yaml: unfiltered and 1% / 10% correlated keys, 500 held-out queries, a 50-query exact scan,
+# shared_buffers 16 GB on the 128 GB box. Build order: native, 1%, 10%, FP32 hnsw, FP16 hnsw, exact.
+name: local_10m_0.15
+seed: 42
+k: 10
+k_values: [10]
+warmup_queries: 10
+hardness_recall_threshold: 1.0
+min_throughput_seconds: 5.0
+
+postgres:
+  shared_buffers: 16GB
+  maintenance_work_mem: 8GB
+  min_wal_size: 2GB
+  max_wal_size: 16GB
+
+dataset:
+  kind: real
+  artifact: wikidpr_768d_10m.npz
+  n: 10000000
+  dim: 768
+  n_centers: 1000
+  kmeans_sample: 100000
+  kmeans_iters: 15
+  n_queries: 500
+
+metric: l2
+
+filters:
+  query_modes: [out_region]
+  run:
+    - {selectivity: 0.01, mode: correlated}
+    - {selectivity: 0.10, mode: correlated}
+
+systems:
+  - name: pg_pinecone_native
+    type: pg_pinecone_native
+    k_values: [10]
+    record_scan_stats: true
+    build_params: {seed: 42}
+    sweep_param: rescore_multiplier
+    sweep_values: [0, 3, 10]
+    scan_fraction_values: [0.0, 0.0076, 0.0116, 0.0156, 0.0246, 0.0366, 0.0496, 0.0746, 0.0996]
+
+  - name: pg_pinecone_native_1pct
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    record_scan_stats: true
+    build_params: {seed: 42, filter_column: filt_correlated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+
+  - name: pg_pinecone_native_10pct
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    record_scan_stats: true
+    build_params: {seed: 42, filter_column: filt_correlated_0100_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0, 2, 4]
+    filtered_iterative_scan_values: ["auto", "relaxed_order"]
+    scan_budget_param: pinecone.max_scan_tuples
+    filtered_scan_budget_values: [auto]
+
+  - name: pgvector_hnsw
+    type: hnsw
+    build_params: {m: 16, ef_construction: 64}
+    sweep_param: ef_search
+    sweep_values: [10, 20, 40, 80, 160, 320]
+    filtered_iterative_scan_values: ["relaxed_order"]
+    scan_budget_param: hnsw.max_scan_tuples
+    filtered_scan_budget_values: [auto]
+
+  - name: pgvector_fp16_expression
+    type: hnsw
+    storage_type: vector
+    index_type: halfvec
+    build_params: {m: 16, ef_construction: 64}
+    sweep_param: ef_search
+    sweep_values: [10, 20, 40, 80, 160, 320]
+    filtered_iterative_scan_values: ["relaxed_order"]
+    scan_budget_param: hnsw.max_scan_tuples
+    filtered_scan_budget_values: [auto]
+
+  - name: exact_seqscan
+    type: exact
+    k_values: [10]
+    max_queries: 50
+    sweep_param: none
+    sweep_values: [0]
+
+concurrency: [1, 4]
+
+churn:
+  enabled: false
+
+sift1m:
+  enabled: false

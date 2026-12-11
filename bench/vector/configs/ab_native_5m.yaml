@@ -1,0 +1,48 @@
+# As ab_native_1m.yaml at 5M: the first 5,000,000 rows of the wiki_dpr 10M artifact (phase.sh data_wikidpr10m). Floats
+# 15 GB, under the box's 62 GB budget, so B takes the in-memory path. phase.sh ab_5m: A, B, A on one loaded table.
+name: ab_native_5m
+seed: 42
+k: 10
+k_values: [10]
+warmup_queries: 10
+hardness_recall_threshold: 1.0
+min_throughput_seconds: 5.0
+
+postgres:
+  shared_buffers: 16GB
+  maintenance_work_mem: 8GB
+  min_wal_size: 2GB
+  max_wal_size: 16GB
+
+dataset:
+  kind: real
+  artifact: wikidpr_768d_10m.npz
+  n: 5000000
+  dim: 768
+  n_centers: 1000
+  kmeans_sample: 100000
+  kmeans_iters: 15
+  n_queries: 500
+
+metric: l2
+
+filters:
+  run: []
+
+systems:
+  - name: pg_pinecone_native
+    type: pg_pinecone_native
+    k_values: [10]
+    record_scan_stats: true
+    build_params: {seed: 42}
+    sweep_param: rescore_multiplier
+    sweep_values: [0, 3, 10]
+    scan_fraction_values: [0.0, 0.0076, 0.0116, 0.0156, 0.0246, 0.0366, 0.0496, 0.0746, 0.0996]
+
+concurrency: [1, 4]
+
+churn:
+  enabled: false
+
+sift1m:
+  enabled: false
