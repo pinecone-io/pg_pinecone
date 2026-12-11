@@ -5,7 +5,7 @@
 built from source, pg17, x86-64-v3: **A** = `main` `512f31f`, **B** = the build-memory stack (pinecone-io/pg_pinecone #67 to
 #74) at `eb550ba`, **C** = B plus its calibration fix `e520bd4`, **D** = #74 at `85489f3` (sampling as `ANALYZE` does, rows
 counted from the sample, after review). C and D change only the bounded path, so the in-memory numbers of B are theirs. D ran
-on 2026-12-11 on a second box of the same type, PostgreSQL 17.12 with pgvector 1.0.0 (PGDG no longer has 0.8.7): one
+on 2026-12-11 on a second box of the same type, PostgreSQL 17.12 with pgvector 1.0.0 (it was provisioned from an older copy of `box/user-data.sh` whose pgvector build PGDG no longer carries, and 1.0.0 was installed by hand): one
 in-memory build, the bounded build, and another in-memory build, on one loaded table. `configs/local_10m_0.15.yaml` (`local_10m.yaml` plus an FP16 hnsw expression arm, `pinecone.mode_l_threshold` at its
 0.01 default) ran on B; `configs/ab_native_10m.yaml` built A, B and the bounded builds on one loaded table. The 0.15.0 release
 builds the same library if no other extension change lands before it. Box facts: `box/settings-2026-12-10-w10m.json`,
