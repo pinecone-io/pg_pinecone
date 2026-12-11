@@ -861,7 +861,7 @@ unsafe fn write_page(index: pg_sys::Relation, body: &[u8]) {
         );
         pg_sys::PageInit(page, pg_sys::BLCKSZ as usize, 0);
 
-        let dest = pg_sys::PageGetContents(page) as *mut u8;
+        let dest = pg_sys::PageGetContents(page).cast::<u8>();
         std::ptr::copy_nonoverlapping(body.as_ptr(), dest, body.len());
         let header = page as *mut pg_sys::PageHeaderData;
         (*header).pd_lower += body.len() as u16;
@@ -908,7 +908,7 @@ pub(crate) unsafe fn test_overwrite_directory_entry(
         pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-        let contents = pg_sys::PageGetContents(page) as *mut u8;
+        let contents = pg_sys::PageGetContents(page).cast::<u8>();
         for (i, &f) in centroid.iter().enumerate() {
             std::ptr::copy_nonoverlapping(
                 f.to_le_bytes().as_ptr(),
