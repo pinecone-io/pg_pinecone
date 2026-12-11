@@ -406,31 +406,61 @@ pub(crate) fn exact_neighbours_of(
     workers: usize,
     interrupt: &dyn Fn(),
 ) -> Vec<Vec<u32>> {
-    let scan = |rows: std::ops::Range<usize>| -> Vec<Nearest> {
-        let mut local = vec![Nearest::default(); queries.len()];
-        for row in rows {
-            let v = vectors[row];
-            for (nearest, query) in local.iter_mut().zip(queries) {
-                if query.leave_out != Some(row as u32) {
-                    nearest.offer(exact_distance(metric, query.vector, v), row as u32);
+    let mut pass = ExactPass::new(metric, queries, workers);
+    for batch in vectors.chunks(TRUTH_ROUND_ROWS) {
+        pass.feed(batch);
+        interrupt();
+    }
+    pass.finish()
+}
+
+/// [`exact_neighbours_of`] over rows fed in batches, numbered in the order fed, so a build can stream
+/// them instead of holding them all. Any batching gives the same answer: [`Nearest`] keeps the top
+/// rows by a total order.
+pub(crate) struct ExactPass<'a> {
+    metric: Metric,
+    queries: &'a [Query<'a>],
+    workers: usize,
+    total: Vec<Nearest>,
+    next_row: u32,
+}
+
+impl<'a> ExactPass<'a> {
+    pub(crate) fn new(metric: Metric, queries: &'a [Query<'a>], workers: usize) -> Self {
+        Self {
+            metric,
+            queries,
+            workers,
+            total: vec![Nearest::default(); queries.len()],
+            next_row: 0,
+        }
+    }
+
+    pub(crate) fn feed(&mut self, batch: &[&[f32]]) {
+        let (metric, queries, first) = (self.metric, self.queries, self.next_row as usize);
+        let scan = |rows: std::ops::Range<usize>| -> Vec<Nearest> {
+            let mut local = vec![Nearest::default(); queries.len()];
+            for i in rows {
+                let (v, row) = (batch[i], (first + i) as u32);
+                for (nearest, query) in local.iter_mut().zip(queries) {
+                    if query.leave_out != Some(row) {
+                        nearest.offer(exact_distance(metric, query.vector, v), row);
+                    }
                 }
             }
-        }
-        local
-    };
-    let mut total = vec![Nearest::default(); queries.len()];
-    for start in (0..vectors.len()).step_by(TRUTH_ROUND_ROWS) {
-        let end = (start + TRUTH_ROUND_ROWS).min(vectors.len());
-        let parts: Vec<Vec<Nearest>> = if workers <= 1 {
-            vec![scan(start..end)]
+            local
+        };
+        let len = batch.len();
+        let parts: Vec<Vec<Nearest>> = if self.workers <= 1 {
+            vec![scan(0..len)]
         } else {
-            let share = (end - start).div_ceil(workers).max(1);
+            let share = len.div_ceil(self.workers).max(1);
             thread::scope(|scope| {
-                let handles: Vec<_> = (start..end)
+                let handles: Vec<_> = (0..len)
                     .step_by(share)
                     .map(|from| {
                         let scan = &scan;
-                        scope.spawn(move || scan(from..(from + share).min(end)))
+                        scope.spawn(move || scan(from..(from + share).min(len)))
                     })
                     .collect();
                 handles
@@ -440,13 +470,16 @@ pub(crate) fn exact_neighbours_of(
             })
         };
         for part in &parts {
-            for (all, one) in total.iter_mut().zip(part) {
+            for (all, one) in self.total.iter_mut().zip(part) {
                 all.merge(one);
             }
         }
-        interrupt();
+        self.next_row += len as u32;
     }
-    total.iter().map(Nearest::neighbours).collect()
+
+    pub(crate) fn finish(self) -> Vec<Vec<u32>> {
+        self.total.iter().map(Nearest::neighbours).collect()
+    }
 }
 
 /// What a scan reads, regrouped by list: the build's per-row arrays in list order, and the rotated
@@ -1284,6 +1317,32 @@ mod tests {
                     let got = exact_neighbours(&refs, metric, &sample, workers, &|| {});
                     assert_eq!(got, want, "{metric:?}, {rows} rows, {workers} workers");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_pass_fed_in_uneven_batches_equals_the_one_shot_pass() {
+        let mut rng = tk::Rng::new(11);
+        let vectors: Vec<Vec<f32>> = (0..900)
+            .map(|_| (0..6).map(|_| rng.below(4) as f32).collect())
+            .collect();
+        let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
+        let queries = sample_queries(&refs, &sample_rows(refs.len(), 40, 5));
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            let want = exact_neighbours_of(&refs, metric, &queries, 1, &|| {});
+            for workers in [0, 1, 3] {
+                let mut pass = ExactPass::new(metric, &queries, workers);
+                let mut at = 0;
+                for size in [1, 7, 0, 300, 2].into_iter().chain(std::iter::repeat(97)) {
+                    let end = (at + size).min(refs.len());
+                    pass.feed(&refs[at..end]);
+                    at = end;
+                    if at == refs.len() {
+                        break;
+                    }
+                }
+                assert_eq!(pass.finish(), want, "{metric:?}, {workers} workers");
             }
         }
     }
