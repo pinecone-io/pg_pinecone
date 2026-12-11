@@ -968,15 +968,21 @@ unsafe fn ambuild_bounded(
             KMEANS_SAMPLE_ROWS,
         )
     };
-    let (drawn, queries_source) = draw_calibration_queries(
-        heap,
-        shape,
-        seed,
-        estimated_rows.max(sampled.tids.len()),
-        rebuild,
-    );
-    // The calibration queries come from blocks of their own: drawn from the k-means sample, they and
-    // their block neighbours are training rows, the centroids fit them, and calibration then picks
+    // Read only for a table the estimate says will be clustered, as the in-memory path reads it only
+    // past `small_n_threshold`.
+    let (drawn, queries_source) = if estimated_rows >= opts.small_n_threshold as usize {
+        draw_calibration_queries(
+            heap,
+            shape,
+            seed,
+            estimated_rows.max(sampled.tids.len()),
+            rebuild,
+        )
+    } else {
+        (None, QueriesSource::Rows)
+    };
+    // The calibration queries come from blocks k-means did not read where it can: drawn from the k-means sample, they
+    // and their block neighbours are training rows, the centroids fit them, and calibration then picks
     // far fewer lists than unseen queries need (wiki_dpr 10M: 8 against 68, recall 0.888).
     let query_rows = calibrate::sample_size(estimated_rows);
     let for_queries = match &drawn {
@@ -989,10 +995,12 @@ unsafe fn ambuild_bounded(
                 estimated_rows,
                 dim,
                 seed ^ domain::CALIBRATION,
-                2 * query_rows,
+                4 * query_rows,
             )
         }),
     };
+    let training_blocks: std::collections::HashSet<u64> =
+        sampled.tids.iter().map(|tid| tid >> 16).collect();
     phases.end("sample");
 
     let parallelism = crate::local::options::build_parallelism();
@@ -1024,10 +1032,20 @@ unsafe fn ambuild_bounded(
     let (query_vectors, query_tids): (Vec<Vec<f32>>, Vec<Option<u64>>) =
         match (&drawn, &for_queries) {
             (Some(drawn), _) => (drawn.vectors.clone(), vec![None; drawn.vectors.len()]),
-            (None, Some(rows)) => bottom_k(&rows.tids, seed, domain::CALIBRATION, query_rows)
-                .into_iter()
-                .map(|at| (rows.vectors.row(at).to_vec(), Some(rows.tids[at])))
-                .unzip(),
+            (None, Some(rows)) => {
+                // Rows of blocks k-means read rank after every other: a small table has few others.
+                let mut chosen = BottomK::new(query_rows);
+                for (at, &tid) in rows.tids.iter().enumerate() {
+                    let trained = u64::from(training_blocks.contains(&(tid >> 16))) << 63;
+                    let key = (sample::key(seed, domain::CALIBRATION, tid) >> 1) | trained;
+                    chosen.offer(key, tid, || at);
+                }
+                chosen
+                    .into_sorted()
+                    .into_iter()
+                    .map(|(_, at)| (rows.vectors.row(at).to_vec(), Some(rows.tids[at])))
+                    .unzip()
+            }
             (None, None) => (Vec::new(), Vec::new()),
         };
     drop(for_queries);
