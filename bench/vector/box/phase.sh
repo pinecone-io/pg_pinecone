@@ -183,11 +183,14 @@ phase() {
             ;;
         ab_10m_bounded)
             # B under a 48G cgroup v2 scope: budget 24 GB, below the 31 GB of floats, so the build takes the bounded path.
+            # The cap is lifted before the queries, so they run from the same cache as the in-memory builds'.
             ab_use B
-            sudo systemd-run --scope --quiet -p MemoryMax=48G --uid="$(id -u)" --gid="$(id -g)" \
+            sudo systemctl reset-failed ab-bounded.scope 2> /dev/null || true
+            sudo systemd-run --scope --unit=ab-bounded --quiet -p MemoryMax=48G --uid="$(id -u)" --gid="$(id -g)" \
                 env HOME="$HOME" PATH="$PATH" BENCH_RESULTS_DIR="$BENCH_RESULTS_DIR" PG_PINECONE_BENCH_PG="$PG_PINECONE_BENCH_PG" \
                 PG_PINECONE_BENCH_DATA="$PG_PINECONE_BENCH_DATA" \
-                "$PY" run.py --config configs/ab_native_10m.yaml --data-dir "$CL/pgdata-ab10m" --reuse -v --set name=ab_native_10m_B_bounded
+                "$PY" run.py --config configs/ab_native_10m.yaml --data-dir "$CL/pgdata-ab10m" --reuse -v --set name=ab_native_10m_B_bounded \
+                --set "hooks/before_measure=sudo systemctl set-property --runtime ab-bounded.scope MemoryMax=infinity"
             ;;
         ab_vector_dims)
             # The cost of one more detoasting pass over the 10M table (a two-scan build would pay it): cold (caches dropped),

@@ -24,11 +24,13 @@ recipe: `box/README.md`, "Native build-memory A/B".*
    in-memory index reads 0.967 too (4.26 ms), so the difference is calibration stopping nearer its 0.95 target, not the
    centroids; `target_recall` sets that target. Earlier versions: B's bounded build drew its calibration queries from the
    k-means sample and read 0.888 (8 lists); C drew them from blocks of their own and read 0.990 (49 lists, pool 200).
-3. **Unfiltered, native is ahead at recall 0.97 and above; FP16 halves HNSW's index and is between the two.** One session:
-   near 0.97 native 4.3 ms (0.967), FP16 hnsw 4.8 ms (0.970), FP32 hnsw 5.6 ms (0.969); near 0.985 native 6.4 ms (0.987),
-   FP16 7.8 ms (0.986), FP32 9.4 ms (0.985). Neither hnsw reaches 0.99 by `ef_search` 320; native reads 0.993 at 8.6 ms.
-4. **The 1% key moved to mode H with the 0.01 default: ten times faster than 0.11.0's mode L, below 0.95 recall.** Native
-   0.943 at 66 ms (0.11.0, mode L: 1.000 at 669 ms). The exact sequential scan is 385 ms; FP32 hnsw 0.855 at 479 ms, p99 3.1 s;
+3. **Unfiltered, hnsw is level or slightly ahead near 0.97; native is ahead from about 0.985 and alone reaches 0.99.**
+   FP16 halves HNSW's index. Four sessions near 0.97: native 4.4 ms / 895 QPS, FP16 hnsw 4.4 ms / 961, FP32 hnsw 4.3 ms / 993. One session near 0.985:
+   native 6.4 ms (0.987), FP16 7.8 ms (0.986), FP32 9.4 ms (0.985). Neither hnsw reaches 0.99 by `ef_search` 320; native
+   reads 0.993 at 8.6 ms.
+4. **The 1% key moved to mode H with the 0.01 default: ten times faster than 0.11.0's mode L.** Native 0.943 at 66 ms
+   (0.11.0, mode L: 1.000 at 669 ms), at one untuned point (pool 1,000, no `scan_fraction` sweep): whether mode H reaches
+   0.95 here is not measured. The exact sequential scan is 385 ms; FP32 hnsw 0.855 at 479 ms, p99 3.1 s;
    FP16 0.848 at 356 ms, p99 2.4 s.
 5. **The 10% key is unchanged: native 1.000 at 76 ms**, against hnsw's best 0.904 at 26 ms (p95 166 ms) and FP16's 0.905 at
    19 ms (p95 131 ms).
