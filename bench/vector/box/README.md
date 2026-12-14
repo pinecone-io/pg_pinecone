@@ -140,6 +140,24 @@ build time, index size, the phase line in `build_notices`, recall@10 at the cali
 p50/p99 at recall 0.95/0.99 and `pinecone.index_calibration`; and `/data/state/ab-vector-dims.txt`. Then
 `BOX_LABEL=<date>-ab $P settings`, copy `/data/{raw,logs,state}` off and check them, and tear down as below.
 
+## Internal issue 157: the 1 % key, bounded builds, and the 0.15.0 release at 10M
+
+On the 0.15.0 release tarball (pg17), no Pinecone, no key file. `configs/native_1pct_10m.yaml` sweeps the 1 % key's pool
+against `scan_fraction` in mode H, with a mode-L point and the exact scan. `configs/native_bounded_10m.yaml` sweeps one
+`scan_fraction` grid on an in-memory build, a bounded build (48G cgroup, lifted before the queries) and a bounded build at
+`target_recall` 0.99. `configs/local_10m_0.15.yaml` reruns the report's run on the release.
+
+```
+curl -fsSLO https://github.com/pinecone-io/pg_pinecone/releases/download/v0.15.0/pg_pinecone-0.15.0-pg17-linux-x86_64.tar.gz
+export BOX_DATE=<date>-i157 BOX_JSON=$HOME/.pg_pinecone-bench/box-<date>-i157.json BOX_OWNER=<you> AWS_PROFILE=<profile>
+bench/vector/box/provision.sh
+TARBALL=$PWD/pg_pinecone-0.15.0-pg17-linux-x86_64.tar.gz bench/vector/box/upload.sh
+```
+
+On the box: `PG_PINECONE_VERSION=0.15.0 $B/vector/box/install-pg_pinecone.sh`, `$B/vector/box/setup-box.sh`, then
+`BOX_LABEL=<date>-i157 $S i157 $B/vector/box/run-i157.sh`. The chain powers the box off 20 minutes after it ends. Copy
+`/var/bench/{raw,logs,state}` off (`/data/raw` and the rest are symlinks into it), then tear down as below.
+
 ## Teardown
 
 ```

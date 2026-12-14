@@ -1,0 +1,50 @@
+# Internal issue 157: bounded against in-memory native builds of one wiki_dpr 10M table, on the 0.15.0
+# release, swept over the same scan_fraction grid on one box (centroid quality at equal lists probed),
+# plus a bounded build at target_recall 0.99. phase.sh i157_bounded: B1 in memory (default target), the
+# bounded builds under a 48G cgroup lifted before the queries, B2 in memory again.
+name: native_bounded_10m
+seed: 42
+k: 10
+k_values: [10]
+warmup_queries: 10
+hardness_recall_threshold: 1.0
+min_throughput_seconds: 5.0
+
+postgres:
+  shared_buffers: 16GB
+  maintenance_work_mem: 8GB
+  min_wal_size: 2GB
+  max_wal_size: 16GB
+
+dataset:
+  kind: real
+  artifact: wikidpr_768d_10m.npz
+  n: 10000000
+  dim: 768
+  n_centers: 1000
+  kmeans_sample: 100000
+  kmeans_iters: 15
+  n_queries: 500
+
+metric: l2
+
+filters:
+  run: []
+
+systems:
+  - name: pg_pinecone_native
+    type: pg_pinecone_native
+    k_values: [10]
+    record_scan_stats: true
+    build_params: {seed: 42}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    scan_fraction_values: [0.0, 0.0076, 0.0116, 0.0156, 0.0246, 0.0366, 0.0496, 0.0746, 0.0996]
+
+concurrency: [1]
+
+churn:
+  enabled: false
+
+sift1m:
+  enabled: false
