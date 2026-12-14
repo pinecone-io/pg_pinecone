@@ -774,9 +774,7 @@ pub(crate) fn calibrate(
             leave_out: Some(row),
         })
         .collect();
-    Some(calibrate_queries(
-        built, vectors, settings, &queries, interrupt,
-    ))
+    calibrate_queries(built, vectors, settings, &queries, interrupt)
 }
 
 /// [`calibrate`] against the user's own `queries` instead of table rows (`calibration_queries`): vectors
@@ -793,9 +791,7 @@ pub(crate) fn calibrate_on(
         return None;
     }
     let queries = external_queries(queries);
-    Some(calibrate_queries(
-        built, vectors, settings, &queries, interrupt,
-    ))
+    calibrate_queries(built, vectors, settings, &queries, interrupt)
 }
 
 /// The user's own queries: no table row behind them, so nothing is left out of any search.
@@ -815,21 +811,24 @@ fn calibrate_queries(
     settings: &Settings,
     queries: &[Query],
     interrupt: &dyn Fn(),
-) -> Outcome {
+) -> Option<Outcome> {
     let neighbours =
         exact_neighbours_of(vectors, built.metric, queries, settings.workers, interrupt);
     calibrate_with(built, settings, queries, neighbours, interrupt)
 }
 
 /// The search for the cheapest pair, given each query's exact neighbours (`truth`, as
-/// [`exact_neighbours_of`] or [`ExactPass`] finds them).
+/// [`exact_neighbours_of`] or [`ExactPass`] finds them). `None` without centroids or queries.
 pub(crate) fn calibrate_with(
     built: &Built,
     settings: &Settings,
     queries: &[Query],
     neighbours: Vec<Vec<u32>>,
     interrupt: &dyn Fn(),
-) -> Outcome {
+) -> Option<Outcome> {
+    if built.centroids.is_empty() || queries.is_empty() {
+        return None;
+    }
     let rows = built.rnorm.len();
     let engine = Engine::new(built);
     let scans: Vec<QueryScan> = queries
@@ -872,7 +871,7 @@ pub(crate) fn calibrate_with(
         chosen.stats = refined.stats;
         refine_probes = refined.evaluations;
     }
-    Outcome {
+    Some(Outcome {
         nprobe: chosen.nprobe,
         pool: chosen.pool,
         recall: chosen.stats.mean(),
@@ -880,7 +879,7 @@ pub(crate) fn calibrate_with(
         reached: chosen.reached,
         levels_scanned: chosen.levels_scanned,
         refine_probes,
-    }
+    })
 }
 
 #[cfg(test)]

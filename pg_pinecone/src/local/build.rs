@@ -292,6 +292,8 @@ unsafe extern "C-unwind" fn collect_build_callback(
             fnull,
         });
         if let Some(stream) = state.stream.as_deref_mut() {
+            // Here, not after the scan: the row numbers below are u32.
+            check_row_limit(state.rows.len());
             let row = (state.rows.len() - 1) as u32;
             if let Some(&query) = stream.query_at.get(&tid_key(*tid)) {
                 stream.pass.leave_out(query, row);
@@ -1001,6 +1003,17 @@ fn bottom_k(tids: &[u64], seed: u64, domain: u64, k: usize) -> Vec<usize> {
     chosen.into_sorted().into_iter().map(|(_, at)| at).collect()
 }
 
+/// Rows k-means trains on in a bounded build: up to `kmeans::MAX_SAMPLE_SIZE`, holding at most half
+/// the budget (the codes and the calibration queries need the rest), and never fewer than
+/// `MIN_BOUNDED_SAMPLE`.
+fn kmeans_sample_rows(budget: Option<u64>, dim: usize) -> usize {
+    budget.map_or(kmeans::MAX_SAMPLE_SIZE, |b| {
+        ((b / 2 / (dim as u64 * 4)) as usize).clamp(MIN_BOUNDED_SAMPLE, kmeans::MAX_SAMPLE_SIZE)
+    })
+}
+
+const MIN_BOUNDED_SAMPLE: usize = 10_000;
+
 /// The build for a table whose vectors exceed the memory budget: k-means trains on a block sample,
 /// and one scan encodes every row and finds the calibration queries' exact neighbours, keeping
 /// only the codes. The samples differ from an in-memory build's, so its pages do too. `None` when the
@@ -1024,7 +1037,7 @@ unsafe fn ambuild_bounded(
             dim,
             seed,
             domain::SAMPLE_KMEANS,
-            kmeans::MAX_SAMPLE_SIZE,
+            kmeans_sample_rows(budget, dim),
         )
     };
     // The sample counts the table better than the planner can before ANALYZE: if the vectors fit after
@@ -1039,13 +1052,9 @@ unsafe fn ambuild_bounded(
          trains on a sample and encodes the rows in one pass",
         vector_bytes as f64 / 1e9
     );
-    // Read only for a table the sample says will be clustered, as the in-memory path reads it only
-    // past `small_n_threshold`.
-    let (drawn, queries_source) = if rows >= opts.small_n_threshold as usize {
-        draw_calibration_queries(heap, shape, seed, rows, rebuild)
-    } else {
-        (None, QueriesSource::Rows)
-    };
+    // Drawn whatever the sample estimates: the scan's count decides flat or clustered, and a flat
+    // index says the table went unused.
+    let (drawn, queries_source) = draw_calibration_queries(heap, shape, seed, rows, rebuild);
     // The calibration queries come from blocks k-means did not read where it can: drawn from the k-means
     // sample, they and their block neighbours are training rows, the centroids fit them, and calibration
     // then picks far fewer lists than unseen queries need (wiki_dpr 10M: 8 against 68, recall 0.888).
@@ -1079,7 +1088,7 @@ unsafe fn ambuild_bounded(
         &sampled.tids,
         seed,
         domain::SAMPLE_KMEANS,
-        kmeans::MAX_SAMPLE_SIZE,
+        kmeans_sample_rows(budget, dim),
     )
     .into_iter()
     .map(|at| sampled.vectors.row(at))
@@ -1191,8 +1200,10 @@ unsafe fn ambuild_bounded(
         parallelism,
         drawn.as_ref(),
         |built, settings, interrupt| {
-            (total >= calibrate::MIN_ROWS && !queries.is_empty())
-                .then(|| calibrate::calibrate_with(built, settings, &queries, truth, interrupt))
+            if total < calibrate::MIN_ROWS {
+                return None;
+            }
+            calibrate::calibrate_with(built, settings, &queries, truth, interrupt)
         },
     );
     phases.end("calibrate");
