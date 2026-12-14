@@ -17,6 +17,7 @@ use super::{
     metric::{Metric, exact_distance},
     rng::{SplitMix64, domain},
     rotation::Rotation,
+    rows::Rows,
     scan::Scorer,
 };
 
@@ -92,7 +93,6 @@ pub(crate) struct Built<'a> {
     pub(crate) metric: Metric,
     pub(crate) seed: u64,
     pub(crate) kernel: Kernel,
-    pub(crate) vectors: &'a [&'a [f32]],
     pub(crate) centroids: &'a [Vec<f32>],
     pub(crate) lists: &'a [Vec<u32>],
     /// `code_bytes` per row, little-endian words, in row order.
@@ -387,6 +387,7 @@ pub(crate) struct Query<'a> {
     pub(crate) leave_out: Option<u32>,
 }
 
+#[cfg(test)]
 pub(crate) fn sample_queries<'a>(vectors: &[&'a [f32]], sample: &[u32]) -> Vec<Query<'a>> {
     sample
         .iter()
@@ -400,37 +401,75 @@ pub(crate) fn sample_queries<'a>(vectors: &[&'a [f32]], sample: &[u32]) -> Vec<Q
 /// Per query: every row but its `leave_out` within its tenth-smallest distance (ties included),
 /// ascending.
 pub(crate) fn exact_neighbours_of(
-    vectors: &[&[f32]],
+    vectors: &dyn Rows,
     metric: Metric,
     queries: &[Query],
     workers: usize,
     interrupt: &dyn Fn(),
 ) -> Vec<Vec<u32>> {
-    let scan = |rows: std::ops::Range<usize>| -> Vec<Nearest> {
-        let mut local = vec![Nearest::default(); queries.len()];
-        for row in rows {
-            let v = vectors[row];
-            for (nearest, query) in local.iter_mut().zip(queries) {
-                if query.leave_out != Some(row as u32) {
-                    nearest.offer(exact_distance(metric, query.vector, v), row as u32);
+    let mut pass = ExactPass::new(metric, queries.to_vec(), workers);
+    vectors.for_each_batch(TRUTH_ROUND_ROWS, &mut |batch| {
+        pass.feed(batch);
+        interrupt();
+    });
+    pass.finish().1
+}
+
+/// [`exact_neighbours_of`] over rows fed in batches, numbered in the order fed, so a build can stream
+/// them instead of holding them all. Any batching gives the same answer: [`Nearest`] keeps the top
+/// rows by a total order.
+pub(crate) struct ExactPass<'a> {
+    metric: Metric,
+    queries: Vec<Query<'a>>,
+    workers: usize,
+    total: Vec<Nearest>,
+    next_row: u32,
+}
+
+impl<'a> ExactPass<'a> {
+    pub(crate) fn new(metric: Metric, queries: Vec<Query<'a>>, workers: usize) -> Self {
+        let total = vec![Nearest::default(); queries.len()];
+        Self {
+            metric,
+            queries,
+            workers,
+            total,
+            next_row: 0,
+        }
+    }
+
+    /// Leaves `row` out of `query`'s search: a streaming build learns a sampled query's row number
+    /// only when the scan reaches it. Call before the batch holding `row` is fed.
+    pub(crate) fn leave_out(&mut self, query: usize, row: u32) {
+        self.queries[query].leave_out = Some(row);
+    }
+
+    pub(crate) fn feed(&mut self, batch: &[&[f32]]) {
+        let (metric, queries, first) =
+            (self.metric, self.queries.as_slice(), self.next_row as usize);
+        let scan = |rows: std::ops::Range<usize>| -> Vec<Nearest> {
+            let mut local = vec![Nearest::default(); queries.len()];
+            for i in rows {
+                let (v, row) = (batch[i], (first + i) as u32);
+                for (nearest, query) in local.iter_mut().zip(queries) {
+                    if query.leave_out != Some(row) {
+                        nearest.offer(exact_distance(metric, query.vector, v), row);
+                    }
                 }
             }
-        }
-        local
-    };
-    let mut total = vec![Nearest::default(); queries.len()];
-    for start in (0..vectors.len()).step_by(TRUTH_ROUND_ROWS) {
-        let end = (start + TRUTH_ROUND_ROWS).min(vectors.len());
-        let parts: Vec<Vec<Nearest>> = if workers <= 1 {
-            vec![scan(start..end)]
+            local
+        };
+        let len = batch.len();
+        let parts: Vec<Vec<Nearest>> = if self.workers <= 1 {
+            vec![scan(0..len)]
         } else {
-            let share = (end - start).div_ceil(workers).max(1);
+            let share = len.div_ceil(self.workers).max(1);
             thread::scope(|scope| {
-                let handles: Vec<_> = (start..end)
+                let handles: Vec<_> = (0..len)
                     .step_by(share)
                     .map(|from| {
                         let scan = &scan;
-                        scope.spawn(move || scan(from..(from + share).min(end)))
+                        scope.spawn(move || scan(from..(from + share).min(len)))
                     })
                     .collect();
                 handles
@@ -440,13 +479,18 @@ pub(crate) fn exact_neighbours_of(
             })
         };
         for part in &parts {
-            for (all, one) in total.iter_mut().zip(part) {
+            for (all, one) in self.total.iter_mut().zip(part) {
                 all.merge(one);
             }
         }
-        interrupt();
+        self.next_row += len as u32;
     }
-    total.iter().map(Nearest::neighbours).collect()
+
+    /// The queries, with the rows left out, and each one's neighbours.
+    pub(crate) fn finish(self) -> (Vec<Query<'a>>, Vec<Vec<u32>>) {
+        let neighbours = self.total.iter().map(Nearest::neighbours).collect();
+        (self.queries, neighbours)
+    }
 }
 
 /// What a scan reads, regrouped by list: the build's per-row arrays in list order, and the rotated
@@ -466,7 +510,7 @@ struct Engine<'a> {
 
 impl<'a> Engine<'a> {
     fn new(built: &'a Built<'a>) -> Engine<'a> {
-        let rotation = Rotation::new(built.seed, built.vectors[0].len());
+        let rotation = Rotation::new(built.seed, built.centroids[0].len());
         let words_per_code = rotation.padded() / 64;
         let total: usize = built.lists.iter().map(Vec::len).sum();
         let mut engine = Engine {
@@ -705,16 +749,32 @@ impl Sweep<'_> {
 /// `None` below [`MIN_ROWS`]. `interrupt` runs between phases on the calling thread.
 pub(crate) fn calibrate(
     built: &Built,
+    vectors: &dyn Rows,
     settings: &Settings,
     interrupt: &dyn Fn(),
 ) -> Option<Outcome> {
-    let rows = built.vectors.len();
+    let rows = vectors.len();
     if rows < MIN_ROWS || built.centroids.is_empty() {
         return None;
     }
     let sample = sample_rows(rows, sample_size(rows), built.seed);
-    let queries = sample_queries(built.vectors, &sample);
-    Some(calibrate_queries(built, settings, &queries, interrupt))
+    let sampled: Vec<Vec<f32>> = sample
+        .iter()
+        .map(|&row| {
+            let mut v = Vec::new();
+            vectors.read(row as usize, &mut v);
+            v
+        })
+        .collect();
+    let queries: Vec<Query> = sample
+        .iter()
+        .zip(&sampled)
+        .map(|(&row, vector)| Query {
+            vector,
+            leave_out: Some(row),
+        })
+        .collect();
+    calibrate_queries(built, vectors, settings, &queries, interrupt)
 }
 
 /// [`calibrate`] against the user's own `queries` instead of table rows (`calibration_queries`): vectors
@@ -722,15 +782,16 @@ pub(crate) fn calibrate(
 /// ten of the whole table. `None` below [`MIN_ROWS`] or without queries.
 pub(crate) fn calibrate_on(
     built: &Built,
+    vectors: &dyn Rows,
     settings: &Settings,
     queries: &[&[f32]],
     interrupt: &dyn Fn(),
 ) -> Option<Outcome> {
-    if built.vectors.len() < MIN_ROWS || built.centroids.is_empty() || queries.is_empty() {
+    if vectors.len() < MIN_ROWS || built.centroids.is_empty() || queries.is_empty() {
         return None;
     }
     let queries = external_queries(queries);
-    Some(calibrate_queries(built, settings, &queries, interrupt))
+    calibrate_queries(built, vectors, settings, &queries, interrupt)
 }
 
 /// The user's own queries: no table row behind them, so nothing is left out of any search.
@@ -746,18 +807,29 @@ pub(crate) fn external_queries<'a>(vectors: &[&'a [f32]]) -> Vec<Query<'a>> {
 
 fn calibrate_queries(
     built: &Built,
+    vectors: &dyn Rows,
     settings: &Settings,
     queries: &[Query],
     interrupt: &dyn Fn(),
-) -> Outcome {
-    let rows = built.vectors.len();
-    let neighbours = exact_neighbours_of(
-        built.vectors,
-        built.metric,
-        queries,
-        settings.workers,
-        interrupt,
-    );
+) -> Option<Outcome> {
+    let neighbours =
+        exact_neighbours_of(vectors, built.metric, queries, settings.workers, interrupt);
+    calibrate_with(built, settings, queries, neighbours, interrupt)
+}
+
+/// The search for the cheapest pair, given each query's exact neighbours (`truth`, as
+/// [`exact_neighbours_of`] or [`ExactPass`] finds them). `None` without centroids or queries.
+pub(crate) fn calibrate_with(
+    built: &Built,
+    settings: &Settings,
+    queries: &[Query],
+    neighbours: Vec<Vec<u32>>,
+    interrupt: &dyn Fn(),
+) -> Option<Outcome> {
+    if built.centroids.is_empty() || queries.is_empty() {
+        return None;
+    }
+    let rows = built.rnorm.len();
     let engine = Engine::new(built);
     let scans: Vec<QueryScan> = queries
         .iter()
@@ -799,7 +871,7 @@ fn calibrate_queries(
         chosen.stats = refined.stats;
         refine_probes = refined.evaluations;
     }
-    Outcome {
+    Some(Outcome {
         nprobe: chosen.nprobe,
         pool: chosen.pool,
         recall: chosen.stats.mean(),
@@ -807,7 +879,7 @@ fn calibrate_queries(
         reached: chosen.reached,
         levels_scanned: chosen.levels_scanned,
         refine_probes,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1161,7 +1233,6 @@ mod tests {
             metric: f.metric,
             seed: f.seed,
             kernel: Kernel::detect(),
-            vectors: &refs,
             centroids: &f.centroids,
             lists: &f.lists,
             codes: &f.codes,
@@ -1171,6 +1242,7 @@ mod tests {
         };
         calibrate(
             &built,
+            &refs,
             &Settings {
                 target,
                 pinned_pool,
@@ -1289,6 +1361,71 @@ mod tests {
     }
 
     #[test]
+    fn exact_pass_fed_in_uneven_batches_equals_the_one_shot_pass() {
+        let mut rng = tk::Rng::new(11);
+        let vectors: Vec<Vec<f32>> = (0..900)
+            .map(|_| (0..6).map(|_| rng.below(4) as f32).collect())
+            .collect();
+        let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
+        let queries = sample_queries(&refs, &sample_rows(refs.len(), 40, 5));
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            let want = exact_neighbours_of(&refs, metric, &queries, 1, &|| {});
+            for workers in [0, 1, 3] {
+                let mut pass = ExactPass::new(metric, queries.clone(), workers);
+                let mut at = 0;
+                for size in [1, 7, 0, 300, 2].into_iter().chain(std::iter::repeat(97)) {
+                    let end = (at + size).min(refs.len());
+                    pass.feed(&refs[at..end]);
+                    at = end;
+                    if at == refs.len() {
+                        break;
+                    }
+                }
+                assert_eq!(pass.finish().1, want, "{metric:?}, {workers} workers");
+            }
+        }
+    }
+
+    #[test]
+    fn leaving_rows_out_as_the_stream_reaches_them_equals_leaving_them_out_up_front() {
+        let mut rng = tk::Rng::new(13);
+        let vectors: Vec<Vec<f32>> = (0..700)
+            .map(|_| (0..5).map(|_| rng.below(3) as f32).collect())
+            .collect();
+        let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
+        let sample = sample_rows(refs.len(), 30, 9);
+        let want = exact_neighbours_of(
+            &refs,
+            Metric::L2,
+            &sample_queries(&refs, &sample),
+            2,
+            &|| {},
+        );
+        let unknown: Vec<Query> = sample
+            .iter()
+            .map(|&row| Query {
+                vector: refs[row as usize],
+                leave_out: None,
+            })
+            .collect();
+        let mut pass = ExactPass::new(Metric::L2, unknown, 2);
+        for (at, batch) in refs.chunks(64).enumerate() {
+            let rows = (at * 64) as u32..(at * 64 + batch.len()) as u32;
+            for (query, &row) in sample.iter().enumerate() {
+                if rows.contains(&row) {
+                    pass.leave_out(query, row);
+                }
+            }
+            pass.feed(batch);
+        }
+        let (queries, got) = pass.finish();
+        assert_eq!(got, want);
+        let left_out: Vec<Option<u32>> = queries.iter().map(|q| q.leave_out).collect();
+        let expected: Vec<Option<u32>> = sample.iter().map(|&row| Some(row)).collect();
+        assert_eq!(left_out, expected);
+    }
+
+    #[test]
     fn the_calibrated_recall_is_what_a_naive_scan_of_the_same_sample_gets_through_the_public_estimator()
      {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
@@ -1322,7 +1459,6 @@ mod tests {
             metric: f.metric,
             seed: f.seed,
             kernel: Kernel::detect(),
-            vectors: &refs,
             centroids: &f.centroids,
             lists: &f.lists,
             codes: &f.codes,
@@ -1523,7 +1659,6 @@ mod tests {
             metric: f.metric,
             seed: f.seed,
             kernel: Kernel::detect(),
-            vectors: &refs,
             centroids: &f.centroids,
             lists: &f.lists,
             codes: &f.codes,
@@ -1537,7 +1672,7 @@ mod tests {
             pinned_pool: None,
             workers: 2,
         };
-        calibrate(&built, &settings, &|| calls.set(calls.get() + 1)).expect("calibrated");
+        calibrate(&built, &refs, &settings, &|| calls.set(calls.get() + 1)).expect("calibrated");
         assert!(calls.get() >= 2, "{} calls", calls.get());
     }
 
@@ -1549,7 +1684,7 @@ mod tests {
         interrupt: &dyn Fn(),
     ) -> Vec<Vec<u32>> {
         let queries = sample_queries(vectors, sample);
-        exact_neighbours_of(vectors, metric, &queries, workers, interrupt)
+        exact_neighbours_of(&vectors.to_vec(), metric, &queries, workers, interrupt)
     }
 
     fn sample_query<'a>(refs: &[&'a [f32]], row: u32) -> Query<'a> {
@@ -1563,12 +1698,11 @@ mod tests {
         f.vectors.iter().map(Vec::as_slice).collect()
     }
 
-    fn built_of<'a>(f: &'a Fixture, refs: &'a [&'a [f32]]) -> Built<'a> {
+    fn built_of(f: &Fixture) -> Built<'_> {
         Built {
             metric: f.metric,
             seed: f.seed,
             kernel: Kernel::detect(),
-            vectors: refs,
             centroids: &f.centroids,
             lists: &f.lists,
             codes: &f.codes,
@@ -1619,7 +1753,7 @@ mod tests {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let f = mixture_fixture(32, 1200, 35, metric);
             let refs = refs_of(&f);
-            let built = built_of(&f, &refs);
+            let built = built_of(&f);
             let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
             let truth = exact_neighbours(&refs, metric, &sample, 2, &|| {});
             let engine = Engine::new(&built);
@@ -1649,7 +1783,7 @@ mod tests {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let f = mixture_fixture(32, 1200, 35, metric);
             let refs = refs_of(&f);
-            let built = built_of(&f, &refs);
+            let built = built_of(&f);
             let engine = Engine::new(&built);
             let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
             let truth = exact_neighbours(&refs, metric, &sample, 2, &|| {});
@@ -1660,7 +1794,7 @@ mod tests {
             for (&row, truth_in) in sample.iter().zip(truth) {
                 let held_out = without_row(&f, row);
                 let held_refs = refs_of(&held_out);
-                let held_built = built_of(&held_out, &held_refs);
+                let held_built = built_of(&held_out);
                 let outside = Query {
                     vector: &f.vectors[row as usize],
                     leave_out: None,
@@ -1959,10 +2093,11 @@ mod tests {
         workers: usize,
     ) -> Option<Outcome> {
         let refs = refs_of(f);
-        let built = built_of(f, &refs);
+        let built = built_of(f);
         let queries: Vec<&[f32]> = queries.iter().map(Vec::as_slice).collect();
         calibrate_on(
             &built,
+            &refs,
             &Settings {
                 target,
                 pinned_pool,

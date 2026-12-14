@@ -40,16 +40,18 @@ to switch between them.
 **Requirements:** PostgreSQL 17 or 18, superuser access, and [pgvector][pgvector] installed on the
 server.
 
-Install it one of four ways:
+Install it one of five ways:
 
-- **Prebuilt release**: download the archive for your platform and Postgres version from the
+- **Prebuilt release**: download the archive for your platform (`linux-x86_64`, `linux-arm64` or
+  `darwin-arm64`) and Postgres version from the
   [releases page](https://github.com/pinecone-io/pg_pinecone/releases) and copy its files into your
   Postgres installation, as step 1 of the [quickstart][quickstart] shows.
 - **Postgres.app** (PostgreSQL 18, Apple silicon): download `pg_pinecone-pg18-<version>.pkg` from the
   [releases page](https://github.com/pinecone-io/pg_pinecone/releases), open it, and restart the
   server.
 - **Docker**: [`pineconeteam/pg_pinecone`](https://hub.docker.com/r/pineconeteam/pg_pinecone) is the
-  [`pgvector/pgvector`](https://hub.docker.com/r/pgvector/pgvector) image with `pg_pinecone` added.
+  [`pgvector/pgvector`](https://hub.docker.com/r/pgvector/pgvector) image with `pg_pinecone` added
+  (`amd64` and `arm64`).
   `pg17`, `pg18`, and `latest` track the current release (`latest` is Postgres 18):
   `docker run -d -e POSTGRES_PASSWORD=secret pineconeteam/pg_pinecone:pg17`
   (add `-c shared_preload_libraries=pg_pinecone` for the `remote` engine).
@@ -58,6 +60,9 @@ Install it one of four ways:
 - **PGXN**: with Rust, cargo-pgrx 0.19.2, and the [PGXN client](https://pgxn.github.io/pgxnclient/),
   `pgxn install pg_pinecone` builds the [PGXN release](https://pgxn.org/dist/pg_pinecone/) for the
   `pg_config` on your `PATH`.
+- **Homebrew** (Homebrew's `postgresql@18`): `brew install pinecone-io/tap/pgpinecone` builds it from
+  source and installs `pgvector` too (add `shared_preload_libraries = 'pg_pinecone'` to
+  `postgresql.conf` for the `remote` engine).
 
 Then create the extensions and index a vector column:
 
@@ -112,8 +117,8 @@ cargo pgrx install --release                  # builds and installs into that Po
 ```
 
 `cargo pgrx install` writes the extension into the Postgres `pg_config` points at; then
-`CREATE EXTENSION vector; CREATE EXTENSION pg_pinecone;` as above. On x86_64 the build targets your
-own CPU, so it runs anywhere you build it. For running the tests, see [CONTRIBUTING.md](CONTRIBUTING.md).
+`CREATE EXTENSION vector; CREATE EXTENSION pg_pinecone;` as above. The vector kernels pick AVX-512,
+AVX2 or NEON at runtime, so no `target-cpu` flag is needed. For running the tests, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Verifying releases
 

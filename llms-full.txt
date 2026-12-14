@@ -45,16 +45,18 @@ to switch between them.
 **Requirements:** PostgreSQL 17 or 18, superuser access, and [pgvector][pgvector] installed on the
 server.
 
-Install it one of four ways:
+Install it one of five ways:
 
-- **Prebuilt release**: download the archive for your platform and Postgres version from the
+- **Prebuilt release**: download the archive for your platform (`linux-x86_64`, `linux-arm64` or
+  `darwin-arm64`) and Postgres version from the
   [releases page](https://github.com/pinecone-io/pg_pinecone/releases) and copy its files into your
   Postgres installation, as step 1 of the [quickstart][quickstart] shows.
 - **Postgres.app** (PostgreSQL 18, Apple silicon): download `pg_pinecone-pg18-<version>.pkg` from the
   [releases page](https://github.com/pinecone-io/pg_pinecone/releases), open it, and restart the
   server.
 - **Docker**: [`pineconeteam/pg_pinecone`](https://hub.docker.com/r/pineconeteam/pg_pinecone) is the
-  [`pgvector/pgvector`](https://hub.docker.com/r/pgvector/pgvector) image with `pg_pinecone` added.
+  [`pgvector/pgvector`](https://hub.docker.com/r/pgvector/pgvector) image with `pg_pinecone` added
+  (`amd64` and `arm64`).
   `pg17`, `pg18`, and `latest` track the current release (`latest` is Postgres 18):
   `docker run -d -e POSTGRES_PASSWORD=secret pineconeteam/pg_pinecone:pg17`
   (add `-c shared_preload_libraries=pg_pinecone` for the `remote` engine).
@@ -63,6 +65,9 @@ Install it one of four ways:
 - **PGXN**: with Rust, cargo-pgrx 0.19.2, and the [PGXN client](https://pgxn.github.io/pgxnclient/),
   `pgxn install pg_pinecone` builds the [PGXN release](https://pgxn.org/dist/pg_pinecone/) for the
   `pg_config` on your `PATH`.
+- **Homebrew** (Homebrew's `postgresql@18`): `brew install pinecone-io/tap/pgpinecone` builds it from
+  source and installs `pgvector` too (add `shared_preload_libraries = 'pg_pinecone'` to
+  `postgresql.conf` for the `remote` engine).
 
 Then create the extensions and index a vector column:
 
@@ -117,8 +122,8 @@ cargo pgrx install --release                  # builds and installs into that Po
 ```
 
 `cargo pgrx install` writes the extension into the Postgres `pg_config` points at; then
-`CREATE EXTENSION vector; CREATE EXTENSION pg_pinecone;` as above. On x86_64 the build targets your
-own CPU, so it runs anywhere you build it. For running the tests, see [CONTRIBUTING.md](CONTRIBUTING.md).
+`CREATE EXTENSION vector; CREATE EXTENSION pg_pinecone;` as above. The vector kernels pick AVX-512,
+AVX2 or NEON at runtime, so no `target-cpu` flag is needed. For running the tests, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Verifying releases
 
@@ -322,8 +327,8 @@ Pinecone:
   `create_index` built survives `REINDEX CONCURRENTLY` and goes with `DROP INDEX` (the update deletes the one the base
   kept); the `track()`ed table keeps its row.
 
-CI runs restart-first only, on x86_64 Linux: macOS is drilled by hand, linux-arm64 (also a release tarball)
-not at all.
+CI runs restart-first only, on Linux: x86_64 for pg17 and pg18, arm64 for pg18 (`upgrade-test-pg18-arm64`).
+macOS is drilled by hand.
 
 ## Errors
 
@@ -1115,6 +1120,8 @@ CREATE TABLE items (id bigint PRIMARY KEY, embedding vector(768) STORAGE PLAIN);
 ```
 
 `UPDATE items SET embedding = embedding` leaves the rows out of line (it keeps the TOAST pointer). A PLAIN row must fit one 8 KB page: a `vector(d)` is `4d + 8` bytes, so about 2,030 dimensions beside a `bigint` id and fewer beside other wide columns (the insert then fails with `row is too big`); the notice stays quiet from 1,998 dimensions, and 3,072-d vectors cannot be PLAIN. Below about 500 dimensions the vector is inline anyway.
+
+**Build memory.** A native `CREATE INDEX` or `REINDEX` holds every vector in the backend until its pages are written: `4 x dimensions` bytes a row, 3,072 at 768 dimensions (3.1 GB a million rows). The budget is half the memory available to Postgres (the smaller of physical memory and the cgroup v2 limit), or `maintenance_work_mem` if larger. When the table's estimated vectors exceed it (the planner's row estimate, capped by the heap and TOAST size: on a table never analyzed the planner takes a vector to be 32 bytes wide), the build samples the table as `ANALYZE` does: Postgres's block sampler picks up to 100,000 blocks and each keeps about one row. It counts the table's rows from that sample, and if the vectors fit after all it builds in memory. Otherwise it says so in a NOTICE and takes a bounded path: k-means trains on the sample, the calibration queries come from a second block sample that prefers blocks k-means did not read, and one scan encodes every row and keeps only its code (116 bytes a row at 768 dimensions). The samples differ from an in-memory build's, so the pages and calibrated defaults do too. On wiki_dpr 10M x 768-d (500 held-out queries) the bounded build calibrated to 23 lists where the in-memory build took 68, and read recall@10 0.968 at 282 QPS against 0.990 at 137 QPS; at about 23 lists the in-memory index reads 0.967 too, so the centroids are as good and the bounded calibration stops nearer its 0.95 target. Peak `RssAnon` 1.7 GB against 32.4 GB, build 625 s against 621 s. At 500,000 x 768-d (200 held-out queries, three seeds) both took 13 or 14 lists and read 0.971 to 0.980. If the estimate was low and the in-memory build passes the budget, it prints a NOTICE once and goes on. Linux only: elsewhere the build cannot read the machine's memory and always builds in memory. Memory no longer bounds the table a native build can take. For very large tables, build time is the limit: it grows faster than the table, because assignment, 80 % of a build, takes 500 s of 620 at 10M. Query speed past RAM is another limit, and neither has been measured above 10M rows. For tables far beyond that, `engine => 'remote'` is the better fit.
 
 ### Iterative scan
 

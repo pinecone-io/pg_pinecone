@@ -288,6 +288,7 @@ fn warn_if_unlogged(idx: &PgRelation, func: &str) {
     // `u8` (bindgen's char-literal constants aren't `c_char`-typed). Cast the
     // field through `u8` so the comparison compiles on every platform — the
     // constant needs no cast, and clippy correctly flags one as redundant.
+    #[allow(clippy::unnecessary_cast)] // no-op where c_char is u8
     let persistence = unsafe { (*(*idx.as_ptr()).rd_rel).relpersistence } as u8;
     if persistence == pg_sys::RELPERSISTENCE_UNLOGGED {
         warning!(

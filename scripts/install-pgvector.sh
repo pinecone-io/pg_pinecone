@@ -35,5 +35,8 @@ echo "Installing pgvector $PGVECTOR_TAG against $PG_CONFIG" >&2
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
 git clone --branch "$PGVECTOR_TAG" --depth 1 https://github.com/pgvector/pgvector.git "$tmpdir/pgvector"
-make -C "$tmpdir/pgvector" PG_CONFIG="$PG_CONFIG"
-make -C "$tmpdir/pgvector" PG_CONFIG="$PG_CONFIG" install
+# pgvector defaults to -march=native, which crashed with SIGILL on CI's Neoverse-N2 arm64 runners.
+optflags=()
+[ "$(uname -s)-$(uname -m)" = Linux-aarch64 ] && optflags=(OPTFLAGS=)
+make -C "$tmpdir/pgvector" PG_CONFIG="$PG_CONFIG" ${optflags[@]+"${optflags[@]}"}
+make -C "$tmpdir/pgvector" PG_CONFIG="$PG_CONFIG" ${optflags[@]+"${optflags[@]}"} install

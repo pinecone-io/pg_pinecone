@@ -452,6 +452,7 @@ pub(crate) fn attach_storage(tbl: PgRelation) {
 /// off the open relcache entry (same access pattern as
 /// `lifecycle`/`recover`'s own `rd_rel` reads) — no catalog round-trip.
 fn require_plain_table(tbl: &PgRelation, func: &str) {
+    #[allow(clippy::unnecessary_cast)] // c_char: i8 on x86_64, u8 on aarch64-linux
     let relkind = unsafe { (*(*tbl.as_ptr()).rd_rel).relkind } as u8;
     if relkind != b'r' {
         let display = catalog::display_name(tbl);

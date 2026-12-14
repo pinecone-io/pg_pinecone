@@ -332,7 +332,7 @@ unsafe fn sweep_page(
             pg_sys::GENERIC_XLOG_FULL_IMAGE as i32,
         );
         pg_sys::PageInit(new_page, pg_sys::BLCKSZ as usize, 0);
-        let dest = pg_sys::PageGetContents(new_page) as *mut u8;
+        let dest = pg_sys::PageGetContents(new_page).cast::<u8>();
         std::ptr::copy_nonoverlapping(body.as_ptr(), dest, body.len());
         let header = new_page as *mut pg_sys::PageHeaderData;
         (*header).pd_lower += body.len() as u16;
@@ -473,7 +473,7 @@ pub(crate) unsafe fn test_set_next_block(
         pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-        let contents = pg_sys::PageGetContents(page) as *mut u8;
+        let contents = pg_sys::PageGetContents(page).cast::<u8>();
         std::ptr::copy_nonoverlapping(next_block.to_le_bytes().as_ptr(), contents, 4);
         pg_sys::GenericXLogFinish(state);
         pg_sys::UnlockReleaseBuffer(buffer);
@@ -523,7 +523,7 @@ pub(crate) unsafe fn test_overwrite_filter_value(
                 if let Some(i) = found {
                     let state = pg_sys::GenericXLogStart(index);
                     let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-                    let contents = pg_sys::PageGetContents(page) as *mut u8;
+                    let contents = pg_sys::PageGetContents(page).cast::<u8>();
                     let at = layout.fvals_off + i * pages::FILTER_VALUE_SIZE;
                     std::ptr::copy_nonoverlapping(
                         value.to_le_bytes().as_ptr(),

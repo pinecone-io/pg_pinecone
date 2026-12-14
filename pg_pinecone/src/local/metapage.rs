@@ -1600,7 +1600,7 @@ pub(crate) unsafe fn test_corrupt_n_lists(index: pg_sys::Relation, value: u32) {
         pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-        let contents = pg_sys::PageGetContents(page) as *mut u8;
+        let contents = pg_sys::PageGetContents(page).cast::<u8>();
         std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), contents.add(offset), 4);
         pg_sys::GenericXLogFinish(state);
         pg_sys::UnlockReleaseBuffer(buffer);
@@ -1625,7 +1625,7 @@ pub(crate) unsafe fn test_write_u32(index: pg_sys::Relation, offset: usize, valu
         pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-        let contents = pg_sys::PageGetContents(page) as *mut u8;
+        let contents = pg_sys::PageGetContents(page).cast::<u8>();
         std::ptr::copy_nonoverlapping(value.to_ne_bytes().as_ptr(), contents.add(offset), 4);
         pg_sys::GenericXLogFinish(state);
         pg_sys::UnlockReleaseBuffer(buffer);

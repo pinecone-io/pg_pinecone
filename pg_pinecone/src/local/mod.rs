@@ -50,6 +50,8 @@ pub(crate) mod queries;
 pub(crate) mod rabitq;
 pub(crate) mod rng;
 pub(crate) mod rotation;
+pub(crate) mod rows;
+pub(crate) mod sample;
 pub(crate) mod scan;
 pub(crate) mod stats;
 #[cfg(any(test, feature = "pg_test"))]

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.0 — 2026-12-14
 
 - **Errors carry a real SQLSTATE and a HINT.** Every user-facing error used to be `XX000` with the fix
   appended to the message after ` — `; it now has the SQLSTATE of its class (22023 bad argument, 55000
@@ -18,6 +18,25 @@
 - **A native build logs its phases at `DEBUG1`.** With `client_min_messages = debug1`, `CREATE INDEX` and `REINDEX`
   print one line with each phase's wall time (scan, k-means, assign, calibrate, write; a flat index: scan, write)
   and, on Linux, the backend's `RssAnon` after it, to size build memory. Nothing new at the default level.
+- **A native build fits its memory budget.** When the table's estimated vectors exceed half the memory available to
+  Postgres (or `maintenance_work_mem`, if larger), the build samples the table as `ANALYZE` does (about one row from each
+  of up to 100,000 blocks), counts its rows from the sample, trains k-means on it, takes the calibration queries from
+  blocks k-means did not read, and encodes every row in one pass, keeping only the codes. The estimate is capped by the
+  heap and TOAST size, which a table never analyzed needs. wiki_dpr 10M x 768-d (AWS `r6id.4xlarge`, the bounded build
+  in a 48 GB cgroup): peak `RssAnon` 32.4 GB to 1.7 GB, build 621 s to 625 s; at its calibrated default the bounded
+  index probes 23 lists against 68 and reads recall@10 0.968 at 282 QPS against 0.990 at 137 (the in-memory index reads
+  0.967 at about 23 lists too). 500,000 x 768-d, three seeds: 13 or 14 lists and recall 0.971 to 0.980 either way. A build within
+  the budget is unchanged (same pages). The `DEBUG1` phase line names the bounded phases `sample`, `kmeans`, `scan`,
+  `calibrate`, `write`.
+- **A native build warns before it runs out of memory.** It holds every vector until its pages are written (3.1 GB a
+  million rows at 768-d); once that passes half the memory available to Postgres (physical memory, or the cgroup v2
+  limit if lower), or `maintenance_work_mem` if larger, it prints a NOTICE naming `engine => 'remote'`. Linux only. A
+  build within the budget is unchanged.
+- **A native build holds about half the memory.** It kept a detoasted copy of every vector until `CREATE INDEX`
+  ended, about 3.1 KB a row at 768 dimensions on top of the vector itself; each copy is now freed after its row.
+  300,000 x 768-d (PostgreSQL 18, Linux): `RssAnon` after the scan 1.88 GB to 0.94 GB. Same pages.
+- **The remote engine's TLS runs on AWS-LC.** `ureq` 3.6.0 moves `rustls` from `ring` to `aws-lc-rs`; nothing to
+  configure. Also `serde` 1.0.230 (lockfile).
 
 ## 0.14.0 — 2026-12-08
 
