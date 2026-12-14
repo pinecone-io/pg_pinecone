@@ -29,6 +29,7 @@
 //! (`RelationNeedsWAL`) — deferred; correctness, not throughput, is the bar here.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::{ffi::c_void, thread};
 
 use pgrx::PgMemoryContexts;
@@ -1073,8 +1074,6 @@ unsafe fn ambuild_bounded(
             )
         }),
     };
-    let training_blocks: std::collections::HashSet<u64> =
-        sampled.tids.iter().map(|tid| tid >> 16).collect();
     phases.end("sample");
 
     let parallelism = crate::local::options::build_parallelism();
@@ -1084,15 +1083,22 @@ unsafe fn ambuild_bounded(
         opts.n_lists
     };
     // By key, not block order: the first rows seed the centroids.
-    let train_on: Vec<&[f32]> = bottom_k(
+    let train_at = bottom_k(
         &sampled.tids,
         seed,
         domain::SAMPLE_KMEANS,
         kmeans_sample_rows(budget, dim),
-    )
-    .into_iter()
-    .map(|at| sampled.vectors.row(at))
-    .collect();
+    );
+    let training: Option<(HashSet<u64>, HashSet<u64>)> = drawn.is_none().then(|| {
+        (
+            train_at.iter().map(|&at| sampled.tids[at]).collect(),
+            train_at.iter().map(|&at| sampled.tids[at] >> 16).collect(),
+        )
+    });
+    let train_on: Vec<&[f32]> = train_at
+        .into_iter()
+        .map(|at| sampled.vectors.row(at))
+        .collect();
     let km = KMeans::train_sample(
         &train_on,
         dim,
@@ -1108,11 +1114,18 @@ unsafe fn ambuild_bounded(
         match (&drawn, &for_queries) {
             (Some(drawn), _) => (drawn.vectors.clone(), vec![None; drawn.vectors.len()]),
             (None, Some(sample)) => {
-                // Rows of blocks k-means read rank after every other: a small table has few others.
+                // Rows of blocks k-means read rank after every other, and its training rows last: on a
+                // small table the k-means sample reads every block.
+                let (trained_rows, trained_blocks) = training.as_ref().expect("no drawn queries");
                 let mut chosen = BottomK::new(query_rows);
                 for (at, &tid) in sample.tids.iter().enumerate() {
-                    let trained = u64::from(training_blocks.contains(&(tid >> 16))) << 63;
-                    let key = (sample::key(seed, domain::SAMPLE_CALIBRATION, tid) >> 1) | trained;
+                    let tier = if trained_rows.contains(&tid) {
+                        2
+                    } else {
+                        u64::from(trained_blocks.contains(&(tid >> 16)))
+                    };
+                    let key =
+                        (sample::key(seed, domain::SAMPLE_CALIBRATION, tid) >> 2) | (tier << 62);
                     chosen.offer(key, tid, || at);
                 }
                 chosen
