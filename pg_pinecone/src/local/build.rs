@@ -1004,9 +1004,8 @@ fn bottom_k(tids: &[u64], seed: u64, domain: u64, k: usize) -> Vec<usize> {
     chosen.into_sorted().into_iter().map(|(_, at)| at).collect()
 }
 
-/// Rows k-means trains on in a bounded build: up to `kmeans::MAX_SAMPLE_SIZE`, holding at most half
-/// the budget (the codes and the calibration queries need the rest), and never fewer than
-/// `MIN_BOUNDED_SAMPLE`.
+/// Rows k-means trains on in a bounded build: up to `kmeans::MAX_SAMPLE_SIZE`, their vectors at most
+/// half the budget, and never fewer than `MIN_BOUNDED_SAMPLE`.
 fn kmeans_sample_rows(budget: Option<u64>, dim: usize) -> usize {
     budget.map_or(kmeans::MAX_SAMPLE_SIZE, |b| {
         ((b / 2 / (dim as u64 * 4)) as usize).clamp(MIN_BOUNDED_SAMPLE, kmeans::MAX_SAMPLE_SIZE)
@@ -1629,6 +1628,20 @@ mod tests {
         assert_eq!(budget_bytes(Some(128 << 30), 64 << 20), Some(64 << 30));
         assert_eq!(budget_bytes(Some(8 << 30), 16 << 30), Some(16 << 30));
         assert_eq!(budget_bytes(None, 16 << 30), None);
+    }
+
+    #[test]
+    fn the_kmeans_sample_holds_at_most_half_the_budget() {
+        assert_eq!(kmeans_sample_rows(None, 768), kmeans::MAX_SAMPLE_SIZE);
+        assert_eq!(
+            kmeans_sample_rows(Some(64 << 30), 768),
+            kmeans::MAX_SAMPLE_SIZE
+        );
+        assert_eq!(
+            kmeans_sample_rows(Some(1 << 30), 3072),
+            (1 << 30) / 2 / (3072 * 4)
+        );
+        assert_eq!(kmeans_sample_rows(Some(64 << 20), 3072), MIN_BOUNDED_SAMPLE);
     }
 
     #[test]
