@@ -32,8 +32,8 @@ recipe: `box/README.md`, "Native build-memory A/B".*
    (0.11.0, mode L: 1.000 at 669 ms), at one untuned point (pool 1,000, no `scan_fraction` sweep): whether mode H reaches
    0.95 here is not measured. The exact sequential scan is 385 ms; FP32 hnsw 0.855 at 479 ms, p99 3.1 s;
    FP16 0.848 at 356 ms, p99 2.4 s.
-5. **The 10% key is unchanged: native 1.000 at 76 ms**, against hnsw's best 0.904 at 26 ms (p95 166 ms) and FP16's 0.905 at
-   19 ms (p95 131 ms).
+5. **The 10% key is unchanged: native 1.000 at 76 ms, p99 83 ms**, against hnsw's best 0.904 at 26 ms (p99 286 ms) and FP16's
+   0.905 at 19 ms (p99 226 ms).
 6. **Native builds in 11 minutes to 1.3 GB; FP32 hnsw takes 61 minutes to 41 GB, FP16 43 minutes to 20 GB.** Both hnsw graphs
    spilled out of `maintenance_work_mem` (8 GB).
 
@@ -81,7 +81,7 @@ Realized selectivity 1.04 % and 10.06 %. hnsw: one index per arm, `iterative_sca
 | Filter | native | FP16 hnsw | FP32 hnsw | exact (50 queries) |
 |---|---|---|---|---|
 | 1 % | 0.943 @ 66 ms, p99 71 ms (mode H, 914 rows rescored) | 0.848 @ 356 ms, p99 2.4 s | 0.855 @ 479 ms, p99 3.1 s | 1.000 @ 385 ms |
-| 10 % | 1.000 @ 76 ms, p99 83 ms (mode H, `rescore_multiplier` 4) | 0.905 @ 19 ms, p95 131 ms | 0.904 @ 26 ms, p95 166 ms | 1.000 @ 1.7 s |
+| 10 % | 1.000 @ 76 ms, p99 83 ms (mode H, `rescore_multiplier` 4) | 0.905 @ 19 ms, p99 226 ms | 0.904 @ 26 ms, p99 286 ms | 1.000 @ 1.7 s |
 
 The 1 % key (1.04 %) is above the 0.01 threshold, so 0.14.0's default sends it to mode H. At 1M that change measured 0.976 at
 worst; here the one point (pool 1,000, the ramp's lists) reads 0.943. A larger pool or `scan_fraction` was not swept.
