@@ -42,6 +42,12 @@ pub(crate) mod domain {
     /// The sample queries of the build-time calibration (`calibrate.rs`): not on-disk format, they
     /// decide which rows stand in for queries. ASCII "CALIBRAT".
     pub(crate) const CALIBRATION: u64 = 0x4341_4C49_4252_4154;
+    /// The keys and block choice of a bounded build's k-means sample (`build.rs`): a key is a draw of
+    /// its domain's stream, so sharing [`KMEANS`] would equal the draws k-means itself makes. Not
+    /// on-disk format. ASCII "SAMPLE_K".
+    pub(crate) const SAMPLE_KMEANS: u64 = 0x5341_4D50_4C45_5F4B;
+    /// The same for a bounded build's calibration queries. ASCII "SAMPLE_C".
+    pub(crate) const SAMPLE_CALIBRATION: u64 = 0x5341_4D50_4C45_5F43;
 }
 
 /// A SplitMix64 generator, seeded once and then advanced via [`next_u64`](Self::next_u64).
