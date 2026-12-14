@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.0 — 2026-12-14
 
 - **Errors carry a real SQLSTATE and a HINT.** Every user-facing error used to be `XX000` with the fix
   appended to the message after ` — `; it now has the SQLSTATE of its class (22023 bad argument, 55000
@@ -35,6 +35,8 @@
 - **A native build holds about half the memory.** It kept a detoasted copy of every vector until `CREATE INDEX`
   ended, about 3.1 KB a row at 768 dimensions on top of the vector itself; each copy is now freed after its row.
   300,000 x 768-d (PostgreSQL 18, Linux): `RssAnon` after the scan 1.88 GB to 0.94 GB. Same pages.
+- **The remote engine's TLS runs on AWS-LC.** `ureq` 3.6.0 moves `rustls` from `ring` to `aws-lc-rs`; nothing to
+  configure. Also `serde` 1.0.230 (lockfile).
 
 ## 0.14.0 — 2026-12-08
 
