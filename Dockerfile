@@ -2,6 +2,7 @@
 ARG PG_MAJOR=17
 
 FROM pgvector/pgvector:pg${PG_MAJOR} AS build
+# rustls uses aws-lc-rs since ureq 3.6.0 (#78); its cc builder needs no cmake here.
 ARG PG_MAJOR
 ARG PGRX_VERSION=0.19.2
 ENV DEBIAN_FRONTEND=noninteractive
