@@ -7,9 +7,12 @@ built from source, pg17, x86-64-v3: **A** = `main` `512f31f`, **B** = the build-
 counted from the sample, after review). C and D change only the bounded path, so the in-memory numbers of B are theirs. D ran
 on 2026-12-11 on a second box of the same type, PostgreSQL 17.12 with pgvector 1.0.0 (it was provisioned from an older copy of `box/user-data.sh` whose pgvector build PGDG no longer carries, and 1.0.0 was installed by hand): one
 in-memory build, the bounded build, and another in-memory build, on one loaded table. `configs/local_10m_0.15.yaml` (`local_10m.yaml` plus an FP16 hnsw expression arm, `pinecone.mode_l_threshold` at its
-0.01 default) ran on B; `configs/ab_native_10m.yaml` built A, B and the bounded builds on one loaded table. The 0.15.0 release
-builds the same library if no other extension change lands before it. Box facts: `box/settings-2026-12-10-w10m.json`,
-`box/settings-2026-12-11-r74.json`;
+0.01 default) ran on B; `configs/ab_native_10m.yaml` built A, B and the bounded builds on one loaded table. **E** = the
+0.15.0 release tarball (pg17), on a third box of the same type on 2026-12-14 (PostgreSQL 17.12, pgvector 0.8.7): it reran
+`local_10m_0.15.yaml` and built in memory and bounded on one table (`REPORT-native-1pct-bounded-10m.md`). E reads the same
+recall as B at every native point and within 0.009 for hnsw (rebuilt each run), with the same index sizes and calibration,
+so every B number here holds for the release. Box facts: `box/settings-2026-12-10-w10m.json`,
+`box/settings-2026-12-11-r74.json`, `box/settings-2026-12-14-i157.json`;
 recipe: `box/README.md`, "Native build-memory A/B".*
 
 ## Verdict
@@ -17,13 +20,14 @@ recipe: `box/README.md`, "Native build-memory A/B".*
 1. **The native build holds half the memory and builds the same index.** A to B: private memory (`RssAnon`) after the scan
    62.65 GB to 30.90 GB, build 690 s to 685 s, same size (1,306 MB), calibration (68 lists, pool 100) and recall (0.990).
    The 31.75 GB was one detoasted copy per row, never freed.
-2. **A build over its memory budget fits in 1.7 GB with centroids as good.** In a 48 GB cgroup (budget 24 GB, floats 31 GB),
-   lifted before the queries, D trained on a sample of about one row per block and encoded the rows in one pass: peak
-   `RssAnon` 1.74 GB against 32.4 GB in memory, build 625 s against 621 s. At its calibrated default it probes 23 lists and
-   reads recall@10 0.968 at 282 QPS; the in-memory index probes 68 and reads 0.990 at 132 to 142 QPS. At about 23 lists the
-   in-memory index reads 0.967 too (4.26 ms), so the difference is calibration stopping nearer its 0.95 target, not the
-   centroids; `target_recall` sets that target. Earlier versions: B's bounded build drew its calibration queries from the
-   k-means sample and read 0.888 (8 lists); C drew them from blocks of their own and read 0.990 (49 lists, pool 200).
+2. **A build over its memory budget fits in 1.6 GB with centroids as good.** On the release (E), in a 48 GB cgroup (budget
+   24 GB, floats 31 GB) lifted before the queries, the bounded build trained on a sample of about one row per block and
+   encoded the rows in one pass: peak `RssAnon` 1.57 GB against 32.5 GB in memory, build 608 s against 550 s. At its
+   calibrated default it probes 57 lists and reads recall@10 0.989; the in-memory index probes 68 and reads 0.990. Swept over
+   the same `scan_fraction` values on that box, the two read the same recall at every point (within 0.004). With
+   `target_recall = 0.99` it calibrated to 243 lists and read 0.998. Earlier versions of #74: B drew its calibration queries
+   from the k-means sample and read 0.888 (8 lists); C read 0.990 (49 lists, pool 200); D read 0.968 (23 lists), its
+   calibration stopping nearer the 0.95 target, before the last review fixes.
 3. **Unfiltered, hnsw is level or slightly ahead near 0.97; native is ahead from about 0.985 and alone reaches 0.99.**
    FP16 halves HNSW's index. Four sessions near 0.97: native 4.4 ms / 895 QPS, FP16 hnsw 4.4 ms / 961, FP32 hnsw 4.3 ms / 993. One session near 0.985:
    native 6.4 ms (0.987), FP16 7.8 ms (0.986), FP32 9.4 ms (0.985). Neither hnsw reaches 0.99 by `ef_search` 320; native
@@ -51,6 +55,9 @@ recipe: `box/README.md`, "Native build-memory A/B".*
 | D, in memory (second box) | 58.4 / 50.9 / 500.3 / 7.3 / 2.9 (621) | 30.90, 32.44 GB | 51.0 GB | 68 / 100 | 0.990 |
 | D, bounded (second box) | sample 7.0 / kmeans 50.4 / scan 562.9 / 1.1 / 2.9 (625) | 0.46, 1.74 GB | 20.3 GB | 23 / 100 | 0.968 |
 | D, in memory again (second box) | 60.9 / 50.4 / 500.9 / 7.1 / 2.7 (624) | 30.90, 32.51 GB | 51.1 GB | 68 / 100 | 0.990 |
+| E, 0.15.0, in memory (third box) | 64.2 / 43.9 / 431.1 / 6.1 / 2.7 (550) | 30.90, 32.51 GB | 51.1 GB | 68 / 100 | 0.990 |
+| E, 0.15.0, bounded (third box) | sample 44.8 / kmeans 43.9 / scan 515.1 / 1.2 / 2.9 (608) | 0.46, 1.57 GB | 20.2 GB | 57 / 100 | 0.989 |
+| E, 0.15.0, bounded, `target_recall` 0.99 | sample 40.0 / kmeans 44.0 / scan 508.2 / 1.5 / 2.8 (597) | 0.46, 1.58 GB | 20.2 GB | 243 / 100 | 0.998 |
 
 On the second box, queries at the calibrated default, one session: D in memory 8.19 and 7.77 ms p50, 132 and 142 QPS; D
 bounded 4.35 ms, 282 QPS. The bounded build's queries ran with the cgroup lifted (a harness `before_measure` hook), from
@@ -98,7 +105,6 @@ worst; here the one point (pool 1,000, the ramp's lists) reads 0.943. A larger p
 
 - The 1 % key at more than one native point: its recall below 0.95 is one pool and the ramp's lists.
 - A bounded build on more rows than fit in the box (it ran at 10M under a cgroup), and above 10M at all.
-- A bounded build with `target_recall` above 0.95; the in-memory sweep reads 0.993 at about 78 lists.
 - A repeated A after B: the A-B latency differences at 10M (p50 16.7 against 9.0 ms at the default point) follow the cache
   order, not the build; the pages are the same.
 - `STORAGE PLAIN` for the vector column, `ef_search` above 320, k other than 10.
