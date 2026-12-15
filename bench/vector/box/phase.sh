@@ -12,6 +12,8 @@
 #         data_wikidpr10m local_10m_prep local_10m   (wiki_dpr 10M unfiltered and 1%/10% filtered: configs/local_10m.yaml)
 #         mixed_prep mixed_smoke mixed_1m   (search under background OLTP and vector updates: configs/mixed_1m.yaml, PostgreSQL 17, no Pinecone)
 #         mixed_split_smoke mixed_split   (the same from a client box against box/mixed-pg.sh on MIXED_PG_HOST; MIXED_REPEATS, default 3; MIXED_CONFIG, default configs/mixed_1m.yaml)
+#         append_prep append_smoke append_1m   (internal issue 155: bulk_append.py, configs/bulk_append_1m.yaml after
+#             data_wikidpr10m, on the installed release; no Pinecone)
 #         settings   (settings-<label>.json of the run; BOX_LABEL required)
 # local_1m, c1, c2 and ext run the configs/*-0.10.yaml variants; remote_filtered keeps its index (remote_filtered_keep.yaml).
 # No key sits in any environment: remote legs read it from the file $EE_ENV. Finished phases leave $STATE/done-<phase>.
@@ -126,6 +128,15 @@ phase() {
                     --set background_load/vector_updates_per_sec=200 --set background_load/vector_writers=4
             done
             ;;
+        append_prep) env -u PINECONE_API_KEY "$PY" bulk_append.py --config configs/bulk_append_1m.yaml --prep-only -v ;;
+        append_smoke)
+            # A 20k-row synthetic artifact for the rehearsal; no download.
+            "$PY" -c "import numpy as np, json; r=np.random.default_rng(0); c=r.normal(size=(40,64)).astype(np.float32)*3
+v=(c[r.integers(40,size=40000)]+r.normal(size=(40000,64))).astype(np.float32); q=(c[r.integers(40,size=50)]+r.normal(size=(50,64))).astype(np.float32)
+np.savez('$PG_PINECONE_BENCH_DATA/vector/datasets_cache/smoke_bulk_append.npz', vectors=v, queries=q, warmup_pool=q[:10], query_bank=q, meta_json=np.array(json.dumps({'base_content_sha': 'smoke'})))"
+            env -u PINECONE_API_KEY "$PY" bulk_append.py --config configs/smoke-bulk-append.yaml --data-dir "$CL/pgdata-appendsmoke" -v
+            ;;
+        append_1m) env -u PINECONE_API_KEY "$PY" bulk_append.py --config configs/bulk_append_1m.yaml --data-dir "$CL/pgdata-append1m" -v ;;
         settings) "$PY" "$V/box/settings.py" "${BOX_LABEL:?set BOX_LABEL}" ;;
         *) echo "unknown phase $1" >&2; return 2 ;;
     esac

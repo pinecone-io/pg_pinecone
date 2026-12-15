@@ -111,6 +111,20 @@ As the filtered halfvec session, with the pg17 tarball only, then on the box: `$
 
 The run of `../REPORT-mixed.md` puts the harness on its own box: provision a second one with `INSTANCE_TYPE=c6id.8xlarge` (it needs an instance-store NVMe), allow its security group to the server's on TCP 55434, start the server with `box/mixed-pg.sh start <client private IP>/32`, then on the client `echo "export MIXED_PG_HOST=<server private IP>" >> ~/.bench-env` and `$S split $P data mixed_prep mixed_split_smoke mixed_split` (about 1 h with the download). `MIXED_CONFIG=configs/mixed_1m_halfvec.yaml` adds pgvector's FP16 hnsw arm (the run of `../REPORT-mixed-0.14.md`). `BOX_LABEL=<date>-split-client $P settings` writes to `/data/raw`. Revoke the cross-group rule before `teardown.sh`, or the server's group cannot be deleted. A run killed mid-sweep can leave a backend on the server that blocks the next run's `DROP DATABASE` until it finishes.
 
+## Internal issue 155: bulk append into an indexed table
+
+`bulk_append.py` with `configs/bulk_append_1m.yaml`, on the 0.15.0 release tarball (pg17), no Pinecone. Per system (native,
+FP32 hnsw, FP16 hnsw): load the first 1M rows of the wiki_dpr 10M artifact, build, measure, and keep the database as a template.
+Each cell starts from a copy of it: +10 % by COPY or batched INSERT, alone or beside a 4-client search load; +100 % by COPY,
+alone, beside the load, and skewed (rows nearest 10 of 64 base rows); and drop, +100 %, build again. Each records rows/s, WAL
+bytes per row, heap and index growth, recall (and native `pinecone.index_drift`); native REINDEXes after the +100 % cells.
+Durability overrides restore fsync and full-page writes so the WAL compares with a production table's. Results go to
+`/data/raw/results` (`bulk_append_1m_<time>.json`, `.partial.json` while it runs).
+
+As the issue 157 session, with `run-i155.sh`: on the box, `PG_PINECONE_VERSION=0.15.0 $B/vector/box/install-pg_pinecone.sh`,
+`$B/vector/box/setup-box.sh`, then `BOX_LABEL=<date>-i155 $S i155 $B/vector/box/run-i155.sh`. It powers the box off 20 minutes
+after it ends.
+
 ## Teardown
 
 ```

@@ -1,0 +1,55 @@
+# Internal issue 155: bulk append into an indexed table, wiki_dpr 1M x 768d (the first 1M rows of the 10M artifact,
+# as local_1m.yaml). bulk_append.py, per system: load 1M, build, measure, then run each cell from a copy of that
+# database. Appended rows are the artifact's next rows, or with `shift` the rows nearest 10 of 64 random base rows.
+# `rebuild` drops the index, appends and builds again. Durability is a production table's (fsync, full-page writes,
+# wal_level replica) so WAL bytes per row compare; autovacuum stays off and each cell ends with ANALYZE.
+name: bulk_append_1m
+seed: 42
+metric: l2
+artifact: wikidpr_768d_10m.npz
+base_rows: 1000000
+n_queries: 500
+search_clients: 4
+search_alone_seconds: 60
+shift: {seeds: 64, keep: 10}
+
+postgres:
+  maintenance_work_mem: 8GB
+  min_wal_size: 1GB
+  max_wal_size: 16GB
+  fsync: "on"
+  synchronous_commit: "on"
+  full_page_writes: "on"
+  wal_level: replica
+  max_wal_senders: 10
+
+cells:
+  - {name: copy_10, rows: 100000, method: copy, batch: 10000}
+  - {name: insert_10, rows: 100000, method: insert, batch: 1000}
+  - {name: copy_10_search, rows: 100000, method: copy, batch: 10000, search_clients: 4}
+  - {name: insert_10_search, rows: 100000, method: insert, batch: 1000, search_clients: 4}
+  - {name: copy_100, rows: 1000000, method: copy, batch: 10000, reindex: true}
+  - {name: copy_100_search, rows: 1000000, method: copy, batch: 10000, search_clients: 4}
+  - {name: copy_100_shift, rows: 1000000, method: copy, batch: 10000, shift: true, reindex: true}
+  - {name: rebuild_100, rows: 1000000, method: copy, batch: 10000, rebuild: true}
+
+systems:
+  - name: pg_pinecone_native
+    type: pg_pinecone_native
+    build_params: {seed: 42}
+    sweep_param: rescore_multiplier
+    sweep_values: [0, 3]
+
+  - name: pgvector_hnsw
+    type: hnsw
+    build_params: {m: 16, ef_construction: 64}
+    sweep_param: ef_search
+    sweep_values: [40, 80, 160]
+
+  - name: pgvector_fp16_expression
+    type: hnsw
+    storage_type: vector
+    index_type: halfvec
+    build_params: {m: 16, ef_construction: 64}
+    sweep_param: ef_search
+    sweep_values: [40, 80, 160]

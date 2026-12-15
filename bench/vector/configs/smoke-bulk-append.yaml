@@ -1,0 +1,46 @@
+# Rehearsal of bulk_append_1m.yaml at 20k rows on a synthetic artifact (smoke_bulk_append.npz, written by the smoke
+# test), every system and cell kind.
+name: smoke_bulk_append
+seed: 42
+metric: l2
+artifact: smoke_bulk_append.npz
+base_rows: 20000
+n_queries: 50
+search_clients: 2
+search_alone_seconds: 3
+shift: {seeds: 16, keep: 4}
+
+postgres:
+  fsync: "on"
+  synchronous_commit: "on"
+  full_page_writes: "on"
+  wal_level: replica
+  max_wal_senders: 10
+
+cells:
+  - {name: copy_10, rows: 2000, method: copy, batch: 1000}
+  - {name: insert_10_search, rows: 2000, method: insert, batch: 500, search_clients: 2}
+  - {name: copy_100, rows: 10000, method: copy, batch: 1000, reindex: true}
+  - {name: copy_100_shift, rows: 2000, method: copy, batch: 1000, shift: true, reindex: true}
+  - {name: rebuild_100, rows: 10000, method: copy, batch: 1000, rebuild: true}
+
+systems:
+  - name: pg_pinecone_native
+    type: pg_pinecone_native
+    build_params: {seed: 42, small_n_threshold: 1000}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+
+  - name: pgvector_hnsw
+    type: hnsw
+    build_params: {m: 16, ef_construction: 64}
+    sweep_param: ef_search
+    sweep_values: [80]
+
+  - name: pgvector_fp16_expression
+    type: hnsw
+    storage_type: vector
+    index_type: halfvec
+    build_params: {m: 16, ef_construction: 64}
+    sweep_param: ef_search
+    sweep_values: [80]
