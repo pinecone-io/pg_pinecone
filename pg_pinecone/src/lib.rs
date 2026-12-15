@@ -20552,6 +20552,81 @@ mod tests {
         assert!(mean_recall >= 0.9, "mean recall@10 = {mean_recall}");
     }
 
+    /// A native build reports each phase to `pg_stat_progress_create_index` as it starts, in the order the
+    /// DEBUG1 line lists them, and the view's function names every subphase.
+    #[pg_test]
+    fn am_local_build_reports_its_phases_to_the_progress_view() {
+        use std::sync::atomic::Ordering;
+        install_am_opclasses();
+        let table = "am_local_build_progress";
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector(16))"
+        ))
+        .expect("create table");
+        bulk_insert_vectors(table, &deterministic_clustered_vectors(8, 2_000, 16, 8));
+        Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+
+        let names = |threshold: u32, bounded: bool| -> Vec<String> {
+            crate::local::build::PROGRESS_SUBPHASES
+                .lock()
+                .unwrap()
+                .clear();
+            crate::local::build::FORCE_BOUNDED.store(bounded, Ordering::Relaxed);
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops) \
+                 WITH (mode = 'local', small_n_threshold = {threshold}, seed = 8)"
+            ))
+            .expect("create index");
+            crate::local::build::FORCE_BOUNDED.store(false, Ordering::Relaxed);
+            Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop index");
+            let seen = crate::local::build::PROGRESS_SUBPHASES
+                .lock()
+                .unwrap()
+                .clone();
+            seen.into_iter()
+                .map(|n| {
+                    Spi::get_one::<String>(&format!(
+                        "SELECT pg_indexam_progress_phasename(oid, {n}) FROM pg_am WHERE amname = 'pinecone'"
+                    ))
+                    .expect("phasename")
+                    .expect("a name for every reported subphase")
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            names(100, false),
+            [
+                "scanning table",
+                "training k-means",
+                "assigning and encoding rows",
+                "calibrating defaults",
+                "writing index pages"
+            ]
+        );
+        assert_eq!(
+            names(10_000, false),
+            ["scanning table", "writing index pages"]
+        );
+        assert_eq!(
+            names(100, true),
+            [
+                "sampling table",
+                "training k-means",
+                "scanning table",
+                "calibrating defaults",
+                "writing index pages"
+            ]
+        );
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT pg_indexam_progress_phasename(oid, 99) FROM pg_am WHERE amname = 'pinecone'"
+            )
+            .expect("phasename"),
+            None
+        );
+    }
+
     /// A native build logs its phases at DEBUG1, and nothing new at NOTICE.
     #[pg_test]
     fn am_local_build_logs_phases_at_debug1() {

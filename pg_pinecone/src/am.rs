@@ -295,7 +295,7 @@ fn am_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys::IndexAmRoutine
     r.amcostestimate = Some(amcostestimate);
     r.amoptions = Some(amoptions);
     r.amproperty = None;
-    r.ambuildphasename = None;
+    r.ambuildphasename = Some(ambuildphasename);
     r.amvalidate = Some(amvalidate);
     r.amadjustmembers = None;
     r.ambeginscan = Some(ambeginscan);
@@ -2456,6 +2456,13 @@ unsafe fn planned_key_value(path: *mut pg_sys::IndexPath) -> Option<i64> {
         }
         value
     }
+}
+
+/// The name `pg_stat_progress_create_index` shows for a native build's subphase; core copies it.
+#[pg_guard]
+unsafe extern "C-unwind" fn ambuildphasename(subphase: i64) -> *mut std::ffi::c_char {
+    crate::local::build::subphase_name(subphase)
+        .map_or(std::ptr::null_mut(), |name| name.as_ptr().cast_mut())
 }
 
 #[pg_guard]
