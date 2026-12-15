@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Docs: a 1 % key at 10M rows can read below 0.95 recall.** It runs mode H, whose filtered ramp probes 0.285 of the
+  lists at 3,163 lists; on wiki_dpr 10M a 1.04 % key read recall@10 0.943, and `SET pinecone.scan_fraction = 0.35` reads
+  0.968. `reference.md` says so under `pinecone.scan_fraction`. No code change.
+
 ## 0.15.0 — 2026-12-14
 
 - **Errors carry a real SQLSTATE and a HINT.** Every user-facing error used to be `XX000` with the fix
