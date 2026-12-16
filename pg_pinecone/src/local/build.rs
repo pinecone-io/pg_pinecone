@@ -42,6 +42,7 @@ use super::{
     metric::{Metric, normalise_into},
     options::Options,
     pages::{self, ListBody, ListRecord},
+    partition,
     queries::{self, Draw, Drawn},
     rabitq::{self, Code, EncodeScratch},
     rng::{SplitMix64, domain},
@@ -785,6 +786,22 @@ unsafe fn write_clustered(
         }
     }
 
+    let geo = pages::Geometry::new(code_bytes, has_filter)
+        .with_fixed_slots(build_format() == metapage::Stored::CURRENT);
+    let mut stats =
+        has_filter.then(|| FilterStats::compute(collected.iter().map(|r| (r.fval, r.fnull))));
+    let partitions = match stats.as_mut() {
+        Some(stats) if opts.partition_threshold > 0.0 => Some(plan_partitions(
+            stats,
+            lists,
+            collected,
+            geo.capacity,
+            next_block,
+            opts.partition_threshold as f32,
+        )),
+        _ => None,
+    };
+
     let (calib_nprobe, calib_pool, calib_samples, calib_reached, calib_recall, calib_queries) =
         match calibration {
             Some(c) => (
@@ -832,8 +849,7 @@ unsafe fn write_clustered(
             },
         );
 
-        if has_filter {
-            let stats = FilterStats::compute(collected.iter().map(|r| (r.fval, r.fnull)));
+        if let Some(stats) = &stats {
             write_page(index, &stats.page_body());
         }
 
@@ -862,6 +878,88 @@ unsafe fn write_clustered(
             written += rows.len();
             report_tuples(written, collected.len());
         }
+        if let Some(plan) = &partitions {
+            write_partitions(index, &source, geo, plan);
+        }
+    }
+}
+
+/// The partition pages of a build (`local::partition`), in block order from the first block after the
+/// list pages, and the bucket heads.
+struct PartitionPlan {
+    /// `(list, rows, next block)` a page.
+    pages: Vec<(u32, Vec<u32>, u32)>,
+    heads: Vec<u32>,
+}
+
+/// Picks the partitioned rows, records the partitions in `stats`, and lays out their pages from block
+/// `first`.
+fn plan_partitions(
+    stats: &mut FilterStats,
+    lists: &[Vec<u32>],
+    collected: &[CollectedRow],
+    capacity: usize,
+    first: u32,
+    threshold: f32,
+) -> PartitionPlan {
+    let mut info = partition::Info {
+        threshold,
+        n_buckets: 1,
+        dir_start: 0,
+    };
+    let mut rows: Vec<(u32, u32, u32)> = Vec::new();
+    for (list, members) in lists.iter().enumerate() {
+        for &row in members {
+            let r = &collected[row as usize];
+            if !r.fnull && partition::partitioned(stats, &info, r.fval) {
+                rows.push((0, list as u32, row));
+            }
+        }
+    }
+    info.n_buckets = partition::bucket_count(rows.len(), capacity);
+    for entry in &mut rows {
+        entry.0 = partition::bucket_of(collected[entry.2 as usize].fval, info.n_buckets);
+    }
+    rows.sort_unstable();
+
+    let mut pages: Vec<(u32, Vec<u32>, u32)> = Vec::new();
+    let mut heads = vec![INVALID_BLOCK; info.n_buckets as usize];
+    for run in rows.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        for chunk in run.chunks(capacity) {
+            let (bucket, list) = (chunk[0].0, chunk[0].1);
+            let block = first + pages.len() as u32;
+            if heads[bucket as usize] == INVALID_BLOCK {
+                heads[bucket as usize] = block;
+            } else if let Some(prev) = pages.last_mut() {
+                prev.2 = block;
+            }
+            pages.push((list, chunk.iter().map(|e| e.2).collect(), INVALID_BLOCK));
+        }
+    }
+    info.dir_start = first + pages.len() as u32;
+    stats.partition = Some(info);
+    PartitionPlan { pages, heads }
+}
+
+unsafe fn write_partitions(
+    index: pg_sys::Relation,
+    source: &ListSource<'_>,
+    geo: pages::Geometry,
+    plan: &PartitionPlan,
+) {
+    for (list, rows, next) in &plan.pages {
+        let mut body = ListBody::for_geometry(geo, rows.len());
+        for &row in rows {
+            body.push(&source.record(row as usize));
+        }
+        let mut body = body.finish(*next);
+        body[partition::LIST_OFFSET..partition::LIST_OFFSET + 4]
+            .copy_from_slice(&list.to_le_bytes());
+        unsafe { write_page(index, &body) };
+    }
+    for heads in plan.heads.chunks(partition::dir_entries_per_page()) {
+        let body: Vec<u8> = heads.iter().flat_map(|h| h.to_le_bytes()).collect();
+        unsafe { write_page(index, &body) };
     }
 }
 

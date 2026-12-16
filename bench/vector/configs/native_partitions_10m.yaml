@@ -1,0 +1,91 @@
+# Internal issue 160: per-value partitions (mode P, prototype) against today's filtered native scan, for a
+# correlated and an uncorrelated 1 % key. Each key: an index without partitions (the ramp, 0.5 and every list)
+# and one with partition_threshold 0.02 (mode P at pools 100, 200, 500 and 1,000). Build time and index size
+# are in each build's record.
+# wiki_dpr 10M.
+name: native_partitions_10m
+seed: 42
+k: 10
+k_values: [10]
+warmup_queries: 10
+hardness_recall_threshold: 1.0
+min_throughput_seconds: 5.0
+
+postgres:
+  shared_buffers: 16GB
+  maintenance_work_mem: 8GB
+  min_wal_size: 2GB
+  max_wal_size: 16GB
+
+dataset:
+  kind: real
+  artifact: wikidpr_768d_10m.npz
+  n: 10000000
+  dim: 768
+  n_centers: 1000
+  kmeans_sample: 100000
+  kmeans_iters: 15
+  n_queries: 500
+
+metric: l2
+
+filters:
+  query_modes: [out_region]
+  run:
+    - {selectivity: 0.01, mode: correlated}
+    - {selectivity: 0.01, mode: uncorrelated}
+
+systems:
+  - name: correlated_none
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    record_scan_stats: true
+    build_params: {seed: 42, filter_column: filt_correlated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    scan_fraction_values: [0.0, 0.5, 1.0]
+    filtered_iterative_scan_values: ["auto"]
+    scan_budget_param: pinecone.max_scan_tuples
+    filtered_scan_budget_values: [auto]
+
+  - name: correlated_partitioned
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    record_scan_stats: true
+    build_params: {seed: 42, filter_column: filt_correlated_0010_eq, partition_threshold: 0.02}
+    sweep_param: rescore_multiplier
+    sweep_values: [1, 2, 5, 10]
+    filtered_iterative_scan_values: ["auto"]
+    scan_budget_param: pinecone.max_scan_tuples
+    filtered_scan_budget_values: [auto]
+
+  - name: uncorrelated_none
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    record_scan_stats: true
+    build_params: {seed: 42, filter_column: filt_uncorrelated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+    scan_fraction_values: [0.0, 0.5, 1.0]
+    filtered_iterative_scan_values: ["auto"]
+    scan_budget_param: pinecone.max_scan_tuples
+    filtered_scan_budget_values: [auto]
+
+  - name: uncorrelated_partitioned
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    record_scan_stats: true
+    build_params: {seed: 42, filter_column: filt_uncorrelated_0010_eq, partition_threshold: 0.02}
+    sweep_param: rescore_multiplier
+    sweep_values: [1, 2, 5, 10]
+    filtered_iterative_scan_values: ["auto"]
+    scan_budget_param: pinecone.max_scan_tuples
+    filtered_scan_budget_values: [auto]
+
+concurrency: [1]
+
+churn:
+  enabled: false
+
+sift1m:
+  enabled: false

@@ -46,6 +46,7 @@ pub(crate) mod metapage;
 pub(crate) mod metric;
 pub(crate) mod options;
 pub(crate) mod pages;
+pub(crate) mod partition;
 pub(crate) mod queries;
 pub(crate) mod rabitq;
 pub(crate) mod rng;

@@ -80,6 +80,8 @@ pub(crate) struct Options {
     pub(crate) seed: u32,
     /// The recall@10 the build calibrates the probe count and pool for.
     pub(crate) target_recall: f64,
+    /// Filter values at or below this fraction of rows get a partition (`local::partition`); `0` = none.
+    pub(crate) partition_threshold: f64,
     /// `schema.table` or `schema.table(column)`: real queries to calibrate on instead of table rows
     /// (`local::queries`); `None` when not set.
     pub(crate) calibration_queries: Option<String>,
@@ -105,6 +107,7 @@ struct PgPineconeOptionsRaw {
     seed: i32,
     calibration_queries: i32,
     target_recall: f64,
+    partition_threshold: f64,
 }
 
 const DEFAULT_N_LISTS: i32 = 0; // auto
@@ -118,6 +121,10 @@ pub(crate) const FALLBACK_POOL: u32 = 1_000;
 pub(crate) const DEFAULT_TARGET_RECALL: f64 = 0.95;
 pub(crate) const MIN_TARGET_RECALL: f64 = 0.5;
 pub(crate) const MAX_TARGET_RECALL: f64 = 0.999;
+/// Below 1/257 a value outside the stats page's top 256 could exceed the threshold (`local::stats`), so
+/// whether a value is partitioned could not be read from the stats page alone.
+pub(crate) const MIN_PARTITION_THRESHOLD: f64 = 1.0 / 257.0;
+pub(crate) const MAX_PARTITION_THRESHOLD: f64 = 0.5;
 const DEFAULT_SMALL_N_THRESHOLD: i32 = 10_000;
 const DEFAULT_SEED: i32 = 0; // auto-derive
 
@@ -257,6 +264,17 @@ pub(crate) fn init() {
             DEFAULT_TARGET_RECALL,
             MIN_TARGET_RECALL,
             MAX_TARGET_RECALL,
+            pg_sys::AccessExclusiveLock as i32,
+        );
+        pg_sys::add_real_reloption(
+            kind,
+            c"partition_threshold".as_ptr(),
+            c"Filter values at or below this fraction of rows get a partition a filtered scan reads \
+              alone (0 = none)."
+                .as_ptr(),
+            0.0,
+            0.0,
+            MAX_PARTITION_THRESHOLD,
             pg_sys::AccessExclusiveLock as i32,
         );
         pg_sys::add_int_reloption(
@@ -435,6 +453,13 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
             #[cfg(feature = "pg18")]
             isset_offset: 0,
         },
+        pg_sys::relopt_parse_elt {
+            optname: c"partition_threshold".as_ptr(),
+            opttype: pg_sys::relopt_type::RELOPT_TYPE_REAL,
+            offset: std::mem::offset_of!(PgPineconeOptionsRaw, partition_threshold) as i32,
+            #[cfg(feature = "pg18")]
+            isset_offset: 0,
+        },
     ];
 
     unsafe {
@@ -457,6 +482,14 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
         // trivially passes this check (`0 % 8 == 0`) without special-casing it.
         if validate && !result.is_null() {
             let raw = std::ptr::read_unaligned(result as *const PgPineconeOptionsRaw);
+            if raw.partition_threshold > 0.0 && raw.partition_threshold < MIN_PARTITION_THRESHOLD {
+                crate::backend::invalid(format!(
+                    "pg_pinecone: partition_threshold ({}) must be 0 or at least 1/257 (0.0039)",
+                    raw.partition_threshold
+                ))
+                .hint("pass 0 (no partitions) or a fraction of at least 0.004, such as 0.02")
+                .raise();
+            }
             if raw.k_bits % 8 != 0 {
                 crate::backend::invalid(format!(
                     "pg_pinecone: k_bits ({}) must be a multiple of 8",
@@ -490,6 +523,7 @@ pub(crate) fn effective(index: pg_sys::Relation) -> Options {
                 small_n_threshold: DEFAULT_SMALL_N_THRESHOLD as u32,
                 seed: DEFAULT_SEED as u32,
                 target_recall: DEFAULT_TARGET_RECALL,
+                partition_threshold: 0.0,
                 calibration_queries: None,
             };
         }
@@ -502,6 +536,7 @@ pub(crate) fn effective(index: pg_sys::Relation) -> Options {
             small_n_threshold: raw.small_n_threshold as u32,
             seed: raw.seed as u32,
             target_recall: raw.target_recall,
+            partition_threshold: raw.partition_threshold,
             calibration_queries: string_option(ptr.cast(), raw.calibration_queries),
         }
     }

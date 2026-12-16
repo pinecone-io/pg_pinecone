@@ -390,6 +390,10 @@ class System:
         forced = self.build_params.get("force_scan_mode")
         if forced in ("l", "h"):
             return forced
+        if (self.build_params.get("partition_threshold") or 0) > 0 and (
+                realized_selectivity is not None
+                and realized_selectivity <= self.build_params["partition_threshold"]):
+            return "p"
         if self.sweep_param == "mode_l_threshold" and sweep_value is not None:
             threshold = float(sweep_value)
         else:
@@ -408,7 +412,8 @@ class System:
 # `filter_column` are handled separately above. `target_recall` (0.10+) is a
 # real reloption, bounded like `local/options.rs`'s MIN/MAX_TARGET_RECALL.
 _PG_PINECONE_NATIVE_RELOPTIONS = {"seed": int, "k_bits": int, "rescore_multiplier": int,
-                               "small_n_threshold": int, "n_lists": int, "target_recall": float}
+                               "small_n_threshold": int, "n_lists": int, "target_recall": float,
+                               "partition_threshold": float}
 _PG_PINECONE_NATIVE_TARGET_RECALL = (0.5, 0.999)
 
 # Scan-time GUCs (`local/scan.rs`'s B2 overrides) -- name -> (lo, hi) for the

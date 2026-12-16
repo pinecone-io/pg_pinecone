@@ -71,7 +71,9 @@
 //! `n_entries: u32 | null_count: u32 | residual_distinct: u32 | total: u32 |
 //! residual_count: u64 | entries: [value: i64, count: u32] * n_entries`.
 //! Capacity: 24-byte fixed head + 12 bytes/entry; 256 entries = 3096 bytes,
-//! always a single page.
+//! always a single page. An index with partitions (`super::partition`) adds
+//! `threshold: f32 | n_buckets: u32 | dir_start: u32` at [`PARTITION_OFFSET`],
+//! past the largest head: zero there (every older page) is none.
 
 use std::collections::HashMap;
 
@@ -87,7 +89,10 @@ const HEADER_SIZE: usize = 24;
 
 const ENTRY_SIZE: usize = 12;
 
-#[derive(Debug, PartialEq, Eq)]
+const PARTITION_OFFSET: usize = 4096;
+const _: () = assert!(HEADER_SIZE + MAX_ENTRIES * ENTRY_SIZE <= PARTITION_OFFSET);
+
+#[derive(Debug, PartialEq)]
 pub(crate) struct FilterStats {
     /// `(stored filter value, exact build-time count)` — the top-N by count.
     pub(crate) entries: Vec<(i64, u32)>,
@@ -100,6 +105,7 @@ pub(crate) struct FilterStats {
     pub(crate) residual_distinct: u32,
     /// Every indexed record (matches the metapage's `total_vectors`).
     pub(crate) total: u32,
+    pub(crate) partition: Option<super::partition::Info>,
 }
 
 impl FilterStats {
@@ -131,6 +137,7 @@ impl FilterStats {
             residual_count: residual.iter().map(|&(_, c)| c as u64).sum(),
             residual_distinct: residual.len() as u32,
             total,
+            partition: None,
         }
     }
 
@@ -172,6 +179,12 @@ impl FilterStats {
             body.extend_from_slice(&value.to_le_bytes());
             body.extend_from_slice(&count.to_le_bytes());
         }
+        if let Some(p) = self.partition {
+            body.resize(PARTITION_OFFSET, 0);
+            body.extend_from_slice(&p.threshold.to_le_bytes());
+            body.extend_from_slice(&p.n_buckets.to_le_bytes());
+            body.extend_from_slice(&p.dir_start.to_le_bytes());
+        }
         body
     }
 
@@ -201,12 +214,24 @@ impl FilterStats {
             let off = HEADER_SIZE + i * ENTRY_SIZE;
             entries.push((pages::read_i64(buf, off), pages::read_u32(buf, off + 8)));
         }
+        let partition = (buf.len() >= PARTITION_OFFSET + 12)
+            .then(|| super::partition::Info {
+                threshold: f32::from_le_bytes(
+                    buf[PARTITION_OFFSET..PARTITION_OFFSET + 4]
+                        .try_into()
+                        .unwrap(),
+                ),
+                n_buckets: pages::read_u32(buf, PARTITION_OFFSET + 4),
+                dir_start: pages::read_u32(buf, PARTITION_OFFSET + 8),
+            })
+            .filter(|p| p.n_buckets > 0);
         Ok(FilterStats {
             entries,
             null_count,
             residual_count,
             residual_distinct,
             total,
+            partition,
         })
     }
 }
@@ -374,7 +399,23 @@ mod tests {
             residual_count: rng.u64(),
             residual_distinct: rng.u64() as u32,
             total: rng.u64() as u32,
+            partition: None,
         }
+    }
+
+    #[test]
+    fn a_partition_tail_round_trips_and_an_older_page_has_none() {
+        let mut rng = Rng::new(3);
+        let mut stats = stats_of(MAX_ENTRIES, &mut rng);
+        let page = page_of(&stats.page_body(), 8168);
+        assert_eq!(FilterStats::parse(&page).unwrap().partition, None);
+        stats.partition = Some(super::super::partition::Info {
+            threshold: 0.02,
+            n_buckets: 17,
+            dir_start: 4_242,
+        });
+        let page = page_of(&stats.page_body(), 8168);
+        assert_eq!(FilterStats::parse(&page).unwrap(), stats);
     }
 
     fn page_of(body: &[u8], len: usize) -> Vec<u8> {

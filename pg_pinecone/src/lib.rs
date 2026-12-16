@@ -22627,6 +22627,70 @@ mod tests {
         Spi::run(&sql).expect("bulk insert vectors with tenant");
     }
 
+    /// Partitions (internal issue 160): a small tenant's filtered scan reads its partition (mode P) and
+    /// returns the exact top 10 (the pool covers its rows); a large tenant runs mode H; the kill switch
+    /// and an index built without the reloption leave mode P out; an insert is refused.
+    #[pg_test]
+    fn am_local_partitions_serve_small_values_exactly() {
+        install_am_opclasses();
+        let table = "am_partitions";
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector(16), tenant int4)"
+        ))
+        .expect("create table");
+        let vectors = deterministic_clustered_vectors(11, 6_000, 16, 12);
+        // Tenant 0 holds half the rows; tenants 1..=100 about 0.5 % each.
+        bulk_insert_vectors_with_tenant(table, &vectors, |i| {
+            if i % 2 == 0 {
+                "0".into()
+            } else {
+                ((i / 2) % 100 + 1).to_string()
+            }
+        });
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops, tenant) \
+             WITH (mode = 'local', small_n_threshold = 100, seed = 11, partition_threshold = 0.02)"
+        ))
+        .expect("create partitioned index");
+        Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+        for tenant in [1, 37, 100] {
+            for q in [3usize, 500, 4_001] {
+                let where_sql = format!("tenant = {tenant}");
+                let exact = filtered_nearest_ids(table, &where_sql, &vectors[q], 10, true);
+                let got = filtered_nearest_ids(table, &where_sql, &vectors[q], 10, false);
+                assert_eq!(last_scan_mode(), "p", "tenant {tenant}");
+                assert_eq!(got, exact, "tenant {tenant}, query {q}");
+            }
+        }
+        filtered_nearest_ids(table, "tenant = 0", &vectors[3], 10, false);
+        assert_eq!(last_scan_mode(), "h", "half the rows: not partitioned");
+        Spi::run("SET pinecone.partition_scan = off").expect("kill switch");
+        filtered_nearest_ids(table, "tenant = 1", &vectors[3], 10, false);
+        assert_ne!(last_scan_mode(), "p");
+        Spi::run("RESET pinecone.partition_scan").expect("reset");
+        let plain = format!("{table}_plain");
+        Spi::run(&format!("CREATE TABLE {plain} (LIKE {table})")).expect("twin table");
+        Spi::run(&format!("INSERT INTO {plain} SELECT * FROM {table}")).expect("twin rows");
+        Spi::run(&format!(
+            "CREATE INDEX {plain}_idx ON {plain} USING pinecone (embedding vector_l2_ops, tenant) \
+             WITH (mode = 'local', small_n_threshold = 100, seed = 11)"
+        ))
+        .expect("index without partitions");
+        filtered_nearest_ids(&plain, "tenant = 1", &vectors[3], 10, false);
+        assert_ne!(last_scan_mode(), "p", "partition_threshold 0 builds none");
+        let insert = format!(
+            "INSERT INTO {table} (id, embedding, tenant) VALUES (999999, '{}'::vector, 1)",
+            vector_literal(&vectors[0])
+        );
+        let refused = PgTryBuilder::new(|| Spi::run(&insert).map_err(|e| e.to_string()))
+            .catch_others(|caught| Err(error_message(caught)))
+            .execute();
+        assert!(
+            refused.is_err_and(|m| m.contains("partition")),
+            "an insert into a partitioned index is refused"
+        );
+    }
+
     /// [`nearest_ids`]'s filtered sibling: the `id`s of `table`'s `k` nearest
     /// neighbors of `query` among rows satisfying `where_sql` — `exact =
     /// true` is the brute-force seqscan ground truth, `exact = false` the

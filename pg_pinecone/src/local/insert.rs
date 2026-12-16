@@ -170,6 +170,19 @@ pub(crate) unsafe fn aminsert_local(
         // so raise before touching any page. The bump still strictly
         // precedes the APPEND, which is the ordering the staleness bound
         // actually needs.
+        if meta.stats_start != metapage::INVALID_BLOCK
+            && super::stats::read(index, meta.stats_start)
+                .partition
+                .is_some()
+        {
+            crate::backend::unsupported(format!(
+                "pg_pinecone: index \"{}\" has partitions (partition_threshold), which take no \
+                 inserts yet",
+                relation_name(index)
+            ))
+            .hint("ALTER INDEX ... SET (partition_threshold = 0), then REINDEX it, to take inserts")
+            .raise();
+        }
         let vector = crate::am::parse_vector(*values);
         // Defensive dim check, mirroring the scan path's check: the
         // column's typmod already enforces this for any column ambuild

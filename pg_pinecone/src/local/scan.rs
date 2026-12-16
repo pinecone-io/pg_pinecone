@@ -165,6 +165,7 @@ use super::{
     },
     options::{FALLBACK_POOL, legacy_nprobe},
     pages::{self, Geometry, ListPage},
+    partition,
     rabitq::{self, QueryPrep},
     rotation::{self, Rotation},
     stats,
@@ -189,6 +190,9 @@ static SCAN_FRACTION_OVERRIDE: GucSetting<f64> = GucSetting::<f64>::new(0.0);
 /// rescoring once the error bound shows that no remaining candidate can enter the top rows
 /// (`blockscan::rescore_progressive`).
 static SCAN_PRUNE: GucSetting<bool> = GucSetting::<bool>::new(true);
+
+/// `pinecone.partition_scan`: whether a filtered scan of a partitioned value reads its partition.
+static PARTITION_SCAN: GucSetting<bool> = GucSetting::<bool>::new(true);
 /// `SHOW pinecone.mode_l_threshold`'s default — the two-mode filtered scan's
 /// selectivity boundary (module docstring): estimated qualifying fraction at
 /// or below this runs mode L (filter-first exact), above it mode H (IVF
@@ -255,10 +259,19 @@ pub(crate) fn init_gucs() {
         GucContext::Userset,
         GucFlags::default(),
     );
+    GucRegistry::define_bool_guc(
+        c"pinecone.partition_scan",
+        c"Whether a filtered scan of a value an index partitioned (the partition_threshold \
+          reloption) reads only that value's partition (mode P); off scans as if it had none.",
+        c"",
+        &PARTITION_SCAN,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
     GucRegistry::define_string_guc(
         c"pinecone.force_scan_mode",
         c"Forces every filtered local-mode scan's mode: 'auto' (selectivity estimate vs \
-          pinecone.mode_l_threshold), 'l', or 'h'.",
+          pinecone.mode_l_threshold), 'l', 'h', or 'p' (the value's partition, if it has one).",
         c"",
         &FORCE_SCAN_MODE,
         GucContext::Userset,
@@ -390,6 +403,7 @@ const MODE_NONE: u8 = 0;
 const MODE_FLAT: u8 = 1;
 const MODE_H: u8 = 2;
 const MODE_L: u8 = 3;
+const MODE_P: u8 = 4;
 
 /// Which path the most recent local-mode scan in THIS backend ran — a plain
 /// backend-local flag (Postgres backends are single-threaded; `AtomicU8`
@@ -409,6 +423,7 @@ pub(crate) fn last_scan_mode_name() -> &'static str {
         MODE_FLAT => "flat",
         MODE_H => "h",
         MODE_L => "l",
+        MODE_P => "p",
         _ => unreachable!("pg_pinecone: only this module stores LAST_SCAN_MODE"),
     }
 }
@@ -770,6 +785,13 @@ pub(crate) unsafe fn amgettuple(scan: pg_sys::IndexScanDesc, state: &mut LocalSc
                                 let pred = Some(*pred);
                                 ivf_first_batch(state, index, heap, snapshot, &meta, query, pred)
                             }
+                            ScanMode::P(info) => {
+                                record_scan_mode(MODE_P);
+                                let rows =
+                                    mode_p_scan(index, heap, snapshot, &meta, &query, pred, &info);
+                                record_scan_batch(rows.len() as u64);
+                                rows
+                            }
                         }
                     }
                 }
@@ -866,9 +888,11 @@ unsafe fn next_iterative_batch(
 // Mode selection
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 enum ScanMode {
     L,
     H,
+    P(partition::Info),
 }
 
 /// `pinecone.force_scan_mode`, parsed; `Err` on an invalid value.
@@ -881,9 +905,14 @@ fn parse_forced_scan_mode() -> Result<Option<ScanMode>, String> {
         Ok("auto") | Ok("") => Ok(None),
         Ok("l") | Ok("L") => Ok(Some(ScanMode::L)),
         Ok("h") | Ok("H") => Ok(Some(ScanMode::H)),
+        Ok("p") | Ok("P") => Ok(Some(ScanMode::P(partition::Info {
+            threshold: 0.0,
+            n_buckets: 0,
+            dir_start: 0,
+        }))),
         _ => Err(format!(
             "pg_pinecone: invalid pinecone.force_scan_mode value {value:?} — valid values are 'auto', \
-             'l', and 'h'"
+             'l', 'h', and 'p'"
         )),
     }
 }
@@ -894,7 +923,7 @@ fn parse_forced_scan_mode() -> Result<Option<ScanMode>, String> {
 fn forced_scan_mode() -> Option<ScanMode> {
     parse_forced_scan_mode().unwrap_or_else(|msg| {
         crate::backend::invalid(msg)
-            .hint("SET pinecone.force_scan_mode = 'auto', 'l' or 'h'")
+            .hint("SET pinecone.force_scan_mode = 'auto', 'l', 'h' or 'p'")
             .raise()
     })
 }
@@ -904,15 +933,21 @@ fn forced_scan_mode() -> Option<ScanMode> {
 /// Always logs the decision at DEBUG1 so a plan run under
 /// `client_min_messages = debug1` shows which mode served it.
 fn choose_filtered_mode(index: pg_sys::Relation, meta: &MetaPage, pred: &Predicate) -> ScanMode {
+    let partition = unsafe { partition_of(index, meta, pred) };
     if let Some(forced) = forced_scan_mode() {
-        let name = match forced {
-            ScanMode::L => "L",
-            ScanMode::H => "H",
+        let forced = match forced {
+            ScanMode::P(_) => partition.map_or(ScanMode::H, ScanMode::P),
+            other => other,
         };
         pgrx::debug1!(
-            "pg_pinecone: filtered scan mode={name} (forced by pinecone.force_scan_mode)"
+            "pg_pinecone: filtered scan mode={} (forced by pinecone.force_scan_mode)",
+            mode_name(forced)
         );
         return forced;
+    }
+    if let Some(info) = partition.filter(|_| PARTITION_SCAN.get()) {
+        pgrx::debug1!("pg_pinecone: filtered scan mode=P (the value's partition)");
+        return ScanMode::P(info);
     }
     let est = unsafe { estimate_fraction(index, meta, pred.point()) };
     let threshold = MODE_L_THRESHOLD.get();
@@ -923,12 +958,36 @@ fn choose_filtered_mode(index: pg_sys::Relation, meta: &MetaPage, pred: &Predica
     };
     pgrx::debug1!(
         "pg_pinecone: filtered scan mode={} estimated_fraction={est:.6} mode_l_threshold={threshold}",
-        match mode {
-            ScanMode::L => "L",
-            ScanMode::H => "H",
-        }
+        mode_name(mode)
     );
     mode
+}
+
+fn mode_name(mode: ScanMode) -> &'static str {
+    match mode {
+        ScanMode::L => "L",
+        ScanMode::H => "H",
+        ScanMode::P(_) => "P",
+    }
+}
+
+/// The partitions of `index`, when `pred` is one value they hold.
+///
+/// # Safety
+/// `index` is an open, filtered, clustered index of `meta`.
+unsafe fn partition_of(
+    index: pg_sys::Relation,
+    meta: &MetaPage,
+    pred: &Predicate,
+) -> Option<partition::Info> {
+    let value = pred.point()?;
+    if meta.stats_start == INVALID_BLOCK {
+        return None;
+    }
+    let stats = unsafe { stats::read(index, meta.stats_start) };
+    stats
+        .partition
+        .filter(|info| partition::partitioned(&stats, info, value))
 }
 
 /// Estimated qualifying fraction of a filtered scan whose key is `point` (`None`: a wider
@@ -1969,6 +2028,105 @@ unsafe fn restart_relaxed(index: pg_sys::Relation, restart: Restart) -> IvfCont 
 fn drop_seen(cands: &mut Vec<Candidate>, seen: &[(u32, u16)]) {
     if !seen.is_empty() {
         cands.retain(|c| seen.binary_search(&c.tid).is_err());
+    }
+}
+
+/// Mode P (`local::partition`): walks the bucket of the pushed value, scores the records of that value
+/// against each run's list, keeps the pool and rescores it from the heap. Exact when the pool covers
+/// the value's records.
+unsafe fn mode_p_scan(
+    index: pg_sys::Relation,
+    heap: pg_sys::Relation,
+    snapshot: pg_sys::Snapshot,
+    meta: &MetaPage,
+    query: &[f32],
+    pred: &Predicate,
+    info: &partition::Info,
+) -> Vec<(pg_sys::ItemPointerData, f32)> {
+    unsafe {
+        let value = pred.lo;
+        let geo = meta.list_geometry();
+        let directory = cached_directory(index, meta);
+        let mut scorer = Scorer::new(meta, query);
+        let mut buf = CandBuf::best(effective_pool(meta, true));
+        let mut counters = ScanCounters::default();
+        let (dir_block, at) =
+            partition::dir_slot(info, partition::bucket_of(value, info.n_buckets));
+        let mut block = {
+            let buffer = pg_sys::ReadBufferExtended(
+                index,
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+                dir_block,
+                pg_sys::ReadBufferMode::RBM_NORMAL,
+                std::ptr::null_mut(),
+            );
+            pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+            let contents = pg_sys::PageGetContents(pg_sys::BufferGetPage(buffer)) as *const u8;
+            let head = pages::read_u32(
+                std::slice::from_raw_parts(contents, metapage::usable_page_bytes()),
+                at,
+            );
+            pg_sys::UnlockReleaseBuffer(buffer);
+            head
+        };
+        let (max_hops, mut hops) = (metapage::max_chain_hops(index), 0u64);
+        let (mut prepared, mut lists) = (u32::MAX, 0usize);
+        while block != INVALID_BLOCK {
+            pg_sys::check_for_interrupts!();
+            hops += 1;
+            if hops > max_hops {
+                crate::backend::corrupt!(
+                    index,
+                    "pg_pinecone: partition page chain exceeds the relation's own block count"
+                );
+            }
+            let buffer = pg_sys::ReadBufferExtended(
+                index,
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+                block,
+                pg_sys::ReadBufferMode::RBM_NORMAL,
+                std::ptr::null_mut(),
+            );
+            pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+            let contents = pg_sys::PageGetContents(pg_sys::BufferGetPage(buffer)) as *const u8;
+            let buf_bytes = std::slice::from_raw_parts(contents, metapage::usable_page_bytes());
+            let list = partition::page_list(buf_bytes);
+            let page = match ListPage::parse_with(buf_bytes, &geo) {
+                Ok(page) if (list as usize) < directory.n_entries => page,
+                Ok(_) => {
+                    pg_sys::UnlockReleaseBuffer(buffer);
+                    crate::backend::corrupt!(
+                        index,
+                        "pg_pinecone: partition page at block {block} names list {list}"
+                    );
+                }
+                Err(problem) => {
+                    pg_sys::UnlockReleaseBuffer(buffer);
+                    crate::backend::corrupt!(
+                        index,
+                        "pg_pinecone: corrupt partition page at block {block} — {problem}"
+                    );
+                }
+            };
+            if list != prepared {
+                let entry = list as usize;
+                scorer.prepare(list, directory.centroid(entry), directory.rotated(entry));
+                (prepared, lists) = (list, lists + 1);
+            }
+            blockscan::scan_page(
+                &page,
+                &scorer.scoring(false),
+                Some((pred.lo, pred.hi)),
+                &mut buf,
+                &mut counters,
+            );
+            block = page.next_block;
+            pg_sys::UnlockReleaseBuffer(buffer);
+        }
+        record_scan_counters(&counters);
+        record_lists_probed(lists);
+        let tids = buf.into_candidates().into_iter().map(|c| tid_of(c.tid));
+        rescore_and_sort(heap, snapshot, meta, query, tids)
     }
 }
 

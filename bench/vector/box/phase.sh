@@ -17,6 +17,8 @@
 #             install-pg_pinecone.sh first; no ab_build)
 #         ab_build ab_prep ab_1m ab_5m ab_10m ab_10m_bounded ab_vector_dims   (native build-memory A/B: ~/pg_pinecone-src-A and -B
 #             as box/README.md "Native build-memory A/B" says; A, B, A on one loaded table per size, no Pinecone)
+#         i160p_prep i160p_1m i160p_10m   (internal issue 160, partitions: configs/native_partitions_{1m,10m}.yaml on build B
+#             of ab_build, after data and data_wikidpr10m)
 #         settings   (settings-<label>.json of the run; BOX_LABEL required)
 # local_1m, c1, c2 and ext run the configs/*-0.10.yaml variants; remote_filtered keeps its index (remote_filtered_keep.yaml).
 # No key sits in any environment: remote legs read it from the file $EE_ENV. Finished phases leave $STATE/done-<phase>.
@@ -174,6 +176,9 @@ phase() {
             cmp "$HOME/ab/A/pg_pinecone.control" "$HOME/ab/B/pg_pinecone.control"
             for f in "$HOME"/ab/A/*.sql; do diff -q <(sql "$f") <(sql "$HOME/ab/B/$(basename "$f")"); done
             ;;
+        i160p_prep) for c in native_partitions_1m native_partitions_10m; do env -u PINECONE_API_KEY "$PY" run.py --config "configs/$c.yaml" --prep-only -v; done ;;
+        i160p_1m) ab_use B; run i160p1m native_partitions_1m ;;
+        i160p_10m) ab_use B; run i160p10m native_partitions_10m ;;
         w10m_prep) for c in ab_native_10m local_10m_0.15; do env -u PINECONE_API_KEY "$PY" run.py --config "configs/$c.yaml" --prep-only -v; done ;;
         w10m) ab_use B; run w10m local_10m_0.15 ;;
         i157_prep) for c in local_10m_0.15 native_1pct_10m native_bounded_10m; do env -u PINECONE_API_KEY "$PY" run.py --config "configs/$c.yaml" --prep-only -v; done ;;
