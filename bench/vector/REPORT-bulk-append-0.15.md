@@ -18,19 +18,19 @@ Recall@10 against exact truth over the rows live after the append. Box facts: `b
    105 s (16 s COPY, 89 s build) against 184 s appending; FP32 hnsw 186 s against 2,204 s; FP16 hnsw 150 s against 2,236 s. The
    rebuilt native index reads 0.969 against the appended one's 0.942; the hnsw indexes read the same either way (within 0.012).
    The advice to load first and build after holds, and for hnsw it is worth 12 to 15x.
-3. **Appending does not cost recall.** Every system reads the same or higher after +10 % and +100 %, at every sweep value.
-   Native: 0.928 at the base, 0.928 after +10 %, 0.942 after +100 %, 0.969 after a REINDEX (`index_drift` 0.09 and 0.50).
+3. **Appending does not cost recall.** After +10 % every system reads within 0.013 of its base (hnsw 0.857 against 0.870 at
+   worst, FP16 at `ef_search` 40); after +100 % every system reads higher at every sweep value. Native: 0.928 at the base, 0.928 after +10 %, 0.942 after +100 %, 0.969 after a REINDEX (`index_drift` 0.09 and 0.50).
 4. **A skewed append keeps recall in its region; a REINDEX after it calibrates lower.** After the skewed +1M, native reads
    0.941 overall and 0.973 on the 118 queries in the region. A REINDEX then calibrates on the table's rows, now dense in that
-   region, to 17 lists (27 after an even append) and reads 0.950 and 0.958. hnsw at `ef_search` 80: 0.951 overall, 0.975 (FP32)
-   and 0.977 (FP16) in the region.
+   region, to 17 lists (27 after an even append) and reads 0.950 and 0.958. hnsw at `ef_search` 80: 0.951 (FP32) and 0.953 (FP16)
+   overall, 0.975 and 0.977 in the region.
 5. **Native writes the least WAL per appended row; most of it is the index's.** WAL per row: native 10.5 KB, FP16 hnsw 10.8 to
    12.2 KB, FP32 hnsw 14.0 to 14.9 KB. The heap's share is about 3.7 KB (native's load-then-build cell, whose build writes 0.13
    GB). So native's index writes about 6.8 KB of WAL per row while it grows by 130 bytes a row, the same per row at +10 % and
    +100 %; hnsw grows 2 to 4 KB a row.
 6. **Searches barely slow the appends; the appends barely slow hnsw's searches.** Native's append rate drops 1 to 3 % beside
    4 search clients, hnsw's 0 to 17 %. Search throughput: native 2,847 QPS alone, 2,833 during the +10 % appends and 2,559
-   (p99 1.86 to 3.02 ms) during the +1M COPY; hnsw 3,439 (FP32) and 3,182 (FP16) alone, within 3 % during every append.
+   during the +1M COPY (p99 3.02 ms against 1.86 alone); hnsw 3,439 (FP32) and 3,182 (FP16) alone, within 3 % during every append.
 7. **COPY beats INSERT only for native.** Native 5,512 against 4,019 rows/s; hnsw within 10 %, where the graph insert dominates.
 
 ## Base (1M rows)
@@ -57,10 +57,11 @@ Rows/s, WAL bytes per appended row, recall@10 after (native at `rescore_multipli
 | +1M COPY | 5,448 (184 s), 10.5 KB, 0.942 | 454 (2,204 s), 14.9 KB, 0.894 / 0.948 / 0.976 | 447 (2,236 s), 10.9 KB, 0.895 / 0.941 / 0.973 |
 | +1M COPY, 4 search clients | 5,313 (188 s), 10.5 KB, 0.942 | 425 (2,354 s), 14.9 KB, 0.900 / 0.947 / 0.976 | 453 (2,206 s), 10.8 KB, 0.889 / 0.942 / 0.973 |
 | +1M COPY, skewed | 5,377 (186 s), 10.5 KB, 0.941 | 388 (2,576 s), 14.8 KB, 0.892 / 0.951 / 0.979 | 447 (2,238 s), 10.8 KB, 0.893 / 0.953 / 0.976 |
-| Drop, +1M COPY, build | 105 s (16 + 89), 3.7 KB, 0.969 | 186 s (16 + 170), 10.3 KB, 0.894 / 0.943 / 0.974 | 150 s (16 + 133), 7.2 KB, 0.883 / 0.948 / 0.974 |
+| Drop, +1M COPY, build (WAL includes the build) | 105 s (16 + 89), 3.7 KB, 0.969 | 186 s (16 + 170), 10.3 KB, 0.894 / 0.943 / 0.974 | 150 s (16 + 133), 7.2 KB, 0.883 / 0.948 / 0.974 |
 
 Index growth: native 0.01 GB at +100k and 0.13 GB at +1M; FP32 hnsw 0.41 and 4.09 GB; FP16 hnsw 0.20 and 2.05 GB. The table
-grows 0.42 and 4.22 GB for all three. (The JSON's `heap_growth` is `pg_total_relation_size` and includes the index.)
+grows 0.42 and 4.22 GB for all three. (In this run's JSON, from `7f61f75`, `heap_growth` is `pg_total_relation_size` and includes the index; the table's growth
+above is it minus `index_growth`. Later commits record the table alone.)
 
 Skewed region (118 of 500 queries): native 0.973 after the append, 0.958 after a REINDEX; FP32 hnsw 0.914 / 0.975 / 0.986; FP16
 hnsw 0.918 / 0.977 / 0.990.

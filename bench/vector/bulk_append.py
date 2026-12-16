@@ -101,6 +101,10 @@ def rel_size(conn, rel: str) -> int:
     return int(conn.execute("SELECT pg_total_relation_size(%s)", (rel,)).fetchone()[0])
 
 
+def table_size(conn) -> int:
+    return int(conn.execute("SELECT pg_table_size(%s)", (TABLE,)).fetchone()[0])
+
+
 def measure(dsn: str, system, metric: str, queries, gt, sweep_values, region=None) -> list[dict]:
     op = distance_operator(metric)
     out = []
@@ -228,7 +232,7 @@ def run_cell(pg, system, cfg, cell, vectors, queries, ids, gt, region, sweep, id
         rec["total_seconds"] = rec["append_seconds"] + rec["build"]["build_seconds"]
     with pg.connect() as conn:
         wal = int(conn.execute("SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), %s)", (lsn,)).fetchone()[0])
-        heap, isz = rel_size(conn, TABLE), rel_size(conn, idx)
+        heap, isz = table_size(conn), rel_size(conn, idx)
         conn.execute(f"ANALYZE {TABLE}")
         if system.kind == "pg_pinecone_native":
             rec["index_drift"] = dict(zip(
@@ -290,7 +294,7 @@ def run(cfg: dict, data_dir: str | None, prep_only: bool, out: Path) -> dict | N
             with pg.connect() as conn:
                 conn.execute(f"VACUUM ANALYZE {TABLE}")
                 results["versions"] = dict(conn.execute("SELECT extname, extversion FROM pg_extension").fetchall())
-                base = dict(rows=base_n, heap=rel_size(conn, TABLE), index=rel_size(conn, idx))
+                base = dict(rows=base_n, heap=table_size(conn), index=rel_size(conn, idx))
             base["recall"] = measure(pg.dsn(), system, metric, queries, base_gt, sweep)
             secs = float(cfg.get("search_alone_seconds", 30))
             with SearchLoad(pg.dsn(), system, metric, queries, sweep[0], int(cfg["search_clients"])) as load:
