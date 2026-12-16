@@ -284,7 +284,7 @@ pub(crate) struct ListLayout {
     pub(crate) end: usize,
 }
 
-#[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))] // test seams
+#[cfg_attr(not(test), allow(dead_code))] // test seams
 pub(crate) fn list_layout(n_in_page: usize, code_bytes: usize, has_filter: bool) -> ListLayout {
     Geometry::new(code_bytes, has_filter).layout(n_in_page)
 }
@@ -320,7 +320,7 @@ pub(crate) struct ListBody {
 }
 
 impl ListBody {
-    #[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))] // test seam: the current format
+    #[cfg_attr(not(test), allow(dead_code))] // test seam: the current format
     pub(crate) fn with_capacity(has_filter: bool, code_bytes: usize, records: usize) -> ListBody {
         ListBody::for_geometry(Geometry::new(code_bytes, has_filter), records)
     }
