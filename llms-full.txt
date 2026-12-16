@@ -250,7 +250,7 @@ has to follow the restart immediately. Within a cycle:
   part of it applied by hand.
 - **An on-disk layout change bumps the index format version.** The access-method metapage carries
   `format_version` (`FORMAT_VERSION` in `local/metapage.rs`; 0.9 pages hold zero there, read as 1; 0.10
-  writes 3). A change to the layout of any index page bumps it and adds a reader branch for the old
+  writes 3; format 4 moves the list-page arrays to fixed offsets and keeps a reader for 3, `PACKED_FORMAT`). A change to the layout of any index page bumps it and adds a reader branch for the old
   format or a refusal, per entry point: a build meeting a newer format raises 55000 `REINDEX it` rather
   than misread it; an older native format (0.10 refuses 1 and 2: the sketch codes) is refused by
   `MetaPage::needs_reindex` at the planner, the scan, the insert, VACUUM and the maintenance readers, and
@@ -1031,7 +1031,7 @@ every GUC, every function's mode/engine support, the error-message table, and kn
 
 ### Native engine: RaBitQ codes
 
-Since 0.10 a native index stores each vector as a RaBitQ code (Gao and Long, SIGMOD 2024; implemented clean-room from the paper): one bit per dimension of the column padded up to a multiple of 64 and to at least 256 (`D`: 768 bits, 96 bytes, at 768 dimensions; 256 bits, 32 bytes, at 24 or 128), taken from the vector's offset to the centroid of its list after a seeded random rotation. A record is the code, three floats (`rnorm`, `dot`, `rc`: 12 bytes), the code's popcount (`pb`, 2 bytes) and the heap TID: 116 bytes at 768 dimensions, 125 with a filter column; 52 and 61 bytes up to 256 dimensions (0.9.0 stored a sketch of 512 bits up to 256 dimensions, 1,024 above). The pages are on-disk format 3, page layout 1 (see [Index format version](#index-format-version)).
+Since 0.10 a native index stores each vector as a RaBitQ code (Gao and Long, SIGMOD 2024; implemented clean-room from the paper): one bit per dimension of the column padded up to a multiple of 64 and to at least 256 (`D`: 768 bits, 96 bytes, at 768 dimensions; 256 bits, 32 bytes, at 24 or 128), taken from the vector's offset to the centroid of its list after a seeded random rotation. A record is the code, three floats (`rnorm`, `dot`, `rc`: 12 bytes), the code's popcount (`pb`, 2 bytes) and the heap TID: 116 bytes at 768 dimensions, 125 with a filter column; 52 and 61 bytes up to 256 dimensions (0.9.0 stored a sketch of 512 bits up to 256 dimensions, 1,024 above). The pages are on-disk format 4 (see [Index format version](#index-format-version)).
 
 A scan rotates the query once, quantises it to 4 bits per coordinate once per probed list, and scores the records of a list a block at a time with table lookups over their codes (AVX-512, AVX2 or NEON, else scalar, chosen when the backend first scans; [blocked scan](#native-engine-blocked-scan-and-error-bound-early-stop)). The estimate is unbiased and comes with an error bound: the scan keeps the best `pool` records by estimated distance ([calibrated](#native-engine-calibrated-defaults) per index) and rescores them exactly (in the first batch of `auto`, best estimate first, stopping once the bound shows the rest cannot enter the top rows).
 
@@ -1044,7 +1044,7 @@ A scan rotates the query once, quantises it to 4 bits per coordinate once per pr
 
 ### Native engine: blocked scan and error-bound early stop
 
-**Blocks.** A list page stores its codes in blocks of 64, 32 or 16 records, byte-interleaved: one vector load reads the same byte of every record of a block. A 64-record block of 768-d codes is 6 KB, so a page holds one block, and a block of 1,024-d codes would not fit a page at all. The block is therefore the widest of 64, 32 and 16 records that fits the most records on a page. Block width, records a page, and records a page before blocks: 64 / 64 / 71 at 768 dimensions, 32 / 32 / 38 at 1,536, 16 / 48 / 55 at 1,024, 16 / 16 / 29 at 2,048, 32 / 150 / 163 at 256 and below. The last block of a page is zero-padded (`n_in_page` counts live records) and the code area starts on a cache line of the page buffer. VACUUM compacts a page and rebuilds its blocks, an insert rewrites the page. Indexes built before this layout are refused with `REINDEX` ([Index format version](#index-format-version)); a native index is about 10 % larger at 768 dimensions.
+**Blocks.** A list page stores its codes in blocks of 64, 32 or 16 records, byte-interleaved: one vector load reads the same byte of every record of a block. A 64-record block of 768-d codes is 6 KB, so a page holds one block, and a block of 1,024-d codes would not fit a page at all. The block is therefore the widest of 64, 32 and 16 records that fits the most records on a page. Block width, records a page, and records a page before blocks: 64 / 64 / 71 at 768 dimensions, 32 / 32 / 38 at 1,536, 16 / 48 / 55 at 1,024, 16 / 16 / 29 at 2,048, 32 / 150 / 163 at 256 and below. The last block of a page is zero-padded (`n_in_page` counts live records) and the code area starts on a cache line of the page buffer. VACUUM compacts a page and rebuilds its blocks. From format 4 each array of a page has room for the page's capacity at a fixed offset, so an insert writes only its record's bytes and the WAL carries those (321 bytes a row against 4,181 at 256 dimensions in the test suite); format 3 (0.10 to 0.15) packs the arrays, so an insert rewrote and logged the whole page. Indexes built before this layout are refused with `REINDEX` ([Index format version](#index-format-version)); a native index is about 10 % larger at 768 dimensions.
 
 **Scan.** For each probed list the 4-bit query is expanded into one 16-entry table per four coordinates; the kernel then adds one table entry per nibble of a record's code, 16 to 64 records at a time. The sum is the integer the four AND+popcount passes gave, so estimates, keys and bounds are bit-identical to the one-record-at-a-time path (the build's calibration still uses that path). On one core it takes 2.0 (AVX-512), 2.7 (AVX2) and 2.4 (NEON) ns a record at 768 dimensions against 14.4, 20.5 and 7.4 ns (Ice Lake and M4 Max, `bench/vector/kernels`). The scan keeps the `pool` best candidates by estimate in a bounded buffer: once it is full, a block none of whose estimates beats its worst costs no candidate work. A pushed key (mode H) is tested per block from the stored filter values, and a block without a qualifying record is not scored.
 
@@ -1462,11 +1462,14 @@ rows.
 ### Index format version
 
 An access-method index records its on-disk format in its metapage: 0.9 indexes read as format 1, a
-`CREATE INDEX` or `REINDEX` by 0.10 writes 3 (RaBitQ codes), and `pinecone.index_format(idx)` returns
+`CREATE INDEX` or `REINDEX` by 0.10 to 0.15 writes 3 (RaBitQ codes), by later releases 4 (the same codes, each
+list-page array at a fixed offset, so an insert logs only its record), and `pinecone.index_format(idx)` returns
 `(format_version, readable)` (once Postgres has restarted onto 0.10). `ALTER EXTENSION pg_pinecone UPDATE`
 rewrites no index. What an older one does depends on its engine:
 
-- **A remote-mode index** carries no codes: it keeps working at any older format, and `REINDEX` stamps 3 (it
+- **A native index of format 3** (0.10 to 0.15) keeps working: it is read and appended to as before, each insert
+  logging its whole list page, and `REINDEX` writes format 4. `index_format` reports `(3, true)`.
+- **A remote-mode index** carries no codes: it keeps working at any older format, and `REINDEX` stamps 4 (it
   empties and refills its namespace, as any REINDEX of it does).
 - **A native index of an older page layout** (format 3, layout 0: built by a 0.10 development snapshot
   before the code blocks; none was released) is refused like one of an older format, with
@@ -1476,7 +1479,7 @@ rewrites no index. What an older one does depends on its engine:
 - **A native index below 3** (every one 0.9.0 built) holds sketch codes this build cannot score, so it is
   **offline until `REINDEX`**, from the restart on. The planner walks away from it (one WARNING per backend
   and index); a scan, forced or chosen, and every `INSERT` into its table raise SQLSTATE 55000,
-  `pg_pinecone index '...' has format version N (this build reads 3): REINDEX it`; `VACUUM` skips it with a
+  `pg_pinecone index '...' has format version N (this build reads 3 and 4): REINDEX it`; `VACUUM` skips it with a
   WARNING and completes; `index_drift`, `schedule_maintenance` and `maintenance_status()` still answer, with
   a WARNING; `promote_index` and `set_engine(.., 'remote')` refuse it. `index_format` never raises: it
   answers `readable = false`. `ALTER EXTENSION pg_pinecone UPDATE` prints a WARNING listing these indexes.
@@ -3099,7 +3102,7 @@ To move an index created before 0.11.0 to native: `SELECT pinecone.set_engine('d
 ([engine lifecycle](#engine-lifecycle-pineconecreate_index--set_engine--promote_index--demote_index)). The 0.11.0 update
 also deletes the registry rows 0.10.0 kept for HNSW indexes dropped under it, which made `create_index` refuse their tables.
 
-**A native index of an older on-disk format is offline from the restart until `REINDEX`.** A release that changes the format says so in its changelog (0.10.0 writes format 3; under `pg_pinecone` nothing older exists, so this first applies at the next format change): a native index built before it cannot be read by the new library. Per entry point: the planner stops choosing it (one WARNING per backend, naming the index); a scan that is forced, and every `INSERT` into its table, fail with `pg_pinecone index '...' has format version 1 (this build reads 3): REINDEX it` (SQLSTATE 55000); `VACUUM` skips it with a WARNING and completes; `pinecone.index_format()` says `readable = false` and never raises. `ALTER EXTENSION pg_pinecone UPDATE` prints a WARNING listing these indexes. Rebuild them right after the update:
+**A native index of an older on-disk format is offline from the restart until `REINDEX`.** A release that changes the format says so in its changelog (0.10.0 writes format 3; under `pg_pinecone` nothing older exists, so this first applies at the next format change): a native index built before it cannot be read by the new library. Per entry point: the planner stops choosing it (one WARNING per backend, naming the index); a scan that is forced, and every `INSERT` into its table, fail with `pg_pinecone index '...' has format version 1 (this build reads 3 and 4): REINDEX it` (SQLSTATE 55000); `VACUUM` skips it with a WARNING and completes; `pinecone.index_format()` says `readable = false` and never raises. `ALTER EXTENSION pg_pinecone UPDATE` prints a WARNING listing these indexes. Rebuild them right after the update:
 
 ```sql
 SELECT * FROM pinecone.reindex_native_indexes(dry_run => true);   -- (index_name, 'stale'): what it would rebuild

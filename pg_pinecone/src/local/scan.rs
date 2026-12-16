@@ -1394,7 +1394,7 @@ unsafe fn scan_list(
         // Worked out once per list: every page of an index has the same geometry. A width the
         // metapage validation let through cannot fail it.
         let geometry = match Geometry::checked(meta.code_bytes(), meta.has_filter()) {
-            Ok(geometry) => geometry,
+            Ok(geometry) => geometry.with_fixed_slots(meta.list_geometry().fixed),
             Err(problem) => {
                 crate::backend::corrupt!(index, "pg_pinecone: corrupt metapage — {problem}")
             }
@@ -1988,7 +1988,7 @@ unsafe fn mode_l_scan(
     pred: &Predicate,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
     unsafe {
-        let code_bytes = meta.code_bytes();
+        let geo = meta.list_geometry();
         let mut matches: Vec<pg_sys::ItemPointerData> = Vec::new();
         let max_hops = metapage::max_chain_hops(index);
 
@@ -2020,7 +2020,7 @@ unsafe fn mode_l_scan(
                 let contents = pg_sys::PageGetContents(page) as *const u8;
                 let buf = std::slice::from_raw_parts(contents, metapage::usable_page_bytes());
 
-                let list_page = match ListPage::parse(buf, code_bytes, meta.has_filter()) {
+                let list_page = match ListPage::parse_with(buf, &geo) {
                     Ok(list_page) => list_page,
                     Err(problem) => {
                         pg_sys::UnlockReleaseBuffer(buffer);

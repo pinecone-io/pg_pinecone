@@ -52,7 +52,7 @@ has to follow the restart immediately. Within a cycle:
   part of it applied by hand.
 - **An on-disk layout change bumps the index format version.** The access-method metapage carries
   `format_version` (`FORMAT_VERSION` in `local/metapage.rs`; 0.9 pages hold zero there, read as 1; 0.10
-  writes 3). A change to the layout of any index page bumps it and adds a reader branch for the old
+  writes 3; format 4 moves the list-page arrays to fixed offsets and keeps a reader for 3, `PACKED_FORMAT`). A change to the layout of any index page bumps it and adds a reader branch for the old
   format or a refusal, per entry point: a build meeting a newer format raises 55000 `REINDEX it` rather
   than misread it; an older native format (0.10 refuses 1 and 2: the sketch codes) is refused by
   `MetaPage::needs_reindex` at the planner, the scan, the insert, VACUUM and the maintenance readers, and

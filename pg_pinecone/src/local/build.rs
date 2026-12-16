@@ -726,8 +726,8 @@ unsafe fn write_flat(shape: &Shape, total: usize, rebuild: bool) {
                 heap_attnum: shape.heap_attnum,
                 dim: shape.dim,
                 n_lists: 0,
-                format: metapage::FORMAT_VERSION,
-                layout: metapage::LAYOUT_VERSION,
+                format: build_format().format,
+                layout: build_format().layout,
                 rotation_rounds: shape.rotation_rounds,
                 bq_bits: shape.bq_bits,
                 code_bits: shape.code_bits,
@@ -808,8 +808,8 @@ unsafe fn write_clustered(
                 heap_attnum: shape.heap_attnum,
                 dim,
                 n_lists: n_lists as u32,
-                format: metapage::FORMAT_VERSION,
-                layout: metapage::LAYOUT_VERSION,
+                format: build_format().format,
+                layout: build_format().layout,
                 rotation_rounds: shape.rotation_rounds,
                 bq_bits: shape.bq_bits,
                 code_bits: shape.code_bits,
@@ -907,6 +907,19 @@ fn scaled_rows(rows_seen: usize, blocks_read: usize, nblocks: u32) -> usize {
     }
     (rows_seen as f64 / blocks_read as f64 * nblocks as f64).round() as usize
 }
+
+/// The format a build writes: the current one, or format 3 in a test of the indexes 0.15 built.
+fn build_format() -> metapage::Stored {
+    #[cfg(feature = "pg_test")]
+    if FORCE_FORMAT_3.load(std::sync::atomic::Ordering::Relaxed) {
+        return metapage::PACKED_FORMAT;
+    }
+    metapage::Stored::CURRENT
+}
+
+#[cfg(feature = "pg_test")]
+pub(crate) static FORCE_FORMAT_3: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(feature = "pg_test")]
 pub(crate) static FORCE_BOUNDED: std::sync::atomic::AtomicBool =
@@ -1592,7 +1605,9 @@ unsafe fn write_list_pages(
             INVALID_BLOCK
         };
 
-        let mut body = ListBody::with_capacity(source.has_filter, source.code_bytes, end - start);
+        let geo = pages::Geometry::new(source.code_bytes, source.has_filter)
+            .with_fixed_slots(build_format() == metapage::Stored::CURRENT);
+        let mut body = ListBody::for_geometry(geo, end - start);
         for &row in &rows[start..end] {
             body.push(&source.record(row as usize));
         }
