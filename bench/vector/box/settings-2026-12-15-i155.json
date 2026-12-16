@@ -1,0 +1,80 @@
+{
+ "label": "2026-12-15-i155",
+ "captured_at": "2026-12-16 02:37:21 UTC",
+ "host": {
+  "kernel": "7.0.0-1014-aws",
+  "os": "Ubuntu 24.04.5 LTS",
+  "cpu": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+  "vcpus": 16,
+  "mem_kib": "129799556",
+  "instance_type": "r6id.4xlarge",
+  "az": "us-east-1a",
+  "ami_id": "ami-0fa5967347d08d2df",
+  "ami_name": null
+ },
+ "postgres": {
+  "server": "postgres (PostgreSQL) 17.12 (Ubuntu 17.12-1.pgdg24.04+1)",
+  "packages": "postgresql-17=17.12-1.pgdg24.04+1\npostgresql-17-pgvector=0.8.7-1.pgdg24.04+2\npostgresql-client-17=17.12-1.pgdg24.04+1\npostgresql-common=297.pgdg24.04+1"
+ },
+ "pg_pinecone": {
+  "tarball_sha256": {
+   "pg_pinecone-0.15.0-pg17-linux-x86_64.tar.gz": "892bcb14298f478cf6d95b98947c8600d7d7e1ffaaf2f67382837efc02e55040"
+  },
+  "so_sha256_installed": "e8d4025e485a8bb049d152ad90d23dba4df9a1fe95b2c0edfaae4c308861c64b"
+ },
+ "python": {
+  "version": "3.12.3",
+  "pip_freeze": [
+   "h5py==3.16.0",
+   "numpy==2.5.5",
+   "pgvector==0.5.1",
+   "psycopg==3.3.10",
+   "psycopg-binary==3.3.10",
+   "PyYAML==6.0.5",
+   "typing_extensions==4.16.0"
+  ]
+ },
+ "postgres18": null,
+ "dataset_sha256": {},
+ "harness_sha": "7f61f75630da06a812af50c315d7e7c9abcd8ff3",
+ "tuned_conf": "# Tuned config for the AWS r6id.4xlarge box (16 vCPU, 128 GB, NVMe instance store, Ubuntu 24.04, PGDG Postgres 17):\n# the Linux sibling of pg/tuned.conf, selected with BENCH_TUNED_CONF. Memory, planner and jit settings follow\n# box/postgresql.bench.conf (the same box recipe); the rest keeps this harness's throwaway-instance\n# choices (durability traded for speed, autovacuum off, deterministic plans).\n# Several clusters can run at once (a remote config's `postgres:` block lowers shared_buffers).\n\nshared_buffers = 32GB\neffective_cache_size = 96GB\nmaintenance_work_mem = 8GB\nwork_mem = 256MB\nmax_worker_processes = 24\nmax_parallel_workers = 16\nmax_parallel_maintenance_workers = 8\n\nfsync = off\nsynchronous_commit = off\nfull_page_writes = off\nwal_level = minimal\nmax_wal_senders = 0\nwal_buffers = 64MB\nmin_wal_size = 4GB\nmax_wal_size = 64GB\ncheckpoint_timeout = 30min\ncheckpoint_completion_target = 0.9\n\nmax_connections = 200\n\nrandom_page_cost = 1.1\neffective_io_concurrency = 200\njit = off\ntrack_io_timing = on\n\nlogging_collector = off\nlog_min_messages = warning\nlog_line_prefix = '%m [%p] %q%a '\n\nautovacuum = off\n",
+ "pinecone_api_version": {
+  "vector data plane (pg_pinecone-client)": "2026-04",
+  "control plane (REST helper)": "2026-07"
+ },
+ "runs": {
+  "bulk_append_1m_20261215T213915Z.json": {
+   "run_name": null,
+   "started": "2026-12-15T21:39:26.011911+00:00",
+   "wall_seconds": null,
+   "stamps": null,
+   "postgres_overrides": {
+    "maintenance_work_mem": "8GB",
+    "min_wal_size": "1GB",
+    "max_wal_size": "16GB",
+    "fsync": "on",
+    "synchronous_commit": "on",
+    "full_page_writes": "on",
+    "wal_level": "replica",
+    "max_wal_senders": 10
+   },
+   "pg_settings": null,
+   "machine": null
+  },
+  "smoke_bulk_append_20261215T213823Z.json": {
+   "run_name": null,
+   "started": "2026-12-15T21:38:23.785286+00:00",
+   "wall_seconds": null,
+   "stamps": null,
+   "postgres_overrides": {
+    "fsync": "on",
+    "synchronous_commit": "on",
+    "full_page_writes": "on",
+    "wal_level": "replica",
+    "max_wal_senders": 10
+   },
+   "pg_settings": null,
+   "machine": null
+  }
+ }
+}
