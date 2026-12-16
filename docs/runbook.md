@@ -741,7 +741,7 @@ also deletes the registry rows 0.10.0 kept for HNSW indexes dropped under it, wh
 ```sql
 SELECT * FROM pinecone.reindex_native_indexes(dry_run => true);   -- (index_name, 'stale'): what it would rebuild
 SELECT * FROM pinecone.reindex_native_indexes();                  -- REINDEX INDEX for each, as the caller: 'rebuilt'
-SELECT * FROM pinecone.index_format('docs_idx');                  -- 3 | t
+SELECT * FROM pinecone.index_format('docs_idx');                  -- 4 | t
 ```
 
 An index dropped or renamed while the call runs (a rebuild takes minutes) comes back `skipped` and the others are rebuilt; any other error aborts the call. The helper is one transaction: each rebuilt index keeps its `AccessExclusiveLock` (and the table a `ShareLock`) until the call returns, so writes to a table with a rebuilt index stay blocked for the rest of the run. To release them one index at a time, run the statements separately (in `psql`, `\gexec` runs each row as its own statement):
