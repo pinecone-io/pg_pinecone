@@ -92,11 +92,11 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-pgrx
-          key: cargo-pgrx-0.19.2-${{ runner.os }}-${{ runner.arch }}
+          key: cargo-pgrx-0.19.5-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install cargo-pgrx
         if: steps.cargo-pgrx-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-pgrx --version 0.19.2 --locked --force
+        run: cargo install cargo-pgrx --version 0.19.5 --locked --force
 
       - name: cargo pgrx init
         run: cargo pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
@@ -181,11 +181,11 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-pgrx
-          key: cargo-pgrx-0.19.2-${{ runner.os }}-${{ runner.arch }}
+          key: cargo-pgrx-0.19.5-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install cargo-pgrx
         if: env.UPGRADE_BASES != '' && steps.cargo-pgrx-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-pgrx --version 0.19.2 --locked --force
+        run: cargo install cargo-pgrx --version 0.19.5 --locked --force
 
       - name: cargo pgrx init
         if: env.UPGRADE_BASES != ''

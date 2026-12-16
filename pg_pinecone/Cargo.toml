@@ -19,7 +19,7 @@ pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
 pg_test = ["dep:tokio", "dep:ureq", "dep:wiremock"]
 
 [dependencies]
-pgrx = "=0.19.2"
+pgrx = "=0.19.5"
 pg_pinecone-client = { path = "../pg_pinecone-client" }
 serde_json = "1.0.151"
 tokio = { version = "1.53.1", features = ["rt", "sync"], optional = true }
@@ -27,4 +27,4 @@ ureq = { version = "3.3.0", features = ["json"], optional = true }
 wiremock = { version = "0.6.5", optional = true }
 
 [dev-dependencies]
-pgrx-tests = "=0.19.2"
+pgrx-tests = "=0.19.5"

@@ -55,7 +55,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  PGRX_VERSION: 0.19.2
+  PGRX_VERSION: 0.19.5
   IMAGE: pineconeteam/pg_pinecone
   # No real tag on a dry-run PR — "dry-run" is a safe, slash-free stand-in
   # (it only ever names a build artifact that never reaches a release).
