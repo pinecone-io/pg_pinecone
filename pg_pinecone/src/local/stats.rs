@@ -223,7 +223,7 @@ pub(crate) unsafe fn read(index: pg_sys::Relation, block: pg_sys::BlockNumber) -
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
         let page = pg_sys::BufferGetPage(buffer);
         let contents = pg_sys::PageGetContents(page) as *const u8;
         let buf = std::slice::from_raw_parts(contents, metapage::usable_page_bytes());
@@ -259,7 +259,7 @@ pub(crate) unsafe fn test_corrupt_n_entries(
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
         let contents = pg_sys::PageGetContents(page).cast::<u8>();

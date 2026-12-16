@@ -1000,7 +1000,10 @@ unsafe fn exact_scan_all(
         if matches!(filter, FilterState::MatchNothing) {
             return Vec::new();
         }
+        #[cfg(not(feature = "pg19"))]
         let sscan = pg_sys::table_beginscan(heap, snapshot, 0, std::ptr::null_mut());
+        #[cfg(feature = "pg19")]
+        let sscan = pg_sys::table_beginscan(heap, snapshot, 0, std::ptr::null_mut(), 0);
         let slot = pg_sys::table_slot_create(heap, std::ptr::null_mut());
 
         let mut out = Vec::new();
@@ -1189,7 +1192,7 @@ pub(crate) unsafe fn cached_directory(index: pg_sys::Relation, meta: &MetaPage) 
                 pg_sys::ReadBufferMode::RBM_NORMAL,
                 std::ptr::null_mut(),
             );
-            pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+            pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
             let page = pg_sys::BufferGetPage(buffer);
             let contents = pg_sys::PageGetContents(page) as *const u8;
             let buf = std::slice::from_raw_parts(contents, metapage::usable_page_bytes());
@@ -1425,7 +1428,7 @@ unsafe fn scan_list(
                 pg_sys::ReadBufferMode::RBM_NORMAL,
                 std::ptr::null_mut(),
             );
-            pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+            pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
             let page = pg_sys::BufferGetPage(buffer);
             let contents = pg_sys::PageGetContents(page) as *const u8;
             let bytes = std::slice::from_raw_parts(contents, metapage::usable_page_bytes());
@@ -1535,7 +1538,10 @@ unsafe fn rescore_and_sort(
     tids: impl Iterator<Item = pg_sys::ItemPointerData>,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
     unsafe {
+        #[cfg(not(feature = "pg19"))]
         let fetch = pg_sys::table_index_fetch_begin(heap);
+        #[cfg(feature = "pg19")]
+        let fetch = pg_sys::table_index_fetch_begin(heap, 0);
         let slot = pg_sys::table_slot_create(heap, std::ptr::null_mut());
         // One scratch for the whole rescore (see `fetch_vector_into`).
         let mut scratch = vec![0f32; meta.dim as usize];
@@ -1574,7 +1580,10 @@ unsafe fn rescore_candidates(
     prune: bool,
 ) -> (blockscan::Outcome, Vec<(pg_sys::ItemPointerData, f32)>) {
     unsafe {
+        #[cfg(not(feature = "pg19"))]
         let fetch = pg_sys::table_index_fetch_begin(heap);
+        #[cfg(feature = "pg19")]
+        let fetch = pg_sys::table_index_fetch_begin(heap, 0);
         let slot = pg_sys::table_slot_create(heap, std::ptr::null_mut());
         // One scratch for the whole rescore (see `fetch_vector_into`).
         let mut scratch = vec![0f32; meta.dim as usize];
@@ -2015,7 +2024,7 @@ unsafe fn mode_l_scan(
                     pg_sys::ReadBufferMode::RBM_NORMAL,
                     std::ptr::null_mut(),
                 );
-                pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+                pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
                 let page = pg_sys::BufferGetPage(buffer);
                 let contents = pg_sys::PageGetContents(page) as *const u8;
                 let buf = std::slice::from_raw_parts(contents, metapage::usable_page_bytes());
@@ -2068,7 +2077,7 @@ pub(crate) unsafe fn test_corrupt_directory_n_entries(
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
         let contents = pg_sys::PageGetContents(page).cast::<u8>();

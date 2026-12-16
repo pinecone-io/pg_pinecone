@@ -13,6 +13,8 @@
   source (PGXN, Docker, CONTRIBUTING) needs `cargo-pgrx` 0.19.5. No catalog change.
 - **Tests and PGXN metadata target pgvector 1.0.0.** The Docker images already ship it (their
   `pgvector/pgvector` base); `install-pgvector.sh` and `META.json`'s recommended version move from 0.8.6. No code change.
+- **PostgreSQL 19 support.** Release tarballs and the Docker images (`pg19` tag) cover Postgres 19, and CI tests it.
+  `latest` stays on 18. There's no upgrade test on 19 yet, since no earlier release was built for it. No catalog change.
 
 ## 0.15.0 — 2026-12-14
 

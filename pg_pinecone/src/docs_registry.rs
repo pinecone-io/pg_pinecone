@@ -64,7 +64,7 @@ fn tables_owner() -> pg_sys::Oid {
         let schema = pg_sys::get_namespace_oid(c"pinecone".as_ptr(), false);
         let relid = pg_sys::get_relname_relid(c"doc_tables".as_ptr(), schema);
         let tuple = pg_sys::SearchSysCache1(
-            pg_sys::SysCacheIdentifier::RELOID as i32,
+            pg_sys::SysCacheIdentifier::RELOID as _,
             relid.into_datum().expect("pg_sys::Oid is never SQL NULL"),
         );
         if tuple.is_null() {

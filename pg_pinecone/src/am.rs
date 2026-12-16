@@ -824,7 +824,7 @@ unsafe fn am_handler_owner(index: pg_sys::Relation) -> pg_sys::Oid {
     unsafe {
         let relam = (*(*index).rd_rel).relam;
         let am_tup = pg_sys::SearchSysCache1(
-            pg_sys::SysCacheIdentifier::AMOID as i32,
+            pg_sys::SysCacheIdentifier::AMOID as _,
             relam.into_datum().expect("pg_sys::Oid is never SQL NULL"),
         );
         if am_tup.is_null() {
@@ -1893,9 +1893,9 @@ unsafe extern "C-unwind" fn aminsert(
 unsafe fn tupdesc_attrs<'a>(tupdesc: pg_sys::TupleDesc) -> &'a [pg_sys::FormData_pg_attribute] {
     unsafe {
         let natts = (*tupdesc).natts as usize;
-        #[cfg(not(feature = "pg18"))]
+        #[cfg(not(any(feature = "pg18", feature = "pg19")))]
         let attrs = (*tupdesc).attrs.as_slice(natts);
-        #[cfg(feature = "pg18")]
+        #[cfg(any(feature = "pg18", feature = "pg19"))]
         let attrs =
             std::slice::from_raw_parts((*tupdesc).compact_attrs.as_ptr().add(natts).cast(), natts);
         attrs
@@ -2318,7 +2318,7 @@ unsafe extern "C-unwind" fn amcostestimate(
             *total = pg_sys::disable_cost;
             // PG18 no longer adds `disable_cost` for `enable_* = off`: it counts disabled nodes
             // ahead of cost, so only this keeps the path behind a disabled seqscan.
-            #[cfg(feature = "pg18")]
+            #[cfg(any(feature = "pg18", feature = "pg19"))]
             {
                 (*path).path.disabled_nodes += 1;
             }
