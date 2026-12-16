@@ -1617,7 +1617,7 @@ fn scan_block_for_live_roots(
     // closure-scoped-cleanup shape used throughout this module.
     unsafe {
         let buffer = pg_sys::ReadBuffer(heap, block);
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
         let result = scan_locked_page(
             buffer,
             relid,

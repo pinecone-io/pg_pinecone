@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17, 18]
+        pg: [17, 18, 19]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -112,7 +112,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17, 18]
+        pg: [17, 18, 19]
     steps:
       - uses: actions/download-artifact@v8
         with:

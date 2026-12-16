@@ -156,9 +156,9 @@ pub(crate) unsafe fn ambulkdelete_local(
 /// and dirtied so far reaches `vacuum_cost_limit` (a no-op outside VACUUM).
 fn vacuum_delay() {
     unsafe {
-        #[cfg(not(feature = "pg18"))]
+        #[cfg(not(any(feature = "pg18", feature = "pg19")))]
         pg_sys::vacuum_delay_point();
-        #[cfg(feature = "pg18")]
+        #[cfg(any(feature = "pg18", feature = "pg19"))]
         pg_sys::vacuum_delay_point(false);
     }
 }
@@ -198,7 +198,7 @@ pub(crate) unsafe fn read_list_heads(
                 pg_sys::ReadBufferMode::RBM_NORMAL,
                 std::ptr::null_mut(),
             );
-            pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+            pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
             let page = pg_sys::BufferGetPage(buffer);
             let contents = pg_sys::PageGetContents(page) as *const u8;
             let buf = std::slice::from_raw_parts(contents, usable_page_bytes());
@@ -274,7 +274,7 @@ unsafe fn sweep_page(
         // record appended behind the sweep's position is by definition a
         // freshly-inserted, live tuple — missed by THIS sweep, collected by
         // the next, exactly like any AM whose inserts race a VACUUM.
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
         let page = pg_sys::BufferGetPage(buffer);
         let contents = pg_sys::PageGetContents(page) as *const u8;
         let buf = std::slice::from_raw_parts(contents, usable_page_bytes());
@@ -405,7 +405,7 @@ pub(crate) unsafe fn debug_list_pages(
                     pg_sys::ReadBufferMode::RBM_NORMAL,
                     std::ptr::null_mut(),
                 );
-                pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+                pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
                 let page = pg_sys::BufferGetPage(buffer);
                 let contents = pg_sys::PageGetContents(page) as *const u8;
                 let buf = std::slice::from_raw_parts(contents, usable_page_bytes());
@@ -470,7 +470,7 @@ pub(crate) unsafe fn test_set_next_block(
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
         let contents = pg_sys::PageGetContents(page).cast::<u8>();
@@ -508,7 +508,7 @@ pub(crate) unsafe fn test_overwrite_filter_value(
                     pg_sys::ReadBufferMode::RBM_NORMAL,
                     std::ptr::null_mut(),
                 );
-                pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+                pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
                 let page = pg_sys::BufferGetPage(buffer);
                 let contents = pg_sys::PageGetContents(page) as *const u8;
                 let buf = std::slice::from_raw_parts(contents, usable_page_bytes());
