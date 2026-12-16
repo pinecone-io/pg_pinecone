@@ -630,7 +630,7 @@ SQL
 # deleted the one the base left for fx.t_gone; fx.t_loc's is track()'s), and set_engine(.., 'native') moves fx.t_dflt
 # to a native index under the same name.
 assert_pgvector_rows() {
-    local exact plan
+    local exact plan dflt_format
     [ "$(scalar "SELECT count(*) FROM pinecone.tables WHERE relid = 'fx.t_gone'::regclass")" = 0 ] \
         || fail "the update kept the registry row of fx.t_gone, whose hnsw index was dropped under $BASE_VERSION"
     [ "$(scalar "SELECT count(*) FROM pinecone.tables WHERE relid = 'fx.t_loc'::regclass AND engine = 'pgvector'")" = 1 ] \
@@ -647,8 +647,11 @@ assert_pgvector_rows() {
     sql -c "SELECT pinecone.create_index('fx.t_new_hnsw', 'embedding')" >/dev/null
     sql -c "SELECT pinecone.set_engine('fx.t_dflt', 'native')" -c "SELECT pinecone.set_engine('fx.t_dflt', 'native')" >/dev/null
     [ "$(index_ams fx.t_dflt)" = pinecone ] || fail "set_engine(.., 'native') left fx.t_dflt with '$(index_ams fx.t_dflt)'"
-    [ "$(index_format_of fx.t_dflt_embedding_pinecone_idx)" = "$HEAD_FORMAT|t" ] \
-        || fail "the native index set_engine built on fx.t_dflt is $(index_format_of fx.t_dflt_embedding_pinecone_idx), not $HEAD_FORMAT|t"
+    # A base whose default was already native built this index itself, and set_engine keeps it at the base's format.
+    dflt_format="$HEAD_FORMAT"
+    [ "$DFLT_AMS_BEFORE" != pinecone ] || dflt_format="$NATIVE_FORMAT"
+    [ "$(index_format_of fx.t_dflt_embedding_pinecone_idx)" = "$dflt_format|t" ] \
+        || fail "the native index on fx.t_dflt after set_engine(.., 'native') is $(index_format_of fx.t_dflt_embedding_pinecone_idx), not $dflt_format|t"
     [ "$(scalar "SELECT count(*) FROM pinecone.tables WHERE relid = 'fx.t_dflt'::regclass")" = 0 ] \
         || fail "set_engine(.., 'native') kept fx.t_dflt's registry row"
     plan="$(PGOPTIONS='-c enable_seqscan=off' sql -c "EXPLAIN (COSTS OFF) SELECT id FROM fx.t_dflt ORDER BY embedding <=> $QUERY_VECTOR LIMIT 5")"
