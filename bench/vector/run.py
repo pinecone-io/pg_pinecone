@@ -40,8 +40,9 @@ def main():
                      help="remote configs: `build` stops after the backfill and gate, `measure` reuses "
                           "the built index of an earlier `build` run in the same --data-dir")
     ap.add_argument("--set", action="append", default=[], metavar="PATH=VALUE",
-                     help="override one config value; PATH is a /-separated key path, VALUE is YAML "
-                          "(e.g. --set postgres/pinecone.worker_naptime_ms=100)")
+                     help="override one config value; PATH is a /-separated key path (a list index is a "
+                          "number), VALUE is YAML (e.g. --set postgres/pinecone.worker_naptime_ms=100, "
+                          "--set 'systems/0/build_params={seed: 42}')")
     ap.add_argument("--reuse", action="store_true",
                      help="keep an existing --data-dir, loaded table and built remote index")
     args = ap.parse_args()
@@ -55,8 +56,8 @@ def main():
         node = cfg
         keys = path.split("/")
         for key in keys[:-1]:
-            node = node.setdefault(key, {})
-        node[keys[-1]] = yaml.safe_load(value)
+            node = node[int(key)] if isinstance(node, list) else node.setdefault(key, {})
+        node[int(keys[-1]) if isinstance(node, list) else keys[-1]] = yaml.safe_load(value)
     if args.stage:
         cfg["stage"] = args.stage
     if args.reuse:

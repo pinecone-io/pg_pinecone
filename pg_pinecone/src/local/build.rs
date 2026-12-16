@@ -56,29 +56,100 @@ const P_NEW: pg_sys::BlockNumber = 0xFFFFFFFF;
 
 const ASSIGN_BATCH_ROWS: usize = 65_536;
 
-/// Wall time and `RssAnon` per build phase, logged at `DEBUG1` once the build is done.
-/// `kmeans` includes drawing the `calibration_queries` sample.
+/// A build's phases, in the order a build can enter them: the `pg_stat_progress_create_index`
+/// subphase is the position plus 2 (1 is core's "initializing").
+const PHASES: [(&str, &std::ffi::CStr); 6] = [
+    ("scan", c"scanning table"),
+    ("sample", c"sampling table"),
+    ("kmeans", c"training k-means"),
+    ("assign", c"assigning and encoding rows"),
+    ("calibrate", c"calibrating defaults"),
+    ("write", c"writing index pages"),
+];
+
+fn subphase(name: &str) -> i64 {
+    2 + PHASES
+        .iter()
+        .position(|&(n, _)| n == name)
+        .expect("a build phase is in PHASES") as i64
+}
+
+/// `ambuildphasename`: the name `pg_stat_progress_create_index` shows for a subphase.
+pub(crate) fn subphase_name(subphase: i64) -> Option<&'static std::ffi::CStr> {
+    if subphase == pg_sys::PROGRESS_CREATEIDX_SUBPHASE_INITIALIZE as i64 {
+        return Some(c"initializing");
+    }
+    subphase
+        .checked_sub(2)
+        .and_then(|i| usize::try_from(i).ok())
+        .and_then(|i| PHASES.get(i))
+        .map(|&(_, label)| label)
+}
+
+/// A remote build only scans the table: name that phase, not core's initializing.
+pub(crate) fn report_remote_scan() {
+    report_progress(pg_sys::PROGRESS_CREATEIDX_SUBPHASE, subphase("scan"));
+}
+
+fn report_progress(param: u32, value: i64) {
+    unsafe { pg_sys::pgstat_progress_update_param(param as i32, value) };
+    #[cfg(feature = "pg_test")]
+    if param == pg_sys::PROGRESS_CREATEIDX_SUBPHASE {
+        PROGRESS_SUBPHASES
+            .lock()
+            .expect("progress log lock poisoned")
+            .push(value);
+    }
+}
+
+#[cfg(feature = "pg_test")]
+pub(crate) static PROGRESS_SUBPHASES: std::sync::Mutex<Vec<i64>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// `total` can be an estimate (the bounded scan's), so it never reads below `done`.
+fn report_tuples(done: usize, total: usize) {
+    report_progress(
+        pg_sys::PROGRESS_CREATEIDX_TUPLES_TOTAL,
+        total.max(done) as i64,
+    );
+    report_progress(pg_sys::PROGRESS_CREATEIDX_TUPLES_DONE, done as i64);
+}
+
+/// The build's current phase, shown in `pg_stat_progress_create_index` while it runs, and each
+/// finished phase's wall time and `RssAnon`, logged at `DEBUG1` when the build is done. `kmeans`
+/// includes drawing the `calibration_queries` sample.
 struct Phases {
+    current: &'static str,
     last: std::time::Instant,
     done: Vec<(&'static str, f64, Option<u64>)>,
 }
 
 impl Phases {
-    fn start() -> Self {
+    fn start(first: &'static str) -> Self {
+        report_progress(pg_sys::PROGRESS_CREATEIDX_SUBPHASE, subphase(first));
         Self {
+            current: first,
             last: std::time::Instant::now(),
             done: Vec::new(),
         }
     }
 
-    fn end(&mut self, name: &'static str) {
+    fn close(&mut self) {
         let now = std::time::Instant::now();
         let seconds = now.duration_since(self.last).as_secs_f64();
-        self.done.push((name, seconds, rss_anon_bytes()));
+        self.done.push((self.current, seconds, rss_anon_bytes()));
         self.last = now;
     }
 
-    fn report(&self) {
+    fn next(&mut self, name: &'static str) {
+        self.close();
+        self.current = name;
+        report_progress(pg_sys::PROGRESS_CREATEIDX_SUBPHASE, subphase(name));
+        report_tuples(0, 0);
+    }
+
+    fn finish(mut self) {
+        self.close();
         let mut line = String::new();
         for (i, (name, seconds, rss)) in self.done.iter().enumerate() {
             if i > 0 {
@@ -432,7 +503,7 @@ pub(crate) unsafe fn ambuild_local(
         return built;
     }
 
-    let mut phases = Phases::start();
+    let mut phases = Phases::start("scan");
     let mut state = CollectState {
         rows: Vec::new(),
         vectors: ChunkedRows::new(dim as usize),
@@ -455,16 +526,16 @@ pub(crate) unsafe fn ambuild_local(
     }
     let collected = state.rows;
     let vectors = state.vectors;
-    phases.end("scan");
 
     let total = collected.len();
     check_row_limit(total);
     if total == 0 || total < opts.small_n_threshold as usize {
+        phases.next("write");
         unsafe { write_flat(&shape, total, rebuild) };
-        phases.end("write");
-        phases.report();
+        phases.finish();
         return (total as f64, total as f64);
     }
+    phases.next("kmeans");
 
     let seed = build_seed(opts, index);
     let (drawn, queries_source) = draw_calibration_queries(heap, &shape, seed, total, rebuild);
@@ -491,7 +562,7 @@ pub(crate) unsafe fn ambuild_local(
         parallelism,
     );
     drop(sample);
-    phases.end("kmeans");
+    phases.next("assign");
 
     let rotation = Rotation::new(seed, dim as usize);
 
@@ -516,9 +587,10 @@ pub(crate) unsafe fn ambuild_local(
             metric,
             parallelism,
         ));
+        report_tuples(assigned.cluster.len(), total);
     });
     let lists = lists_of(&assigned, km.centroids.len());
-    phases.end("assign");
+    phases.next("calibrate");
 
     let calibration = calibrate_defaults(
         opts,
@@ -537,7 +609,7 @@ pub(crate) unsafe fn ambuild_local(
             None => calibrate::calibrate(built, &vectors, settings, interrupt),
         },
     );
-    phases.end("calibrate");
+    phases.next("write");
 
     unsafe {
         write_clustered(
@@ -551,8 +623,7 @@ pub(crate) unsafe fn ambuild_local(
             queries_source,
         )
     };
-    phases.end("write");
-    phases.report();
+    phases.finish();
 
     (total as f64, total as f64)
 }
@@ -782,11 +853,14 @@ unsafe fn write_clustered(
             code_bytes,
             has_filter,
         };
+        let mut written = 0;
         for (i, rows) in lists.iter().enumerate() {
             if rows.is_empty() {
                 continue;
             }
             write_list_pages(index, &source, list_heads[i], rows);
+            written += rows.len();
+            report_tuples(written, collected.len());
         }
     }
 }
@@ -864,6 +938,8 @@ struct Stream<'a> {
     assigned: Assigned,
     pass: calibrate::ExactPass<'a>,
     query_at: std::collections::HashMap<u64, usize>,
+    /// The sample's row count, the progress view's total while the scan runs.
+    expected_rows: usize,
 }
 
 impl Stream<'_> {
@@ -878,6 +954,7 @@ impl Stream<'_> {
             ));
             self.pass.feed(rows);
         });
+        report_tuples(self.assigned.cluster.len(), self.expected_rows);
         pg_sys::check_for_interrupts!();
     }
 }
@@ -1027,7 +1104,7 @@ unsafe fn ambuild_bounded(
     budget: Option<u64>,
 ) -> Option<(f64, f64)> {
     let (opts, metric, dim) = (shape.opts, shape.metric, shape.dim as usize);
-    let mut phases = Phases::start();
+    let mut phases = Phases::start("sample");
     let seed = build_seed(opts, shape.index);
     let sampled = unsafe {
         sample_blocks(
@@ -1073,7 +1150,7 @@ unsafe fn ambuild_bounded(
             )
         }),
     };
-    phases.end("sample");
+    phases.next("kmeans");
 
     let parallelism = crate::local::options::build_parallelism();
     let n_lists_requested = if opts.n_lists == 0 {
@@ -1136,7 +1213,7 @@ unsafe fn ambuild_bounded(
             (None, None) => (Vec::new(), Vec::new()),
         };
     drop(for_queries);
-    phases.end("kmeans");
+    phases.next("scan");
 
     let rotation = Rotation::new(seed, dim);
     let queries: Vec<calibrate::Query> = query_vectors
@@ -1160,6 +1237,7 @@ unsafe fn ambuild_bounded(
         assigned: Assigned::with_capacity(rows, pages::code_bytes(dim)),
         pass: calibrate::ExactPass::new(metric, queries, parallelism),
         query_at,
+        expected_rows: rows,
     };
     let collected = {
         let mut state = CollectState {
@@ -1188,17 +1266,16 @@ unsafe fn ambuild_bounded(
         }
         state.rows
     };
-    phases.end("scan");
-
     let total = collected.len();
     check_row_limit(total);
     let Stream { assigned, pass, .. } = stream;
     if total == 0 || total < opts.small_n_threshold as usize {
+        phases.next("write");
         unsafe { write_flat(shape, total, rebuild) };
-        phases.end("write");
-        phases.report();
+        phases.finish();
         return Some((total as f64, total as f64));
     }
+    phases.next("calibrate");
 
     let lists = lists_of(&assigned, km.centroids.len());
     let (queries, truth) = pass.finish();
@@ -1218,7 +1295,7 @@ unsafe fn ambuild_bounded(
             calibrate::calibrate_with(built, settings, &queries, truth, interrupt)
         },
     );
-    phases.end("calibrate");
+    phases.next("write");
 
     unsafe {
         write_clustered(
@@ -1232,8 +1309,7 @@ unsafe fn ambuild_bounded(
             queries_source,
         )
     };
-    phases.end("write");
-    phases.report();
+    phases.finish();
 
     Some((total as f64, total as f64))
 }
@@ -1649,6 +1725,18 @@ mod tests {
         assert_eq!(scaled_rows(500, 100, 4_000), 20_000);
         assert_eq!(scaled_rows(0, 100, 4_000), 0);
         assert_eq!(scaled_rows(10, 0, 4_000), 0);
+    }
+
+    #[test]
+    fn every_phase_has_a_subphase_and_a_name() {
+        for (name, label) in PHASES {
+            assert_eq!(subphase_name(subphase(name)), Some(label), "{name}");
+        }
+        assert_eq!(subphase(PHASES[0].0), 2, "1 is core's initializing");
+        assert_eq!(subphase_name(1), Some(c"initializing"), "as btree and GIN");
+        assert_eq!(subphase_name(0), None);
+        assert_eq!(subphase_name(i64::MIN), None);
+        assert_eq!(subphase_name(2 + PHASES.len() as i64), None);
     }
 
     #[test]

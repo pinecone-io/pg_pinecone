@@ -1,0 +1,1367 @@
+{
+ "label": "2026-12-14-i157",
+ "captured_at": "2026-12-15 04:14:12 UTC",
+ "host": {
+  "kernel": "7.0.0-1014-aws",
+  "os": "Ubuntu 24.04.5 LTS",
+  "cpu": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+  "vcpus": 16,
+  "mem_kib": "129799560",
+  "instance_type": "r6id.4xlarge",
+  "az": "us-east-1a",
+  "ami_id": "ami-0fa5967347d08d2df",
+  "ami_name": null
+ },
+ "postgres": {
+  "server": "postgres (PostgreSQL) 17.12 (Ubuntu 17.12-1.pgdg24.04+1)",
+  "packages": "postgresql-17=17.12-1.pgdg24.04+1\npostgresql-17-pgvector=0.8.7-1.pgdg24.04+2\npostgresql-client-17=17.12-1.pgdg24.04+1\npostgresql-common=297.pgdg24.04+1"
+ },
+ "pg_pinecone": {
+  "tarball_sha256": {
+   "pg_pinecone-0.15.0-pg17-linux-x86_64.tar.gz": "892bcb14298f478cf6d95b98947c8600d7d7e1ffaaf2f67382837efc02e55040"
+  },
+  "so_sha256_installed": "e8d4025e485a8bb049d152ad90d23dba4df9a1fe95b2c0edfaae4c308861c64b"
+ },
+ "python": {
+  "version": "3.12.3",
+  "pip_freeze": [
+   "h5py==3.16.0",
+   "numpy==2.5.5",
+   "pgvector==0.5.1",
+   "psycopg==3.3.10",
+   "psycopg-binary==3.3.10",
+   "PyYAML==6.0.4",
+   "typing_extensions==4.16.0"
+  ]
+ },
+ "postgres18": null,
+ "dataset_sha256": {},
+ "harness_sha": "d13b7bf804281a10d339ffddad36857c7c1fc121",
+ "tuned_conf": "# Tuned config for the AWS r6id.4xlarge box (16 vCPU, 128 GB, NVMe instance store, Ubuntu 24.04, PGDG Postgres 17):\n# the Linux sibling of pg/tuned.conf, selected with BENCH_TUNED_CONF. Memory, planner and jit settings follow\n# box/postgresql.bench.conf (the same box recipe); the rest keeps this harness's throwaway-instance\n# choices (durability traded for speed, autovacuum off, deterministic plans).\n# Several clusters can run at once (a remote config's `postgres:` block lowers shared_buffers).\n\nshared_buffers = 32GB\neffective_cache_size = 96GB\nmaintenance_work_mem = 8GB\nwork_mem = 256MB\nmax_worker_processes = 24\nmax_parallel_workers = 16\nmax_parallel_maintenance_workers = 8\n\nfsync = off\nsynchronous_commit = off\nfull_page_writes = off\nwal_level = minimal\nmax_wal_senders = 0\nwal_buffers = 64MB\nmin_wal_size = 4GB\nmax_wal_size = 64GB\ncheckpoint_timeout = 30min\ncheckpoint_completion_target = 0.9\n\nmax_connections = 200\n\nrandom_page_cost = 1.1\neffective_io_concurrency = 200\njit = off\ntrack_io_timing = on\n\nlogging_collector = off\nlog_min_messages = warning\nlog_line_prefix = '%m [%p] %q%a '\n\nautovacuum = off\n",
+ "pinecone_api_version": {
+  "vector data plane (pg_pinecone-client)": "2026-04",
+  "control plane (REST helper)": "2026-07"
+ },
+ "runs": {
+  "local_10m_0.15_release_20261215T041411Z.json": {
+   "run_name": "local_10m_0.15_release",
+   "started": "2026-12-14T23:34:02.100213+00:00",
+   "wall_seconds": 16809.739052,
+   "stamps": {
+    "git_sha": "d13b7bf804281a10d339ffddad36857c7c1fc121",
+    "git_dirty": false,
+    "bench_content_hash": "0d2f316dafced3b7",
+    "bench_content_hash_at_start": "0d2f316dafced3b7",
+    "code_changed_mid_run": false,
+    "config_hash": "8bc6111fb4a81c83",
+    "pgvector_extversion": "0.8.7",
+    "pg_server_version": "17.12 (Ubuntu 17.12-1.pgdg24.04+1)",
+    "pg_debug_assertions": "off"
+   },
+   "postgres_overrides": {
+    "shared_buffers": "16GB",
+    "maintenance_work_mem": "8GB",
+    "min_wal_size": "2GB",
+    "max_wal_size": "16GB"
+   },
+   "pg_settings": {
+    "non_default": [
+     [
+      "DateStyle",
+      "ISO, MDY",
+      "",
+      "configuration file"
+     ],
+     [
+      "TimeZone",
+      "Etc/UTC",
+      "",
+      "configuration file"
+     ],
+     [
+      "autovacuum",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "checkpoint_completion_target",
+      "0.9",
+      "",
+      "configuration file"
+     ],
+     [
+      "checkpoint_timeout",
+      "1800",
+      "s",
+      "configuration file"
+     ],
+     [
+      "default_text_search_config",
+      "pg_catalog.english",
+      "",
+      "configuration file"
+     ],
+     [
+      "dynamic_shared_memory_type",
+      "posix",
+      "",
+      "configuration file"
+     ],
+     [
+      "effective_cache_size",
+      "12582912",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "effective_io_concurrency",
+      "200",
+      "",
+      "configuration file"
+     ],
+     [
+      "fsync",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "full_page_writes",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "jit",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_messages",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_monetary",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_numeric",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_time",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "listen_addresses",
+      "",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_line_prefix",
+      "%m [%p] %q%a ",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_min_messages",
+      "warning",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_timezone",
+      "Etc/UTC",
+      "",
+      "configuration file"
+     ],
+     [
+      "logging_collector",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "maintenance_work_mem",
+      "8388608",
+      "kB",
+      "configuration file"
+     ],
+     [
+      "max_connections",
+      "200",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_parallel_maintenance_workers",
+      "8",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_parallel_workers",
+      "16",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_wal_senders",
+      "0",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_wal_size",
+      "16384",
+      "MB",
+      "configuration file"
+     ],
+     [
+      "max_worker_processes",
+      "24",
+      "",
+      "configuration file"
+     ],
+     [
+      "min_wal_size",
+      "2048",
+      "MB",
+      "configuration file"
+     ],
+     [
+      "port",
+      "34425",
+      "",
+      "configuration file"
+     ],
+     [
+      "random_page_cost",
+      "1.1",
+      "",
+      "configuration file"
+     ],
+     [
+      "shared_buffers",
+      "2097152",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "synchronous_commit",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "track_io_timing",
+      "on",
+      "",
+      "configuration file"
+     ],
+     [
+      "unix_socket_directories",
+      "/data/cl/pgdata-i157confirm.sock",
+      "",
+      "configuration file"
+     ],
+     [
+      "wal_buffers",
+      "8192",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "wal_level",
+      "minimal",
+      "",
+      "configuration file"
+     ],
+     [
+      "work_mem",
+      "262144",
+      "kB",
+      "configuration file"
+     ]
+    ],
+    "version": "PostgreSQL 17.12 (Ubuntu 17.12-1.pgdg24.04+1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+    "vector_extversion": "0.8.7",
+    "pg_pinecone_extversion": "0.15.0"
+   },
+   "machine": {
+    "platform": "Linux-7.0.0-1014-aws-x86_64-with-glibc2.39",
+    "processor": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+    "memory_gb": 123.8,
+    "cpu_count": 16
+   }
+  },
+  "native_1pct_10m_20261214T225701Z.json": {
+   "run_name": "native_1pct_10m",
+   "started": "2026-12-14T21:40:11.797757+00:00",
+   "wall_seconds": 4609.757879,
+   "stamps": {
+    "git_sha": "d13b7bf804281a10d339ffddad36857c7c1fc121",
+    "git_dirty": false,
+    "bench_content_hash": "0d2f316dafced3b7",
+    "bench_content_hash_at_start": "0d2f316dafced3b7",
+    "code_changed_mid_run": false,
+    "config_hash": "b720c93803dde0f6",
+    "pgvector_extversion": "0.8.7",
+    "pg_server_version": "17.12 (Ubuntu 17.12-1.pgdg24.04+1)",
+    "pg_debug_assertions": "off"
+   },
+   "postgres_overrides": {
+    "shared_buffers": "16GB",
+    "maintenance_work_mem": "8GB",
+    "min_wal_size": "2GB",
+    "max_wal_size": "16GB"
+   },
+   "pg_settings": {
+    "non_default": [
+     [
+      "DateStyle",
+      "ISO, MDY",
+      "",
+      "configuration file"
+     ],
+     [
+      "TimeZone",
+      "Etc/UTC",
+      "",
+      "configuration file"
+     ],
+     [
+      "autovacuum",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "checkpoint_completion_target",
+      "0.9",
+      "",
+      "configuration file"
+     ],
+     [
+      "checkpoint_timeout",
+      "1800",
+      "s",
+      "configuration file"
+     ],
+     [
+      "default_text_search_config",
+      "pg_catalog.english",
+      "",
+      "configuration file"
+     ],
+     [
+      "dynamic_shared_memory_type",
+      "posix",
+      "",
+      "configuration file"
+     ],
+     [
+      "effective_cache_size",
+      "12582912",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "effective_io_concurrency",
+      "200",
+      "",
+      "configuration file"
+     ],
+     [
+      "fsync",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "full_page_writes",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "jit",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_messages",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_monetary",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_numeric",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_time",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "listen_addresses",
+      "",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_line_prefix",
+      "%m [%p] %q%a ",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_min_messages",
+      "warning",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_timezone",
+      "Etc/UTC",
+      "",
+      "configuration file"
+     ],
+     [
+      "logging_collector",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "maintenance_work_mem",
+      "8388608",
+      "kB",
+      "configuration file"
+     ],
+     [
+      "max_connections",
+      "200",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_parallel_maintenance_workers",
+      "8",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_parallel_workers",
+      "16",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_wal_senders",
+      "0",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_wal_size",
+      "16384",
+      "MB",
+      "configuration file"
+     ],
+     [
+      "max_worker_processes",
+      "24",
+      "",
+      "configuration file"
+     ],
+     [
+      "min_wal_size",
+      "2048",
+      "MB",
+      "configuration file"
+     ],
+     [
+      "port",
+      "53151",
+      "",
+      "configuration file"
+     ],
+     [
+      "random_page_cost",
+      "1.1",
+      "",
+      "configuration file"
+     ],
+     [
+      "shared_buffers",
+      "2097152",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "synchronous_commit",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "track_io_timing",
+      "on",
+      "",
+      "configuration file"
+     ],
+     [
+      "unix_socket_directories",
+      "/data/cl/pgdata-i1571pct.sock",
+      "",
+      "configuration file"
+     ],
+     [
+      "wal_buffers",
+      "8192",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "wal_level",
+      "minimal",
+      "",
+      "configuration file"
+     ],
+     [
+      "work_mem",
+      "262144",
+      "kB",
+      "configuration file"
+     ]
+    ],
+    "version": "PostgreSQL 17.12 (Ubuntu 17.12-1.pgdg24.04+1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+    "vector_extversion": "0.8.7",
+    "pg_pinecone_extversion": "0.15.0"
+   },
+   "machine": {
+    "platform": "Linux-7.0.0-1014-aws-x86_64-with-glibc2.39",
+    "processor": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+    "memory_gb": 123.8,
+    "cpu_count": 16
+   }
+  },
+  "native_bounded_10m_bounded_0.99_20261214T233401Z.json": {
+   "run_name": "native_bounded_10m_bounded_0.99",
+   "started": "2026-12-14T23:22:14.465994+00:00",
+   "wall_seconds": 707.344197,
+   "stamps": {
+    "git_sha": "d13b7bf804281a10d339ffddad36857c7c1fc121",
+    "git_dirty": false,
+    "bench_content_hash": "0d2f316dafced3b7",
+    "bench_content_hash_at_start": "0d2f316dafced3b7",
+    "code_changed_mid_run": false,
+    "config_hash": "3b45afa41b6fb9c3",
+    "pgvector_extversion": "0.8.7",
+    "pg_server_version": "17.12 (Ubuntu 17.12-1.pgdg24.04+1)",
+    "pg_debug_assertions": "off"
+   },
+   "postgres_overrides": {
+    "shared_buffers": "16GB",
+    "maintenance_work_mem": "8GB",
+    "min_wal_size": "2GB",
+    "max_wal_size": "16GB"
+   },
+   "pg_settings": {
+    "non_default": [
+     [
+      "DateStyle",
+      "ISO, MDY",
+      "",
+      "configuration file"
+     ],
+     [
+      "TimeZone",
+      "Etc/UTC",
+      "",
+      "configuration file"
+     ],
+     [
+      "autovacuum",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "checkpoint_completion_target",
+      "0.9",
+      "",
+      "configuration file"
+     ],
+     [
+      "checkpoint_timeout",
+      "1800",
+      "s",
+      "configuration file"
+     ],
+     [
+      "default_text_search_config",
+      "pg_catalog.english",
+      "",
+      "configuration file"
+     ],
+     [
+      "dynamic_shared_memory_type",
+      "posix",
+      "",
+      "configuration file"
+     ],
+     [
+      "effective_cache_size",
+      "12582912",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "effective_io_concurrency",
+      "200",
+      "",
+      "configuration file"
+     ],
+     [
+      "fsync",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "full_page_writes",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "jit",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_messages",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_monetary",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_numeric",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_time",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "listen_addresses",
+      "",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_line_prefix",
+      "%m [%p] %q%a ",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_min_messages",
+      "warning",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_timezone",
+      "Etc/UTC",
+      "",
+      "configuration file"
+     ],
+     [
+      "logging_collector",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "maintenance_work_mem",
+      "8388608",
+      "kB",
+      "configuration file"
+     ],
+     [
+      "max_connections",
+      "200",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_parallel_maintenance_workers",
+      "8",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_parallel_workers",
+      "16",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_wal_senders",
+      "0",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_wal_size",
+      "16384",
+      "MB",
+      "configuration file"
+     ],
+     [
+      "max_worker_processes",
+      "24",
+      "",
+      "configuration file"
+     ],
+     [
+      "min_wal_size",
+      "2048",
+      "MB",
+      "configuration file"
+     ],
+     [
+      "port",
+      "48383",
+      "",
+      "command line"
+     ],
+     [
+      "random_page_cost",
+      "1.1",
+      "",
+      "configuration file"
+     ],
+     [
+      "shared_buffers",
+      "2097152",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "synchronous_commit",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "track_io_timing",
+      "on",
+      "",
+      "configuration file"
+     ],
+     [
+      "unix_socket_directories",
+      "/data/cl/pgdata-i157bnd.sock",
+      "",
+      "command line"
+     ],
+     [
+      "wal_buffers",
+      "8192",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "wal_level",
+      "minimal",
+      "",
+      "configuration file"
+     ],
+     [
+      "work_mem",
+      "262144",
+      "kB",
+      "configuration file"
+     ]
+    ],
+    "version": "PostgreSQL 17.12 (Ubuntu 17.12-1.pgdg24.04+1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+    "vector_extversion": "0.8.7",
+    "pg_pinecone_extversion": "0.15.0"
+   },
+   "machine": {
+    "platform": "Linux-7.0.0-1014-aws-x86_64-with-glibc2.39",
+    "processor": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+    "memory_gb": 123.8,
+    "cpu_count": 16
+   }
+  },
+  "native_bounded_10m_bounded_default_20261214T232214Z.json": {
+   "run_name": "native_bounded_10m_bounded_default",
+   "started": "2026-12-14T23:10:18.858979+00:00",
+   "wall_seconds": 715.24745,
+   "stamps": {
+    "git_sha": "d13b7bf804281a10d339ffddad36857c7c1fc121",
+    "git_dirty": false,
+    "bench_content_hash": "0d2f316dafced3b7",
+    "bench_content_hash_at_start": "0d2f316dafced3b7",
+    "code_changed_mid_run": false,
+    "config_hash": "94addda4dabf6ccf",
+    "pgvector_extversion": "0.8.7",
+    "pg_server_version": "17.12 (Ubuntu 17.12-1.pgdg24.04+1)",
+    "pg_debug_assertions": "off"
+   },
+   "postgres_overrides": {
+    "shared_buffers": "16GB",
+    "maintenance_work_mem": "8GB",
+    "min_wal_size": "2GB",
+    "max_wal_size": "16GB"
+   },
+   "pg_settings": {
+    "non_default": [
+     [
+      "DateStyle",
+      "ISO, MDY",
+      "",
+      "configuration file"
+     ],
+     [
+      "TimeZone",
+      "Etc/UTC",
+      "",
+      "configuration file"
+     ],
+     [
+      "autovacuum",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "checkpoint_completion_target",
+      "0.9",
+      "",
+      "configuration file"
+     ],
+     [
+      "checkpoint_timeout",
+      "1800",
+      "s",
+      "configuration file"
+     ],
+     [
+      "default_text_search_config",
+      "pg_catalog.english",
+      "",
+      "configuration file"
+     ],
+     [
+      "dynamic_shared_memory_type",
+      "posix",
+      "",
+      "configuration file"
+     ],
+     [
+      "effective_cache_size",
+      "12582912",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "effective_io_concurrency",
+      "200",
+      "",
+      "configuration file"
+     ],
+     [
+      "fsync",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "full_page_writes",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "jit",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_messages",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_monetary",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_numeric",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_time",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "listen_addresses",
+      "",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_line_prefix",
+      "%m [%p] %q%a ",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_min_messages",
+      "warning",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_timezone",
+      "Etc/UTC",
+      "",
+      "configuration file"
+     ],
+     [
+      "logging_collector",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "maintenance_work_mem",
+      "8388608",
+      "kB",
+      "configuration file"
+     ],
+     [
+      "max_connections",
+      "200",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_parallel_maintenance_workers",
+      "8",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_parallel_workers",
+      "16",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_wal_senders",
+      "0",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_wal_size",
+      "16384",
+      "MB",
+      "configuration file"
+     ],
+     [
+      "max_worker_processes",
+      "24",
+      "",
+      "configuration file"
+     ],
+     [
+      "min_wal_size",
+      "2048",
+      "MB",
+      "configuration file"
+     ],
+     [
+      "port",
+      "55295",
+      "",
+      "command line"
+     ],
+     [
+      "random_page_cost",
+      "1.1",
+      "",
+      "configuration file"
+     ],
+     [
+      "shared_buffers",
+      "2097152",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "synchronous_commit",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "track_io_timing",
+      "on",
+      "",
+      "configuration file"
+     ],
+     [
+      "unix_socket_directories",
+      "/data/cl/pgdata-i157bnd.sock",
+      "",
+      "command line"
+     ],
+     [
+      "wal_buffers",
+      "8192",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "wal_level",
+      "minimal",
+      "",
+      "configuration file"
+     ],
+     [
+      "work_mem",
+      "262144",
+      "kB",
+      "configuration file"
+     ]
+    ],
+    "version": "PostgreSQL 17.12 (Ubuntu 17.12-1.pgdg24.04+1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+    "vector_extversion": "0.8.7",
+    "pg_pinecone_extversion": "0.15.0"
+   },
+   "machine": {
+    "platform": "Linux-7.0.0-1014-aws-x86_64-with-glibc2.39",
+    "processor": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+    "memory_gb": 123.8,
+    "cpu_count": 16
+   }
+  },
+  "native_bounded_10m_in_memory_20261214T231018Z.json": {
+   "run_name": "native_bounded_10m_in_memory",
+   "started": "2026-12-14T22:57:01.937507+00:00",
+   "wall_seconds": 796.52049,
+   "stamps": {
+    "git_sha": "d13b7bf804281a10d339ffddad36857c7c1fc121",
+    "git_dirty": false,
+    "bench_content_hash": "0d2f316dafced3b7",
+    "bench_content_hash_at_start": "0d2f316dafced3b7",
+    "code_changed_mid_run": false,
+    "config_hash": "fbe1944a4a0d8fdc",
+    "pgvector_extversion": "0.8.7",
+    "pg_server_version": "17.12 (Ubuntu 17.12-1.pgdg24.04+1)",
+    "pg_debug_assertions": "off"
+   },
+   "postgres_overrides": {
+    "shared_buffers": "16GB",
+    "maintenance_work_mem": "8GB",
+    "min_wal_size": "2GB",
+    "max_wal_size": "16GB"
+   },
+   "pg_settings": {
+    "non_default": [
+     [
+      "DateStyle",
+      "ISO, MDY",
+      "",
+      "configuration file"
+     ],
+     [
+      "TimeZone",
+      "Etc/UTC",
+      "",
+      "configuration file"
+     ],
+     [
+      "autovacuum",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "checkpoint_completion_target",
+      "0.9",
+      "",
+      "configuration file"
+     ],
+     [
+      "checkpoint_timeout",
+      "1800",
+      "s",
+      "configuration file"
+     ],
+     [
+      "default_text_search_config",
+      "pg_catalog.english",
+      "",
+      "configuration file"
+     ],
+     [
+      "dynamic_shared_memory_type",
+      "posix",
+      "",
+      "configuration file"
+     ],
+     [
+      "effective_cache_size",
+      "12582912",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "effective_io_concurrency",
+      "200",
+      "",
+      "configuration file"
+     ],
+     [
+      "fsync",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "full_page_writes",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "jit",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_messages",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_monetary",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_numeric",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "lc_time",
+      "C.UTF-8",
+      "",
+      "configuration file"
+     ],
+     [
+      "listen_addresses",
+      "",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_line_prefix",
+      "%m [%p] %q%a ",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_min_messages",
+      "warning",
+      "",
+      "configuration file"
+     ],
+     [
+      "log_timezone",
+      "Etc/UTC",
+      "",
+      "configuration file"
+     ],
+     [
+      "logging_collector",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "maintenance_work_mem",
+      "8388608",
+      "kB",
+      "configuration file"
+     ],
+     [
+      "max_connections",
+      "200",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_parallel_maintenance_workers",
+      "8",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_parallel_workers",
+      "16",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_wal_senders",
+      "0",
+      "",
+      "configuration file"
+     ],
+     [
+      "max_wal_size",
+      "16384",
+      "MB",
+      "configuration file"
+     ],
+     [
+      "max_worker_processes",
+      "24",
+      "",
+      "configuration file"
+     ],
+     [
+      "min_wal_size",
+      "2048",
+      "MB",
+      "configuration file"
+     ],
+     [
+      "port",
+      "45123",
+      "",
+      "configuration file"
+     ],
+     [
+      "random_page_cost",
+      "1.1",
+      "",
+      "configuration file"
+     ],
+     [
+      "shared_buffers",
+      "2097152",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "synchronous_commit",
+      "off",
+      "",
+      "configuration file"
+     ],
+     [
+      "track_io_timing",
+      "on",
+      "",
+      "configuration file"
+     ],
+     [
+      "unix_socket_directories",
+      "/data/cl/pgdata-i157bnd.sock",
+      "",
+      "configuration file"
+     ],
+     [
+      "wal_buffers",
+      "8192",
+      "8kB",
+      "configuration file"
+     ],
+     [
+      "wal_level",
+      "minimal",
+      "",
+      "configuration file"
+     ],
+     [
+      "work_mem",
+      "262144",
+      "kB",
+      "configuration file"
+     ]
+    ],
+    "version": "PostgreSQL 17.12 (Ubuntu 17.12-1.pgdg24.04+1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+    "vector_extversion": "0.8.7",
+    "pg_pinecone_extversion": "0.15.0"
+   },
+   "machine": {
+    "platform": "Linux-7.0.0-1014-aws-x86_64-with-glibc2.39",
+    "processor": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+    "memory_gb": 123.8,
+    "cpu_count": 16
+   }
+  }
+ }
+}

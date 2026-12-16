@@ -1,0 +1,72 @@
+# Internal issue 157: the 1 % correlated key (1.04 %) at wiki_dpr 10M, on the 0.15.0 release. With
+# pinecone.mode_l_threshold at its 0.01 default the key runs mode H, which read recall@10 0.943 at one
+# point (pool 1,000, the filtered ramp) in REPORT-wikidpr-10m-0.15.md. This sweeps the pool
+# (rescore_multiplier, 0 = the mode-H default of 1,000 rows) against scan_fraction (0 = the ramp) at
+# iterative_scan auto and relaxed_order, to find the cheapest point at recall >= 0.95 and its cost.
+# A mode-L reference point (threshold 0.03, the 0.11.0 route) and the exact scan bound it.
+name: native_1pct_10m
+seed: 42
+k: 10
+k_values: [10]
+warmup_queries: 10
+hardness_recall_threshold: 1.0
+min_throughput_seconds: 5.0
+
+postgres:
+  shared_buffers: 16GB
+  maintenance_work_mem: 8GB
+  min_wal_size: 2GB
+  max_wal_size: 16GB
+
+dataset:
+  kind: real
+  artifact: wikidpr_768d_10m.npz
+  n: 10000000
+  dim: 768
+  n_centers: 1000
+  kmeans_sample: 100000
+  kmeans_iters: 15
+  n_queries: 500
+
+metric: l2
+
+filters:
+  query_modes: [out_region]
+  run:
+    - {selectivity: 0.01, mode: correlated}
+
+systems:
+  - name: pg_pinecone_native_1pct
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    record_scan_stats: true
+    build_params: {seed: 42, filter_column: filt_correlated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0, 2, 4, 10, 20]
+    scan_fraction_values: [0.0, 0.1, 0.2, 0.35, 0.5]
+    filtered_iterative_scan_values: ["auto", "relaxed_order"]
+    scan_budget_param: pinecone.max_scan_tuples
+    filtered_scan_budget_values: [auto]
+
+  - name: pg_pinecone_native_1pct_mode_l
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    record_scan_stats: true
+    build_params: {seed: 42, mode_l_threshold: 0.03, filter_column: filt_correlated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [0]
+
+  - name: exact_seqscan
+    type: exact
+    k_values: [10]
+    max_queries: 50
+    sweep_param: none
+    sweep_values: [0]
+
+concurrency: [1]
+
+churn:
+  enabled: false
+
+sift1m:
+  enabled: false
