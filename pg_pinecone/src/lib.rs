@@ -20674,6 +20674,58 @@ mod tests {
         }
     }
 
+    /// Format 4: an insert logs its record's slots, not the page. Format 3 logged the page. The index's
+    /// share is the WAL of the same rows into a twin table without it.
+    #[pg_test]
+    fn am_local_insert_logs_its_record_not_the_page() {
+        use std::sync::atomic::Ordering;
+        install_am_opclasses();
+        let vectors = deterministic_clustered_vectors(9, 2_000, 256, 8);
+        let wal = |sql: &str| -> i64 {
+            let before = Spi::get_one::<String>("SELECT pg_current_wal_insert_lsn()::text")
+                .unwrap()
+                .unwrap();
+            Spi::run(sql).expect("insert");
+            Spi::get_one::<i64>(&format!(
+                "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '{before}')::int8"
+            ))
+            .unwrap()
+            .unwrap()
+        };
+        let per_row = |table: &str, index: Option<bool>| -> f64 {
+            Spi::run(&format!(
+                "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector(256))"
+            ))
+            .expect("create table");
+            bulk_insert_vectors(table, &vectors);
+            if let Some(format_3) = index {
+                crate::local::build::FORCE_FORMAT_3.store(format_3, Ordering::Relaxed);
+                Spi::run(&format!(
+                    "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops) \
+                     WITH (mode = 'local', small_n_threshold = 100, seed = 9)"
+                ))
+                .expect("create index");
+                crate::local::build::FORCE_FORMAT_3.store(false, Ordering::Relaxed);
+            }
+            // The first touch of a page since the last checkpoint may log its image; touch them all first.
+            wal(&format!(
+                "INSERT INTO {table} SELECT id + 100000, embedding FROM {table} WHERE id <= 500"
+            ));
+            wal(&format!(
+                "INSERT INTO {table} SELECT id + 200000, embedding FROM {table} WHERE id <= 500"
+            )) as f64
+                / 500.0
+        };
+        let heap = per_row("am_wal_heap", None);
+        let format_4 = per_row("am_wal_f4", Some(false)) - heap;
+        let format_3 = per_row("am_wal_f3", Some(true)) - heap;
+        assert!(format_4 < 600.0, "format 4: {format_4:.0} bytes a row");
+        assert!(
+            format_3 > 4.0 * format_4,
+            "format 3: {format_3:.0} bytes a row against {format_4:.0}"
+        );
+    }
+
     /// A native build reports each phase to `pg_stat_progress_create_index` as it starts, in the order the
     /// DEBUG1 line lists them, and the view's function names every subphase.
     #[pg_test]
@@ -22436,8 +22488,18 @@ mod tests {
     /// and surviving inserted records must keep scanning.
     #[pg_test]
     fn am_local_insert_then_vacuum_sweep_interop() {
+        insert_then_vacuum_sweep_interop("am_insert_vacuum", false);
+    }
+
+    /// The same on a format-3 index (0.10 to 0.15), which this build still reads and appends to.
+    #[pg_test]
+    fn am_local_format_3_insert_then_vacuum_sweep_interop() {
+        insert_then_vacuum_sweep_interop("am_insert_vacuum_f3", true);
+    }
+
+    fn insert_then_vacuum_sweep_interop(table: &str, format_3: bool) {
+        use std::sync::atomic::Ordering;
         install_am_opclasses();
-        let table = "am_insert_vacuum";
         let dim = 16;
         let n = 3_000;
         let n_extra = 40;
@@ -22447,11 +22509,24 @@ mod tests {
         .expect("create table");
         let vectors = deterministic_clustered_vectors(66, n + n_extra, dim, 30);
         bulk_insert_vectors(table, &vectors[..n]);
+        crate::local::build::FORCE_FORMAT_3.store(format_3, Ordering::Relaxed);
         Spi::run(&format!(
             "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops) \
              WITH (mode = 'local', small_n_threshold = 100, seed = 66)"
         ))
         .expect("create clustered local index");
+        crate::local::build::FORCE_FORMAT_3.store(false, Ordering::Relaxed);
+        let format = unsafe {
+            let index = pg_sys::RelationIdGetRelation(
+                Spi::get_one::<pg_sys::Oid>(&format!("SELECT '{table}_idx'::regclass::oid"))
+                    .unwrap()
+                    .unwrap(),
+            );
+            let format = crate::local::metapage::read(index).format;
+            pg_sys::RelationClose(index);
+            format
+        };
+        assert_eq!(format, if format_3 { 3 } else { 4 });
         for (i, v) in vectors[n..].iter().enumerate() {
             Spi::run(&format!(
                 "INSERT INTO {table} (id, embedding) VALUES ({}, '{}'::vector)",
@@ -28093,7 +28168,7 @@ mod tests {
         rq_table(table, 128, ", tenant int4");
         rq_load(table, 1, &data.vectors, Some(&tenant));
         let index = rq_index(table, RQ_L2, ", tenant", "seed = 47");
-        rq_assert_format_3(&index);
+        rq_assert_format_4(&index);
         let queries: Vec<String> = data.queries.iter().map(|q| rq_literal(q)).collect();
 
         Spi::run("SET pinecone.force_scan_mode = 'h'").expect("1 % is mode L by default");
@@ -28283,7 +28358,7 @@ mod tests {
             ", tenant",
             "seed = 77, n_lists = 20, small_n_threshold = 10",
         );
-        rq_assert_format_3(&index);
+        rq_assert_format_4(&index);
         let query = rq_literal(&vectors[3]);
         let sql = rq_query_sql(table, RQ_L2, "WHERE tenant = 7", &query, 100);
 
@@ -29552,7 +29627,7 @@ mod tests {
             reindexed, 1,
             "an offline index is rebuilt in the next round"
         );
-        assert_eq!(am_format_of(&index), (Some(3), true));
+        assert_eq!(am_format_of(&index), (Some(4), true));
         let (inserted, ..) = drift_of(&index);
         assert_eq!(inserted, 0, "the rebuild reset the counter");
         let parked = Spi::get_one::<bool>(&format!(
@@ -30123,14 +30198,14 @@ mod tests {
         vectors
     }
 
-    /// An index built by this release carries format 3: native plain (v2 layout), native filtered
+    /// An index built by this release carries format 4: native plain (v2 layout), native filtered
     /// (v3 layout), the init fork of an unlogged one, and a remote-mode index.
     #[pg_test]
-    fn am_format_fresh_indexes_report_3() {
+    fn am_format_fresh_indexes_report_4() {
         for (table, filtered) in [("am_fmt_plain", false), ("am_fmt_filtered", true)] {
             am_format_native(table, filtered);
             let index = format!("{table}_idx");
-            assert_eq!(am_format_of(&index), (Some(3), true), "{table}");
+            assert_eq!(am_format_of(&index), (Some(4), true), "{table}");
             assert_eq!(
                 am_format_stored(&index, "main"),
                 current_format_word(),
@@ -30158,7 +30233,7 @@ mod tests {
             index_mode("am_fmt_remote_idx"),
             crate::local::metapage::Mode::Remote
         );
-        assert_eq!(am_format_of("am_fmt_remote_idx"), (Some(3), true));
+        assert_eq!(am_format_of("am_fmt_remote_idx"), (Some(4), true));
         assert_eq!(
             am_format_stored("am_fmt_remote_idx", "main"),
             current_format_word()
@@ -30221,7 +30296,7 @@ mod tests {
             fts_assert_error(&error, "55000", &[&named, "this build reads", "REINDEX it"]);
 
             Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX");
-            assert_eq!(am_format_of(&index), (Some(3), true), "{table}");
+            assert_eq!(am_format_of(&index), (Some(4), true), "{table}");
             assert_eq!(
                 am_format_stored(&index, "main"),
                 current_format_word(),
@@ -30247,12 +30322,12 @@ mod tests {
         Spi::run(&format!("SELECT pinecone.schedule_maintenance('{index}')"))
             .expect("schedule maintenance");
 
-        am_format_set(&index, 4);
-        assert_eq!(am_format_of(&index), (Some(4), false));
+        am_format_set(&index, 5);
+        assert_eq!(am_format_of(&index), (Some(5), false));
 
-        let named = format!("pg_pinecone index '{index}' has format version 4");
+        let named = format!("pg_pinecone index '{index}' has format version 5");
         let refused = |error: FtsError| {
-            fts_assert_error(&error, "55000", &[&named, "reads up to 3", "REINDEX it"]);
+            fts_assert_error(&error, "55000", &[&named, "reads up to 4", "REINDEX it"]);
         };
         Spi::run("SET enable_seqscan = off").expect("force the index");
         refused(fts_sql_error(&format!(
@@ -30269,7 +30344,7 @@ mod tests {
         refused(fts_sql_error("SELECT * FROM pinecone.maintenance_status()"));
 
         Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX");
-        assert_eq!(am_format_of(&index), (Some(3), true));
+        assert_eq!(am_format_of(&index), (Some(4), true));
         assert_eq!(nearest_ids(table, &vectors[7], 10, false), before);
         Spi::run(&format!(
             "INSERT INTO {table} (id, embedding) VALUES (9000, '{query}'::vector)"
@@ -30285,12 +30360,12 @@ mod tests {
         setup_am_table(table);
         let index = format!("{table}_idx");
 
-        am_format_set(&index, 4);
-        assert_eq!(am_format_of(&index), (Some(4), false));
+        am_format_set(&index, 5);
+        assert_eq!(am_format_of(&index), (Some(5), false));
 
-        let named = format!("pg_pinecone index '{index}' has format version 4");
+        let named = format!("pg_pinecone index '{index}' has format version 5");
         let refused = |error: FtsError| {
-            fts_assert_error(&error, "55000", &[&named, "reads up to 3", "REINDEX it"]);
+            fts_assert_error(&error, "55000", &[&named, "reads up to 4", "REINDEX it"]);
         };
         Spi::run("SET enable_seqscan = off").expect("force the index");
         refused(fts_sql_error(&format!(
@@ -30303,7 +30378,7 @@ mod tests {
         refused(fts_error_of(|| am_format_bulk_delete(&index, table)));
 
         Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX");
-        assert_eq!(am_format_of(&index), (Some(3), true));
+        assert_eq!(am_format_of(&index), (Some(4), true));
         assert_eq!(index_mode(&index), crate::local::metapage::Mode::Remote);
         Spi::run(&format!(
             "INSERT INTO {table} (id, embedding) VALUES (1, '[1,0,0]'::vector)"
@@ -47807,11 +47882,11 @@ mod tests {
         index
     }
 
-    fn rq_assert_format_3(index: &str) {
+    fn rq_assert_format_4(index: &str) {
         assert_eq!(
             am_format_of(index),
-            (Some(3), true),
-            "{index}: a fresh native build must be format 3 (RaBitQ codes)"
+            (Some(4), true),
+            "{index}: a fresh native build must be format 4"
         );
     }
 
@@ -48009,7 +48084,7 @@ mod tests {
             "",
             &format!("seed = {}", case.index_seed),
         );
-        rq_assert_format_3(&index);
+        rq_assert_format_4(&index);
         Spi::run("SET pinecone.iterative_scan = 'off'").expect("no iterative scan");
         let n_lists = f64::from(index_meta(&index).n_lists);
         Spi::run(&format!(
@@ -48201,14 +48276,15 @@ mod tests {
         best
     }
 
-    /// Reads a format-3 clustered index's directory and list pages. A list page is a header
+    /// Reads a format-4 clustered index's directory and list pages. A list page is a header
     /// `(next_block u32, n u32)`, padding up to byte 40, then the arrays `codes (blocks of `lanes`
     /// records, byte-interleaved: byte j of record r of block b is at b * lanes * D/8 + j * lanes +
     /// r, the last block zero-padded), rnorm f32, dot f32, rc f32, pb u16 (the code's popcount),
-    /// tids (block u32 + offset u16), [fvals i64, fnulls u8]`, each `n` long. The directory is
+    /// tids (block u32 + offset u16), [fvals i64, fnulls u8]`, each with room for the page's capacity
+    /// and the first `n` live. The directory is
     /// unchanged: `(next, n)` then per entry `dim` f32, `list_head u32`, `list_count u32`.
     fn rq_decode(index: &str, filtered: bool) -> RqPages {
-        rq_assert_format_3(index);
+        rq_assert_format_4(index);
         let (dim, seed, directory, flat) = unsafe {
             let rel = pg_sys::RelationIdGetRelation(am_format_oid(index));
             let meta = crate::local::metapage::read(rel);
@@ -48226,7 +48302,7 @@ mod tests {
         let u32_at = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
         let f32_at = |p: &[u8], at: usize| f32::from_le_bytes(p[at..at + 4].try_into().unwrap());
         let code_bytes = tk::padded(dim) / 8;
-        let (lanes, _) = rq_block_geometry(code_bytes, filtered);
+        let (lanes, capacity) = rq_block_geometry(code_bytes, filtered);
         assert!(code_bytes.is_multiple_of(8) && (24 + RQ_CODES_AT).is_multiple_of(64));
 
         let (mut centroids, mut heads) = (Vec::new(), Vec::new());
@@ -48257,14 +48333,15 @@ mod tests {
                     let body = &page[24..];
                     let (next, n) = (u32_at(body, 0), u32_at(body, 4) as usize);
                     assert!(n > 0, "a list page is written with a record");
-                    let block_bytes = lanes * code_bytes;
-                    let rnorm_at = RQ_CODES_AT + n.div_ceil(lanes) * block_bytes;
-                    let dot_at = rnorm_at + 4 * n;
-                    let rc_at = dot_at + 4 * n;
-                    let pb_at = rc_at + 4 * n;
-                    let tid_at = pb_at + 2 * n;
-                    let fval_at = tid_at + 6 * n;
-                    let fnull_at = fval_at + 8 * n;
+                    // Format 4: each array has room for a full page's records.
+                    let (block_bytes, slots) = (lanes * code_bytes, capacity);
+                    let rnorm_at = RQ_CODES_AT + slots.div_ceil(lanes) * block_bytes;
+                    let dot_at = rnorm_at + 4 * slots;
+                    let rc_at = dot_at + 4 * slots;
+                    let pb_at = rc_at + 4 * slots;
+                    let tid_at = pb_at + 2 * slots;
+                    let fval_at = tid_at + 6 * slots;
+                    let fnull_at = fval_at + 8 * slots;
                     assert!(
                         body[8..RQ_CODES_AT].iter().all(|b| *b == 0),
                         "padding before the first block"
@@ -48561,7 +48638,7 @@ mod tests {
             "",
             "seed = 41, small_n_threshold = 1000",
         );
-        rq_assert_format_3(&all_index);
+        rq_assert_format_4(&all_index);
 
         rq_table("rq_ins", 200, "");
         rq_load("rq_ins", 1, &data.vectors[..built], None);
@@ -48571,11 +48648,11 @@ mod tests {
             "",
             "seed = 41, small_n_threshold = 1000",
         );
-        rq_assert_format_3(&ins_index);
+        rq_assert_format_4(&ins_index);
         rq_load("rq_ins", built as i64 + 1, &data.vectors[built..], None);
         assert_eq!(
             am_format_of(&ins_index),
-            (Some(3), true),
+            (Some(4), true),
             "inserts keep the format"
         );
 
@@ -48698,7 +48775,7 @@ mod tests {
         rq_table(table, 128, ", tenant int4");
         rq_load(table, 1, &data.vectors, Some(&tenant));
         let index = rq_index(table, RQ_L2, ", tenant", "seed = 43");
-        rq_assert_format_3(&index);
+        rq_assert_format_4(&index);
 
         let pages = rq_assert_pages_hold_reference_codes(&index, table, RQ_L2, true, 150, &[]);
         let tids = rq_tid_ids(table);
@@ -48771,7 +48848,7 @@ mod tests {
         rq_table(table, 128, ", tenant int4");
         rq_load(table, 1, &data.vectors, Some(&tenant));
         let pushed = rq_index(table, RQ_L2, ", tenant", "seed = 47");
-        rq_assert_format_3(&pushed);
+        rq_assert_format_4(&pushed);
         let queries: Vec<String> = data.queries.iter().map(|q| rq_literal(q)).collect();
 
         Spi::run("SET pinecone.force_scan_mode = 'h'").expect("force mode H");
@@ -48813,7 +48890,7 @@ mod tests {
         // The same on an index without the key: the qual is the executor's, the scan still deepens.
         Spi::run(&format!("DROP INDEX {pushed}")).expect("drop pushed index");
         let plain = rq_index(table, RQ_L2, "", "seed = 47");
-        rq_assert_format_3(&plain);
+        rq_assert_format_4(&plain);
         Spi::run("RESET pinecone.scan_fraction").expect("default probes");
         Spi::run("SET pinecone.max_scan_tuples = 100000").expect("room to deepen");
         set_iterative_scan("relaxed_order");
@@ -48839,7 +48916,7 @@ mod tests {
             ", tenant",
             "small_n_threshold = 100, seed = 53",
         );
-        rq_assert_format_3(&index);
+        rq_assert_format_4(&index);
         rq_assert_pages_hold_reference_codes(&index, "rq_vacuum", RQ_L2, true, n, &[]);
 
         let ctids = ctid_map("rq_vacuum");
@@ -48977,7 +49054,7 @@ mod tests {
                 .any(|m| m.contains("k_bits") && m.to_lowercase().contains("ignored")),
             "a NOTICE must say k_bits is ignored: {notices:?}"
         );
-        rq_assert_format_3("rq_kbits_idx");
+        rq_assert_format_4("rq_kbits_idx");
         let pages = rq_assert_pages_hold_reference_codes(
             "rq_kbits_idx",
             "rq_kbits",
@@ -49003,7 +49080,7 @@ mod tests {
         Spi::run("ALTER INDEX rq_kbits_idx SET (k_bits = 256)")
             .expect("k_bits can still be altered");
         Spi::run("REINDEX INDEX rq_kbits_idx").expect("REINDEX with k_bits set");
-        rq_assert_format_3("rq_kbits_idx");
+        rq_assert_format_4("rq_kbits_idx");
         let query = rq_literal(&data.queries[0]);
         let exact = rq_exact("rq_kbits", RQ_L2, "", std::slice::from_ref(&query), 10);
         rq_set_pool(10);
@@ -49026,7 +49103,7 @@ mod tests {
             "",
             "small_n_threshold = 100, seed = 5",
         );
-        rq_assert_format_3(&index);
+        rq_assert_format_4(&index);
         let queries: Vec<String> = data
             .queries
             .iter()
@@ -49044,7 +49121,7 @@ mod tests {
 
         Spi::run(&format!("ALTER INDEX {index} SET (seed = 6)")).expect("new seed");
         Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX");
-        rq_assert_format_3(&index);
+        rq_assert_format_4(&index);
         assert_eq!(
             rq_decode(&index, false).seed,
             6,
@@ -49124,7 +49201,7 @@ mod tests {
             ", tenant",
             "small_n_threshold = 100, seed = 71",
         );
-        rq_assert_format_3(&index);
+        rq_assert_format_4(&index);
         let mut seen = 0;
         unsafe {
             let rel = pg_sys::RelationIdGetRelation(am_format_oid(&index));
@@ -49217,11 +49294,11 @@ mod tests {
     }
 
     #[pg_test]
-    fn native_format_fresh_builds_are_format_3_and_remote_builds_stay_readable() {
+    fn native_format_fresh_builds_are_format_4_and_remote_builds_stay_readable() {
         for (table, filtered) in [("nf_fresh_plain", false), ("nf_fresh_filtered", true)] {
             am_format_native(table, filtered);
             let index = format!("{table}_idx");
-            assert_eq!(am_format_of(&index), (Some(3), true), "{table}");
+            assert_eq!(am_format_of(&index), (Some(4), true), "{table}");
             assert_eq!(
                 am_format_stored(&index, "main"),
                 current_format_word(),
@@ -49261,7 +49338,7 @@ mod tests {
         let index = format!("{table}_idx");
         let query = vector_literal(&vectors[7]);
         let before = nearest_ids(table, &vectors[7], 10, false);
-        assert_eq!(am_format_of(&index), (Some(3), true));
+        assert_eq!(am_format_of(&index), (Some(4), true));
         Spi::run(&format!("SELECT pinecone.schedule_maintenance('{index}')"))
             .expect("schedule maintenance");
 
@@ -49306,7 +49383,7 @@ mod tests {
         );
 
         Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX");
-        assert_eq!(am_format_of(&index), (Some(3), true));
+        assert_eq!(am_format_of(&index), (Some(4), true));
         assert_eq!(nearest_ids(table, &vectors[7], 10, false), before);
         Spi::run(&format!(
             "INSERT INTO {table} (id, embedding) VALUES (9000, '{query}'::vector)"
@@ -49338,8 +49415,8 @@ mod tests {
         assert!(is_flat, "fixture: 100 rows stay below small_n_threshold");
         assert_eq!(
             am_format_of(&index),
-            (Some(3), true),
-            "a flat index is format 3 too"
+            (Some(4), true),
+            "a flat index is format 4 too"
         );
 
         am_format_set(&index, 2);
@@ -49361,7 +49438,7 @@ mod tests {
         );
 
         Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX is instant for a flat index");
-        assert_eq!(am_format_of(&index), (Some(3), true));
+        assert_eq!(am_format_of(&index), (Some(4), true));
         assert_eq!(nearest_ids(table, &vectors[3], 1, false), vec![4]);
     }
 
@@ -49383,7 +49460,7 @@ mod tests {
         ))
         .expect("create clustered native index");
         Spi::run(&format!("ANALYZE {table}")).expect("analyze");
-        assert_eq!(am_format_of(&index), (Some(3), true));
+        assert_eq!(am_format_of(&index), (Some(4), true));
         let sql = format!(
             "SELECT id FROM {table} ORDER BY embedding <-> '[{}]'::vector LIMIT 10",
             vec!["0.5"; 16].join(",")
@@ -49487,8 +49564,8 @@ mod tests {
                 ("public.nf_fix_plain_idx".to_string(), "rebuilt".to_string()),
             ]
         );
-        assert_eq!(am_format_of("nf_fix_plain_idx"), (Some(3), true));
-        assert_eq!(am_format_of("nf_fix_filtered_idx"), (Some(3), true));
+        assert_eq!(am_format_of("nf_fix_plain_idx"), (Some(4), true));
+        assert_eq!(am_format_of("nf_fix_filtered_idx"), (Some(4), true));
         assert_eq!(
             am_format_of("nf_fix_remote_idx"),
             (Some(2), true),
@@ -49507,7 +49584,7 @@ mod tests {
             reindex_rows(false).is_empty(),
             "a second call finds nothing to do"
         );
-        assert_eq!(am_format_of("nf_fix_plain_idx"), (Some(3), true));
+        assert_eq!(am_format_of("nf_fix_plain_idx"), (Some(4), true));
     }
 
     /// `(index_name, outcome)` of every row `pinecone.reindex_native_indexes(dry_run)` returns.
@@ -49565,8 +49642,8 @@ mod tests {
                 ("public.nf_gone_c_idx", Rebuilt),
             ]
         );
-        assert_eq!(am_format_of("nf_gone_a_idx"), (Some(3), true));
-        assert_eq!(am_format_of("nf_gone_c_idx"), (Some(3), true));
+        assert_eq!(am_format_of("nf_gone_a_idx"), (Some(4), true));
+        assert_eq!(am_format_of("nf_gone_c_idx"), (Some(4), true));
     }
 
     /// Only an index that is gone is skipped: any other failure aborts the call, naming the index
@@ -49629,7 +49706,7 @@ mod tests {
             "a dry run rebuilds nothing"
         );
         Spi::run("SELECT pinecone.reindex_native_indexes()").expect("the owner rebuilds");
-        assert_eq!(am_format_of(&index), (Some(3), true));
+        assert_eq!(am_format_of(&index), (Some(4), true));
     }
 
     // ---- calibrated defaults ----
@@ -51435,7 +51512,7 @@ mod tests {
             "",
             &format!("seed = {}", case.index_seed),
         );
-        rq_assert_format_3(&index);
+        rq_assert_format_4(&index);
         set_iterative_scan("auto");
         let queries = data.queries.iter().map(|q| rq_literal(q)).collect();
         Built {
@@ -51673,7 +51750,7 @@ mod tests {
             "",
             &format!("seed = {}", case.index_seed),
         );
-        rq_assert_format_3(&index);
+        rq_assert_format_4(&index);
         let queries: Vec<String> = data.queries.iter().map(|q| rq_literal(q)).collect();
         rq_assert_uses_index(table, case.metric, residual, &queries[0]);
         let truth = rq_exact(table, case.metric, residual, &queries, 10);
@@ -51857,7 +51934,7 @@ mod tests {
             "",
             "n_lists = 6, small_n_threshold = 10, seed = 8",
         );
-        rq_assert_format_3(&index);
+        rq_assert_format_4(&index);
         Spi::run("DELETE FROM prune_dead WHERE id % 2 = 0").expect("delete half the rows");
         Spi::run("SET pinecone.scan_fraction = 1.0").expect("every list");
         rq_set_pool(3);
@@ -51931,7 +52008,7 @@ mod tests {
         rq_table(table, 128, ", tenant int4");
         rq_load(table, 1, &data.vectors, Some(&tenant));
         let index = rq_index(table, RQ_L2, ", tenant", "seed = 47");
-        rq_assert_format_3(&index);
+        rq_assert_format_4(&index);
         let queries: Vec<String> = data.queries.iter().map(|q| rq_literal(q)).collect();
 
         Spi::run("SET pinecone.force_scan_mode = 'h'").expect("force mode H");
@@ -51993,7 +52070,7 @@ mod tests {
                     "",
                     "n_lists = 1, small_n_threshold = 10, seed = 5",
                 );
-                rq_assert_format_3(&index);
+                rq_assert_format_4(&index);
                 let counts: Vec<i32> = Spi::get_one(&format!(
                     "SELECT array_agg(n_records ORDER BY blkno) \
                      FROM pinecone._debug_local_list_pages('{index}')"
@@ -52039,7 +52116,7 @@ mod tests {
             "",
             "n_lists = 3, small_n_threshold = 10, seed = 6",
         );
-        rq_assert_format_3(&index);
+        rq_assert_format_4(&index);
         let page_counts = || -> Vec<i32> {
             Spi::get_one(&format!(
                 "SELECT array_agg(n_records ORDER BY list_idx, blkno) \
@@ -52155,7 +52232,7 @@ mod tests {
             "",
             "n_lists = 1, small_n_threshold = 10, seed = 7",
         );
-        rq_assert_format_3(&index);
+        rq_assert_format_4(&index);
         Spi::run("SET pinecone.scan_fraction = 1.0").expect("probe the list");
         rq_set_pool(10);
         for id in built + 1..=total {
@@ -52213,7 +52290,7 @@ mod tests {
                 "",
                 &format!("seed = {}, small_n_threshold = 100", case.index_seed),
             );
-            rq_assert_format_3(&index);
+            rq_assert_format_4(&index);
             let pages = rq_decode(&index, false);
             let tids = rq_tid_ids(&table);
             let rotation = Rotation::new(pages.seed, pages.dim);
@@ -52295,7 +52372,7 @@ mod tests {
                 "",
                 "n_lists = 4, small_n_threshold = 50, seed = 3",
             );
-            rq_assert_format_3(&index);
+            rq_assert_format_4(&index);
             let max_page: i32 = Spi::get_one(&format!(
                 "SELECT max(n_records) FROM pinecone._debug_local_list_pages('{index}')"
             ))

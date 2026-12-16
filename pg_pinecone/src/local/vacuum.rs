@@ -113,8 +113,7 @@ pub(crate) unsafe fn ambulkdelete_local(
             };
         }
 
-        let code_bytes = meta.code_bytes();
-        let has_filter = meta.has_filter();
+        let geo = meta.list_geometry();
         let list_heads = read_list_heads(index, meta);
 
         let mut live = 0u64;
@@ -137,15 +136,7 @@ pub(crate) unsafe fn ambulkdelete_local(
                          or corrupt chain"
                     );
                 }
-                block = sweep_page(
-                    index,
-                    block,
-                    code_bytes,
-                    has_filter,
-                    &mut is_dead,
-                    &mut live,
-                    &mut dead,
-                );
+                block = sweep_page(index, block, &geo, &mut is_dead, &mut live, &mut dead);
             }
         }
         SweepStats { live, dead }
@@ -249,8 +240,7 @@ pub(crate) unsafe fn read_list_heads(
 unsafe fn sweep_page(
     index: pg_sys::Relation,
     block: pg_sys::BlockNumber,
-    code_bytes: usize,
-    has_filter: bool,
+    geo: &pages::Geometry,
     is_dead: &mut impl FnMut(pg_sys::ItemPointerData) -> bool,
     live: &mut u64,
     dead: &mut u64,
@@ -279,7 +269,7 @@ unsafe fn sweep_page(
         let contents = pg_sys::PageGetContents(page) as *const u8;
         let buf = std::slice::from_raw_parts(contents, usable_page_bytes());
 
-        let list_page = match ListPage::parse(buf, code_bytes, has_filter) {
+        let list_page = match ListPage::parse_with(buf, geo) {
             Ok(list_page) => list_page,
             Err(problem) => {
                 pg_sys::UnlockReleaseBuffer(buffer);
@@ -319,7 +309,7 @@ unsafe fn sweep_page(
         // again — `GenericXLogRegisterBuffer` below hands back a working
         // copy distinct from `contents`/`buf`, but by this point everything
         // needed has already been copied out into `body`.
-        let mut compacted = ListBody::with_capacity(has_filter, code_bytes, keep.len());
+        let mut compacted = ListBody::for_geometry(*geo, keep.len());
         for &i in &keep {
             compacted.push(&list_page.record(i));
         }
@@ -377,7 +367,7 @@ pub(crate) unsafe fn debug_list_pages(
         if meta.is_flat {
             return out;
         }
-        let code_bytes = meta.code_bytes();
+        let geo = meta.list_geometry();
         let max_hops = metapage::max_chain_hops(index);
         for (list_idx, head) in read_list_heads(index, meta).into_iter().enumerate() {
             let mut block = head;
@@ -410,7 +400,7 @@ pub(crate) unsafe fn debug_list_pages(
                 let contents = pg_sys::PageGetContents(page) as *const u8;
                 let buf = std::slice::from_raw_parts(contents, usable_page_bytes());
 
-                let list_page = match ListPage::parse(buf, code_bytes, meta.has_filter()) {
+                let list_page = match ListPage::parse_with(buf, &geo) {
                     Ok(list_page) => list_page,
                     Err(problem) => {
                         pg_sys::UnlockReleaseBuffer(buffer);
@@ -497,7 +487,7 @@ pub(crate) unsafe fn test_overwrite_filter_value(
 ) -> bool {
     unsafe {
         let (want_block, want_offset) = pgrx::itemptr::item_pointer_get_both(tid);
-        let code_bytes = meta.code_bytes();
+        let geo = meta.list_geometry();
         for head in read_list_heads(index, meta) {
             let mut block = head;
             while block != INVALID_BLOCK {
@@ -514,7 +504,7 @@ pub(crate) unsafe fn test_overwrite_filter_value(
                 let buf = std::slice::from_raw_parts(contents, usable_page_bytes());
                 let next_block = pages::read_u32(buf, 0);
                 let n_in_page = pages::read_u32(buf, 4) as usize;
-                let layout = pages::list_layout(n_in_page, code_bytes, meta.has_filter());
+                let layout = geo.layout(n_in_page);
                 let found = (0..n_in_page).find(|&i| {
                     let at = layout.tids_off + i * pages::TID_SIZE;
                     pages::read_u32(buf, at) == want_block
