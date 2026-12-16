@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **`pg_stat_progress_create_index` shows a native build's phase.** The `phase` column reads
+  `building index: scanning table`, `sampling table` (bounded path), `training k-means`, `assigning and encoding rows`,
+  `calibrating defaults` or `writing index pages`, and `tuples_done` / `tuples_total` count the rows assigned, encoded
+  or written. No catalog change; same pages.
+
 ## 0.15.0 — 2026-12-14
 
 - **Errors carry a real SQLSTATE and a HINT.** Every user-facing error used to be `XX000` with the fix
