@@ -5,7 +5,9 @@
 `REPORT-wikidpr-10m-0.15.md`), L2, k = 10, 500 held-out out-of-region queries (the exact scan 50), one session.
 `configs/native_1pct_10m.yaml` and `configs/native_bounded_10m.yaml`, `box/run-i157.sh` (internal issue 157). The same session
 reran `local_10m_0.15.yaml` on the release: see `REPORT-wikidpr-10m-0.15.md`, build E. Box facts:
-`box/settings-2026-12-14-i157.json`; recipe: `box/README.md`, "Internal issue 157".*
+`box/settings-2026-12-14-i157.json`; recipe: `box/README.md`, "Internal issue 157". The runs record harness `d13b7bf`, this
+branch's 9cf61d9 before its rebase onto c88c58d: `bench/vector/harness` and `bench/vector/configs` are the same trees in both,
+and `box` differs only by the settings JSON, written after the runs.*
 
 ## Verdict
 
@@ -14,9 +16,9 @@ reran `local_10m_0.15.yaml` on the release: see `REPORT-wikidpr-10m-0.15.md`, bu
    probes 900 of 3,163 lists (0.285) and reads recall@10 **0.943**. At each `scan_fraction` recall is identical for every pool
    (200 to 2,000 rows) and both `iterative_scan` modes.
 2. **0.95 needs about 0.31 of the lists; 0.35 reads 0.968 at 67 ms.** 0.5 reads 0.986 at 92 ms. Each step costs about
-   0.07 ms per list probed.
+   0.05 to 0.06 ms per list probed.
 3. **The default pool is larger than this key needs.** `rescore_multiplier` 2 (200 rows) reads the same recall as the
-   mode-H default of 1,000 and is 4 to 5 ms faster at every fraction; 20 (2,000 rows) is 8 to 15 ms slower.
+   mode-H default of 1,000 and is 4 to 5 ms faster at every fraction; 20 (2,000 rows) is 7 to 9.5 ms slower than 200.
 4. **The exact routes are about 6x slower.** Mode L (threshold 0.03, the 0.11.0 route) reads 1.000 at 383 ms; the exact
    sequential scan 1.000 at 380 ms.
 5. **A bounded build's centroids are as good as an in-memory build's.** On one table and one box, swept over the same
