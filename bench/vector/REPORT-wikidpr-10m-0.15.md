@@ -1,4 +1,4 @@
-# Vector benchmark: pg_pinecone's native build-memory stack against pgvector HNSW (FP32 and FP16) on wiki_dpr 10M (2026-12-10, 2026-12-11)
+# Vector benchmark: pg_pinecone's native build-memory stack against pgvector HNSW (FP32 and FP16) on wiki_dpr 10M (2026-12-10, 2026-12-11, 2026-12-14)
 
 *One AWS box (`r6id.4xlarge`, 16 vCPU, 123.8 GiB), PostgreSQL 17.12, pgvector 0.8.7, wiki_dpr 10M x 768d (the same base as
 `REPORT-wikidpr-10m.md`, dataset `real_bb037a694f880840`), L2, k = 10, 500 held-out queries (the exact scan 50). pg_pinecone
