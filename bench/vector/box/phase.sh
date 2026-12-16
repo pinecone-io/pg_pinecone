@@ -17,6 +17,8 @@
 #             install-pg_pinecone.sh first; no ab_build)
 #         ab_build ab_prep ab_1m ab_5m ab_10m ab_10m_bounded ab_vector_dims   (native build-memory A/B: ~/pg_pinecone-src-A and -B
 #             as box/README.md "Native build-memory A/B" says; A, B, A on one loaded table per size, no Pinecone)
+#         i160_prep i160   (internal issue 160: configs/native_filter_span_10m.yaml after data_wikidpr10m, on the installed
+#             release; the before_measure hook box/filter-span.sh counts the lists holding each key's rows)
 #         settings   (settings-<label>.json of the run; BOX_LABEL required)
 # local_1m, c1, c2 and ext run the configs/*-0.10.yaml variants; remote_filtered keeps its index (remote_filtered_keep.yaml).
 # No key sits in any environment: remote legs read it from the file $EE_ENV. Finished phases leave $STATE/done-<phase>.
@@ -179,6 +181,8 @@ phase() {
         i157_prep) for c in local_10m_0.15 native_1pct_10m native_bounded_10m; do env -u PINECONE_API_KEY "$PY" run.py --config "configs/$c.yaml" --prep-only -v; done ;;
         i157_confirm) run i157confirm local_10m_0.15 --set name=local_10m_0.15_release ;;
         i157_1pct) run i1571pct native_1pct_10m ;;
+        i160_prep) env -u PINECONE_API_KEY "$PY" run.py --config configs/native_filter_span_10m.yaml --prep-only -v ;;
+        i160) SPAN_DATA_DIR="$CL/pgdata-i160" run i160 native_filter_span_10m ;;
         i157_bounded)
             # In memory, then bounded (48G cgroup, budget 24 GB, floats 31 GB, lifted before the queries) at the default target
             # and at target_recall 0.99, on one table: the same scan_fraction grid for each.

@@ -1,0 +1,71 @@
+# Internal issue 160: what decides between a value -> lists map and per-value partitions for a ~1 % key at
+# wiki_dpr 10M. For the correlated and an uncorrelated 1 % key: how many lists hold the key's rows (the
+# before_measure hook, box/filter-span.sh), and mode H's recall and cost from the ramp to every list
+# (scan_fraction 1.0 scores every qualifying row, what a partition scan would) at pools 200, 500 and 1,000.
+name: native_filter_span_10m
+seed: 42
+k: 10
+k_values: [10]
+warmup_queries: 10
+hardness_recall_threshold: 1.0
+min_throughput_seconds: 5.0
+
+postgres:
+  shared_buffers: 16GB
+  maintenance_work_mem: 8GB
+  min_wal_size: 2GB
+  max_wal_size: 16GB
+
+dataset:
+  kind: real
+  artifact: wikidpr_768d_10m.npz
+  n: 10000000
+  dim: 768
+  n_centers: 1000
+  kmeans_sample: 100000
+  kmeans_iters: 15
+  n_queries: 500
+
+metric: l2
+
+filters:
+  query_modes: [out_region]
+  run:
+    - {selectivity: 0.01, mode: correlated}
+    - {selectivity: 0.01, mode: uncorrelated}
+
+hooks:
+  before_measure: bash box/filter-span.sh "$SPAN_DATA_DIR"
+
+systems:
+  - name: native_1pct_correlated
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    record_scan_stats: true
+    build_params: {seed: 42, filter_column: filt_correlated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [2, 5, 10]
+    scan_fraction_values: [0.0, 0.35, 0.5, 1.0]
+    filtered_iterative_scan_values: ["auto"]
+    scan_budget_param: pinecone.max_scan_tuples
+    filtered_scan_budget_values: [auto]
+
+  - name: native_1pct_uncorrelated
+    type: pg_pinecone_native
+    skip_unfiltered: true
+    record_scan_stats: true
+    build_params: {seed: 42, filter_column: filt_uncorrelated_0010_eq}
+    sweep_param: rescore_multiplier
+    sweep_values: [2, 5, 10]
+    scan_fraction_values: [0.0, 0.35, 0.5, 1.0]
+    filtered_iterative_scan_values: ["auto"]
+    scan_budget_param: pinecone.max_scan_tuples
+    filtered_scan_budget_values: [auto]
+
+concurrency: [1]
+
+churn:
+  enabled: false
+
+sift1m:
+  enabled: false

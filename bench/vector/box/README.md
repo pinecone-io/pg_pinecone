@@ -158,6 +158,14 @@ On the box: `PG_PINECONE_VERSION=0.15.0 $B/vector/box/install-pg_pinecone.sh`, `
 `BOX_LABEL=<date>-i157 $S i157 $B/vector/box/run-i157.sh`. The chain powers the box off 20 minutes after it ends. Copy
 `/var/bench/{raw,logs,state}` off (`/data/raw` and the rest are symlinks into it), then tear down as below.
 
+## Internal issue 160: how many lists a 1 % key spans
+
+`configs/native_filter_span_10m.yaml` on the 0.15.0 release tarball (pg17), no Pinecone: a native index per 1 % key
+(correlated, uncorrelated), mode H from the ramp to every list at pools 200, 500 and 1,000, and before the queries
+`box/filter-span.sh`, which counts the lists holding the key's rows (its JSON is the build's `hooks.before_measure.output`).
+As the issue 157 session, with `run-i160.sh` (`BOX_LABEL=<date>-i160 $S i160 $B/vector/box/run-i160.sh`); it powers the
+box off 20 minutes after it ends.
+
 ## Teardown
 
 ```
