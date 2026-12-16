@@ -23,7 +23,7 @@
         "vector": 0
       },
       "recommends": {
-        "vector": "0.8.6"
+        "vector": "1.0.0"
       }
     }
   },

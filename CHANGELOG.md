@@ -11,6 +11,8 @@
   0.968. `reference.md` says so under `pinecone.scan_fraction`. No code change.
 - **Built with pgrx 0.19.5** (was 0.19.2), which includes the CVE-2026-6460 fix from 0.19.4. Building from
   source (PGXN, Docker, CONTRIBUTING) needs `cargo-pgrx` 0.19.5. No catalog change.
+- **Tests and PGXN metadata target pgvector 1.0.0.** The Docker images already ship it (their
+  `pgvector/pgvector` base); `install-pgvector.sh` and `META.json`'s recommended version move from 0.8.6. No code change.
 
 ## 0.15.0 — 2026-12-14
 
