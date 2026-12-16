@@ -25,7 +25,7 @@
   heap and TOAST size, which a table never analyzed needs. wiki_dpr 10M x 768-d (AWS `r6id.4xlarge`, the bounded build
   in a 48 GB cgroup, on the 0.15.0 release): peak `RssAnon` 32.5 GB to 1.6 GB, build 550 s to 608 s; at its calibrated
   default the bounded index probes 57 lists against 68 and reads recall@10 0.989 against 0.990, and swept over the same
-  `scan_fraction` values the two read the same recall at every point. 500,000 x 768-d, three seeds: 13 or 14 lists and recall 0.971 to 0.980 either way. A build within
+  `scan_fraction` values the two read the same recall at every point (within 0.004). 500,000 x 768-d, three seeds: 13 or 14 lists and recall 0.971 to 0.980 either way. A build within
   the budget is unchanged (same pages). The `DEBUG1` phase line names the bounded phases `sample`, `kmeans`, `scan`,
   `calibrate`, `write`.
 - **A native build warns before it runs out of memory.** It holds every vector until its pages are written (3.1 GB a
