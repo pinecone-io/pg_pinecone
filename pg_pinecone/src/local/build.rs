@@ -86,6 +86,11 @@ pub(crate) fn subphase_name(subphase: i64) -> Option<&'static std::ffi::CStr> {
         .map(|&(_, label)| label)
 }
 
+/// A remote build only scans the table: name that phase, not core's initializing.
+pub(crate) fn report_remote_scan() {
+    report_progress(pg_sys::PROGRESS_CREATEIDX_SUBPHASE, subphase("scan"));
+}
+
 fn report_progress(param: u32, value: i64) {
     unsafe { pg_sys::pgstat_progress_update_param(param as i32, value) };
     #[cfg(feature = "pg_test")]

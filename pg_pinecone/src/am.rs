@@ -1701,6 +1701,7 @@ unsafe extern "C-unwind" fn ambuild(
         );
 
         let mut build_count: i64 = 0;
+        crate::local::build::report_remote_scan();
         pg_sys::table_index_build_scan(
             heap,
             index,

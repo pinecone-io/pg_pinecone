@@ -23649,6 +23649,31 @@ mod tests {
         }
     }
 
+    /// A remote build names its heap scan in `pg_stat_progress_create_index`, not core's initializing.
+    #[pg_test]
+    fn am_remote_build_reports_its_scan_to_the_progress_view() {
+        install_am_opclasses();
+        let table = "am_remote_progress";
+        step_a_table(table);
+        let _mock = step_a_mock(&[table], vec![]);
+        crate::local::build::PROGRESS_SUBPHASES
+            .lock()
+            .unwrap()
+            .clear();
+        step_a_index(table, "category");
+        let seen = crate::local::build::PROGRESS_SUBPHASES
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let name = Spi::get_one::<String>(&format!(
+            "SELECT pg_indexam_progress_phasename(oid, {}) FROM pg_am WHERE amname = 'pinecone'",
+            seen[0]
+        ))
+        .expect("phasename");
+        assert_eq!(name.as_deref(), Some("scanning table"));
+    }
+
     /// The other key types and shapes fail at DDL time exactly as they do for the local engine.
     #[pg_test]
     fn am_remote_filter_ddl_validation_errors() {
