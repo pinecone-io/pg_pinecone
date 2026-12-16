@@ -76,8 +76,12 @@ fn subphase(name: &str) -> i64 {
 
 /// `ambuildphasename`: the name `pg_stat_progress_create_index` shows for a subphase.
 pub(crate) fn subphase_name(subphase: i64) -> Option<&'static std::ffi::CStr> {
-    usize::try_from(subphase - 2)
-        .ok()
+    if subphase == pg_sys::PROGRESS_CREATEIDX_SUBPHASE_INITIALIZE as i64 {
+        return Some(c"initializing");
+    }
+    subphase
+        .checked_sub(2)
+        .and_then(|i| usize::try_from(i).ok())
         .and_then(|i| PHASES.get(i))
         .map(|&(_, label)| label)
 }
@@ -97,8 +101,12 @@ fn report_progress(param: u32, value: i64) {
 pub(crate) static PROGRESS_SUBPHASES: std::sync::Mutex<Vec<i64>> =
     std::sync::Mutex::new(Vec::new());
 
+/// `total` can be an estimate (the bounded scan's), so it never reads below `done`.
 fn report_tuples(done: usize, total: usize) {
-    report_progress(pg_sys::PROGRESS_CREATEIDX_TUPLES_TOTAL, total as i64);
+    report_progress(
+        pg_sys::PROGRESS_CREATEIDX_TUPLES_TOTAL,
+        total.max(done) as i64,
+    );
     report_progress(pg_sys::PROGRESS_CREATEIDX_TUPLES_DONE, done as i64);
 }
 
@@ -1720,7 +1728,9 @@ mod tests {
             assert_eq!(subphase_name(subphase(name)), Some(label), "{name}");
         }
         assert_eq!(subphase(PHASES[0].0), 2, "1 is core's initializing");
-        assert_eq!(subphase_name(1), None);
+        assert_eq!(subphase_name(1), Some(c"initializing"), "as btree and GIN");
+        assert_eq!(subphase_name(0), None);
+        assert_eq!(subphase_name(i64::MIN), None);
         assert_eq!(subphase_name(2 + PHASES.len() as i64), None);
     }
 
