@@ -470,13 +470,12 @@ table you'll `CREATE INDEX`/`REINDEX` before turning on `pinecone.auto_maintain`
 maintenance against it.
 
 **The filtered probe-fraction ramp, and its limits.** A FILTERED local scan in mode H
-automatically probes more IVF lists than an unfiltered one — `min(0.5, 4x the unfiltered
-fraction)` — because in-loop filtering makes an unqualifying record cost one compare instead of a
-full scoring pass. Both numbers come straight from the measured sweep (doubling probed lists cost
-+2.3ms; fraction 0.5 delivered the 1%-correlated pass at 0.967 recall @ 9.7ms) — **they are
-measured points, not a fitted curve**: the 4x multiplier is the largest swept multiple that stayed
-inside the safe latency band, and the 0.5 cap is the sweep's own winning point, not an
-extrapolation past it. On a corpus whose filter/cluster correlation differs a lot from the bench
+automatically probes more IVF lists than an unfiltered one — `min(0.5, 16 / sqrt(n_lists))` —
+because in-loop filtering makes an unqualifying record cost one compare instead of a full scoring
+pass. Both numbers come from a measured sweep (fraction 0.5 delivered the 1%-correlated pass at
+0.967 recall @ 9.7ms where `4 / sqrt(n_lists)` plateaued at 0.833) — **they are measured points,
+not a fitted curve**. The ramp is 0.5 up to about 1,000 lists and falls past that: 0.285 at 10M rows
+(3,163 lists), where a 1% key read 0.943 (see `pinecone.scan_fraction` in the reference). On a corpus whose filter/cluster correlation differs a lot from the bench
 fixtures, don't assume the ramp extrapolates — sweep `pinecone.scan_fraction` yourself (any explicit
 value overrides the ramp, session- or query-scoped via `SET LOCAL`) and watch recall/latency
 before standardizing on a value.

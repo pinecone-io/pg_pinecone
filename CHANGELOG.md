@@ -6,6 +6,9 @@
   `building index: scanning table`, `sampling table` (bounded path), `training k-means`, `assigning and encoding rows`,
   `calibrating defaults` or `writing index pages`, and `tuples_done` / `tuples_total` count the rows assigned, encoded
   or written. No catalog change; same pages.
+- **Docs: a 1 % key at 10M rows can read below 0.95 recall.** It runs mode H, whose filtered ramp probes 0.285 of the
+  lists at 3,163 lists; on wiki_dpr 10M a 1.04 % key read recall@10 0.943, and `SET pinecone.scan_fraction = 0.35` reads
+  0.968. `reference.md` says so under `pinecone.scan_fraction`. No code change.
 
 ## 0.15.0 — 2026-12-14
 
