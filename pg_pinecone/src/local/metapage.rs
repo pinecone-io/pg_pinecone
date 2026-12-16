@@ -461,8 +461,8 @@ pub(crate) struct MetaPage {
     pub(crate) heap_attnum: i16,
     pub(crate) dim: u32,
     pub(crate) n_lists: u32,
-    /// The index's on-disk format word as read (1 for a 0.9 page); a writer's value is ignored:
-    /// every build stamps [`FORMAT_VERSION`].
+    /// The index's on-disk format as read (1 for a 0.9 page), and what [`write`] stores with `layout`: a
+    /// build passes [`Stored::CURRENT`]'s, the unlogged init-fork reset the main fork's.
     pub(crate) format: u32,
     /// The list page layout within the format (the format word's second byte; module docs).
     pub(crate) layout: u32,
@@ -1132,23 +1132,34 @@ unsafe fn relation_name(index: pg_sys::Relation) -> String {
 /// Raises the `55000` refusal of an index in a format or page layout newer than this build's.
 unsafe fn refuse_format(index: pg_sys::Relation, stored: Stored) -> ! {
     let name = unsafe { relation_name(index) };
+    crate::backend::error_with_code(
+        PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        newer_format_message(&name, stored),
+        None,
+        None,
+    )
+}
+
+/// The refusal text of an index newer than this build reads: a newer format, or a newer page layout
+/// of a format it reads.
+pub(crate) fn newer_format_message(name: &str, stored: Stored) -> String {
     let what = if stored.format > FORMAT_VERSION {
         format!(
             "format version {} (this build reads up to {FORMAT_VERSION})",
             stored.format
         )
     } else {
+        let readable = if stored.format == FORMAT_VERSION {
+            Stored::CURRENT
+        } else {
+            PACKED_FORMAT
+        };
         format!(
             "format version {} with page layout {} (this build reads layout {} of format {})",
-            stored.format, stored.layout, PACKED_FORMAT.layout, PACKED_FORMAT.format
+            stored.format, stored.layout, readable.layout, readable.format
         )
     };
-    crate::backend::error_with_code(
-        PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-        format!("pg_pinecone index '{name}' has {what}: REINDEX it"),
-        None,
-        None,
-    )
+    format!("pg_pinecone index '{name}' has {what}: REINDEX it")
 }
 
 /// The refusal text of a native index older than this build reads (format or page layout), as an
@@ -2200,6 +2211,24 @@ mod tests {
         let mut m = meta(Mode::Remote, 3, 8);
         m.dim = super::super::pages::max_centroid_dimension() as u32 + 1;
         assert!(untrusted_field_problem(&m).unwrap().contains("dim"));
+    }
+
+    #[test]
+    fn a_newer_layout_is_refused_with_the_layout_this_build_reads_of_that_format() {
+        assert_eq!(
+            newer_format_message("i", at(4, 1)),
+            "pg_pinecone index 'i' has format version 4 with page layout 1 (this build reads layout 0 \
+             of format 4): REINDEX it"
+        );
+        assert_eq!(
+            newer_format_message("i", at(3, 2)),
+            "pg_pinecone index 'i' has format version 3 with page layout 2 (this build reads layout 1 \
+             of format 3): REINDEX it"
+        );
+        assert_eq!(
+            newer_format_message("i", at(5, 0)),
+            "pg_pinecone index 'i' has format version 5 (this build reads up to 4): REINDEX it"
+        );
     }
 
     #[test]
