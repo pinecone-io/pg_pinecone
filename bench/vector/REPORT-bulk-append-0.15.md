@@ -16,12 +16,12 @@ Recall@10 against exact truth over the rows live after the append. Box facts: `b
    443 to 447. +1M rows takes native 3 minutes and either hnsw 37.
 2. **For a load that doubles the table, dropping the index and building again is faster than appending, for all three.** Native
    105 s (16 s COPY, 89 s build) against 184 s appending; FP32 hnsw 186 s against 2,204 s; FP16 hnsw 150 s against 2,236 s. The
-   rebuilt native index reads 0.969 against the appended one's 0.942; the hnsw indexes read the same either way (within 0.006).
+   rebuilt native index reads 0.969 against the appended one's 0.942; the hnsw indexes read the same either way (within 0.012).
    The advice to load first and build after holds, and for hnsw it is worth 12 to 15x.
 3. **Appending does not cost recall.** Every system reads the same or higher after +10 % and +100 %, at every sweep value.
    Native: 0.928 at the base, 0.928 after +10 %, 0.942 after +100 %, 0.969 after a REINDEX (`index_drift` 0.09 and 0.50).
 4. **A skewed append keeps recall in its region; a REINDEX after it calibrates lower.** After the skewed +1M, native reads
-   0.941 overall and 0.973 on the 59 queries in the region. A REINDEX then calibrates on the table's rows, now dense in that
+   0.941 overall and 0.973 on the 118 queries in the region. A REINDEX then calibrates on the table's rows, now dense in that
    region, to 17 lists (27 after an even append) and reads 0.950 and 0.958. hnsw at `ef_search` 80: 0.951 overall, 0.975 (FP32)
    and 0.977 (FP16) in the region.
 5. **Native writes the least WAL per appended row; most of it is the index's.** WAL per row: native 10.5 KB, FP16 hnsw 10.8 to
@@ -62,7 +62,7 @@ Rows/s, WAL bytes per appended row, recall@10 after (native at `rescore_multipli
 Index growth: native 0.01 GB at +100k and 0.13 GB at +1M; FP32 hnsw 0.41 and 4.09 GB; FP16 hnsw 0.20 and 2.05 GB. The table
 grows 0.42 and 4.22 GB for all three. (The JSON's `heap_growth` is `pg_total_relation_size` and includes the index.)
 
-Skewed region (59 of 500 queries): native 0.973 after the append, 0.958 after a REINDEX; FP32 hnsw 0.914 / 0.975 / 0.986; FP16
+Skewed region (118 of 500 queries): native 0.973 after the append, 0.958 after a REINDEX; FP32 hnsw 0.914 / 0.975 / 0.986; FP16
 hnsw 0.918 / 0.977 / 0.990.
 
 Native REINDEX after +1M: 88 s, in memory (no `sample` phase, peak `RssAnon` 6.5 GB), 1,415 lists; 27 lists and 0.969 after
