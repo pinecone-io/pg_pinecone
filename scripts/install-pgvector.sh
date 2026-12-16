@@ -9,7 +9,7 @@
 # already present for the pinned version; pass --force to rebuild anyway.
 set -euo pipefail
 
-PGVECTOR_TAG=v0.8.6
+PGVECTOR_TAG=v1.0.0
 PGVECTOR_VERSION="${PGVECTOR_TAG#v}"
 DEFAULT_PG_CONFIG="$HOME/.pgrx/17.10/pgrx-install/bin/pg_config"
 
