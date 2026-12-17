@@ -10,7 +10,7 @@
 - **A bounded native build stays within its memory budget in small containers.** The bounded path sized
   its k-means sample from the budget but encoded the rows in fixed batches of 65,536 vectors: 268 MB at
   1024 dimensions, more than a 500 MB container's whole budget, so the build was OOM-killed and Postgres
-  restarted. The batch is now at most a quarter of the budget. On Railway with a 500 MB limit, 200k x 1024-d
+  restarted. The batch is now at most a quarter of the budget, in 4,096-row chunks (at least one). On Railway with a 500 MB limit, 200k x 1024-d
   builds in 77 s with a 160 MB peak.
 - **`pg_stat_progress_create_index` shows a native build's phase.** The `phase` column reads
   `building index: scanning table`, `sampling table` (bounded path), `training k-means`, `assigning and encoding rows`,

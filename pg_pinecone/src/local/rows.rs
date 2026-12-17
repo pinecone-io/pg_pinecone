@@ -33,7 +33,7 @@ pub(crate) struct ChunkedRows {
     chunks: Vec<Vec<f32>>,
 }
 
-const CHUNK_ROWS: usize = 4096;
+pub(crate) const CHUNK_ROWS: usize = 4096;
 
 impl ChunkedRows {
     pub(crate) fn new(dim: usize) -> Self {

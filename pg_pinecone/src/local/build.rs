@@ -46,7 +46,7 @@ use super::{
     rabitq::{self, Code, EncodeScratch},
     rng::{SplitMix64, domain},
     rotation::Rotation,
-    rows::{ChunkedRows, Rows},
+    rows::{CHUNK_ROWS, ChunkedRows, Rows},
     sample::{self, BottomK},
     scan::ASSUMED_TOP_K,
     stats::FilterStats,
@@ -1101,14 +1101,15 @@ const MIN_BOUNDED_SAMPLE: usize = 10_000;
 
 /// Rows the bounded scan buffers before it encodes them: their vectors at most a quarter of the budget
 /// (a fixed 65,536 rows was 268 MB at 1024-d, past a 500 MB container's whole budget), at least
-/// `MIN_STREAM_BATCH` so the encoding threads still get work.
+/// `MIN_STREAM_BATCH` so the encoding threads still get work. Whole chunks, as `ChunkedRows` allocates.
 fn stream_batch_rows(budget: Option<u64>, dim: usize) -> usize {
     budget.map_or(ASSIGN_BATCH_ROWS, |b| {
-        ((b / 4 / (dim as u64 * 4)) as usize).clamp(MIN_STREAM_BATCH, ASSIGN_BATCH_ROWS)
+        let rows = (b / 4 / (dim as u64 * 4)) as usize;
+        (rows / CHUNK_ROWS * CHUNK_ROWS).clamp(MIN_STREAM_BATCH, ASSIGN_BATCH_ROWS)
     })
 }
 
-const MIN_STREAM_BATCH: usize = 1_024;
+const MIN_STREAM_BATCH: usize = CHUNK_ROWS;
 
 /// The build for a table whose vectors exceed the memory budget: k-means trains on a block sample,
 /// and one scan encodes every row and finds the calibration queries' exact neighbours, keeping
@@ -1734,6 +1735,7 @@ mod tests {
         let rows = stream_batch_rows(Some(budget), 1024);
         assert!(rows * 1024 * 4 <= budget as usize / 4, "{rows} rows");
         assert!(rows > MIN_STREAM_BATCH);
+        assert_eq!(rows % CHUNK_ROWS, 0);
         assert_eq!(stream_batch_rows(Some(1 << 20), 2048), MIN_STREAM_BATCH);
     }
 
