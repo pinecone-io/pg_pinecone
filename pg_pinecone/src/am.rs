@@ -359,7 +359,7 @@ fn am_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys::IndexAmRoutine
     requires = [pinecone, am_handler]
 )]
 fn install_opclasses() {
-    let mut made: Vec<&str> = Vec::new();
+    let mut made: Vec<String> = Vec::new();
     let Ok(ns) = catalog::pgvector_namespace() else {
         warning!(
             "pg_pinecone: pgvector is not installed — the pg_pinecone access method's opclasses were \
@@ -368,24 +368,29 @@ fn install_opclasses() {
         );
         return;
     };
-    let vector_type = quote_qualified_identifier(ns.as_str(), "vector");
     let ns_ident = quote_identifier(&ns);
 
-    for (opclass, op) in [
-        ("vector_cosine_ops", "<=>"),
-        ("vector_l2_ops", "<->"),
-        ("vector_ip_ops", "<#>"),
-    ] {
-        if opclass_exists(opclass) {
-            continue;
+    // halfvec arrived in pgvector 0.7.0.
+    let types = ["vector", "halfvec"]
+        .into_iter()
+        .filter(|ty| *ty == "vector" || type_exists(&ns, ty));
+    for ty in types {
+        let qualified = quote_qualified_identifier(ns.as_str(), ty);
+        for (metric, op) in [("cosine", "<=>"), ("l2", "<->"), ("ip", "<#>")] {
+            let opclass = format!("{ty}_{metric}_ops");
+            if opclass_exists(&opclass) {
+                continue;
+            }
+            Spi::run(&format!(
+                "CREATE OPERATOR CLASS {opclass} FOR TYPE {qualified} USING pinecone AS \
+                 OPERATOR 1 {ns_ident}.{op} ({qualified}, {qualified}) FOR ORDER BY float_ops"
+            ))
+            .unwrap_or_else(|e| {
+                // internal
+                error!("pg_pinecone: failed to create operator class {opclass}: {e}")
+            });
+            made.push(opclass);
         }
-        Spi::run(&format!(
-            "CREATE OPERATOR CLASS {opclass} FOR TYPE {vector_type} USING pinecone AS \
-             OPERATOR 1 {ns_ident}.{op} ({vector_type}, {vector_type}) FOR ORDER BY float_ops"
-        ))
-        // internal
-        .unwrap_or_else(|e| error!("pg_pinecone: failed to create operator class {opclass}: {e}"));
-        made.push(opclass);
     }
 
     // Filter-column opclasses — pg_catalog types/operators only, no
@@ -397,7 +402,7 @@ fn install_opclasses() {
             // internal
             error!("pg_pinecone: failed to create operator family integer_ops: {e}")
         });
-        made.push("integer_ops");
+        made.push("integer_ops".into());
     }
     for (opclass, ty) in [
         ("int2_ops", "int2"),
@@ -413,7 +418,7 @@ fn install_opclasses() {
         ))
         // internal
         .unwrap_or_else(|e| error!("pg_pinecone: failed to create operator class {opclass}: {e}"));
-        made.push(opclass);
+        made.push(opclass.into());
     }
     if new_family {
         Spi::run(
@@ -432,9 +437,20 @@ fn install_opclasses() {
         )
         // internal
         .unwrap_or_else(|e| error!("pg_pinecone: failed to create operator class text_ops: {e}"));
-        made.push("text_ops");
+        made.push("text_ops".into());
     }
     join_extension(&made);
+}
+
+fn type_exists(ns: &str, name: &str) -> bool {
+    Spi::get_one_with_args::<bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_type t \
+         JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+         WHERE n.nspname = $1 AND t.typname = $2)",
+        &[ns.into(), name.into()],
+    )
+    .expect("pg_pinecone: type lookup failed")
+    .unwrap_or(false)
 }
 
 fn opclass_exists(name: &str) -> bool {
@@ -465,11 +481,10 @@ fn opfamily_exists(name: &str) -> bool {
 /// extension's own script does that for what it creates; a call from anywhere else (the event
 /// trigger, the remedy by hand) has to, or a dump would carry them and a restore would meet
 /// them twice.
-fn join_extension(names: &[&str]) {
+fn join_extension(names: &[String]) {
     if names.is_empty() || unsafe { pg_sys::creating_extension } {
         return;
     }
-    let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
     let loose: Vec<(String, String, String)> = Spi::connect(|client| {
         client
             .select(
@@ -493,7 +508,7 @@ fn join_extension(names: &[&str]) {
                                    WHERE d.classid = 'pg_catalog.pg_opfamily'::regclass \
                                      AND d.objid = f.oid AND d.deptype = 'e')",
                 None,
-                &[names.into()],
+                &[names.to_vec().into()],
             )
             .expect("pg_pinecone: operator class membership query failed")
             .map(|row| {
@@ -681,19 +696,51 @@ extension_sql!(
 );
 
 // ---------------------------------------------------------------------------
-// pgvector `vector` datum <-> Vec<f32>
+// pgvector `vector` / `halfvec` datum <-> Vec<f32>
 // ---------------------------------------------------------------------------
 
-/// Parses a pgvector `vector` datum: varlena header (4B), int16 dim, int16
-/// unused, then `dim` `f32`s.
 pub(crate) unsafe fn parse_vector(d: pg_sys::Datum) -> Vec<f32> {
     unsafe {
         let v = pg_sys::pg_detoast_datum(d.cast_mut_ptr::<pg_sys::varlena>());
-        let base = v as *const u8;
-        let dim = *(base.add(4) as *const i16) as usize;
-        let data = base.add(8) as *const f32;
-        (0..dim).map(|i| *data.add(i)).collect()
+        let mut out = vec![0f32; vector_dim(v)];
+        read_elements(v, &mut out);
+        out
     }
+}
+
+/// `vector` and `halfvec` share the header: varlena (4B), int16 dim, int16 unused.
+pub(crate) unsafe fn vector_dim(v: *const pg_sys::varlena) -> usize {
+    unsafe { std::ptr::read_unaligned((v as *const u8).add(4) as *const i16) as usize }
+}
+
+/// The element width (f32 or f16) is told apart by the datum's size.
+pub(crate) unsafe fn read_elements(v: *const pg_sys::varlena, out: &mut [f32]) {
+    unsafe {
+        let base = (v as *const u8).add(8);
+        if pgrx::varlena::varsize_any(v) == 8 + 2 * out.len() {
+            for (i, x) in out.iter_mut().enumerate() {
+                *x = f16_to_f32(std::ptr::read_unaligned(base.add(2 * i) as *const u16));
+            }
+        } else {
+            std::ptr::copy_nonoverlapping(base, out.as_mut_ptr() as *mut u8, out.len() * 4);
+        }
+    }
+}
+
+pub(crate) fn f16_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = u32::from(h >> 10) & 0x1f;
+    let man = u32::from(h & 0x3ff);
+    let bits = match (exp, man) {
+        (0, 0) => sign,
+        (0, _) => {
+            let shift = man.leading_zeros() - 21;
+            sign | ((113 - shift) << 23) | ((man << shift) & 0x3ff) << 13
+        }
+        (0x1f, _) => sign | 0x7f80_0000 | (man << 13),
+        _ => sign | ((exp + 112) << 23) | (man << 13),
+    };
+    f32::from_bits(bits)
 }
 
 // ---------------------------------------------------------------------------
@@ -905,13 +952,13 @@ fn enqueue_upsert(
 /// (`catalog::index_first_opclass_name`).
 fn metric_for_opclass(opclass: &str) -> String {
     match opclass {
-        "vector_cosine_ops" => "cosine",
-        "vector_l2_ops" => "l2",
-        "vector_ip_ops" => "ip",
+        "vector_cosine_ops" | "halfvec_cosine_ops" => "cosine",
+        "vector_l2_ops" | "halfvec_l2_ops" => "l2",
+        "vector_ip_ops" | "halfvec_ip_ops" => "ip",
         other => backend::unsupported(format!(
             "pg_pinecone: operator class '{other}' is not supported by the pg_pinecone access method"
         ))
-        .hint("use vector_cosine_ops, vector_l2_ops, or vector_ip_ops")
+        .hint("use vector_cosine_ops, vector_l2_ops, or vector_ip_ops (halfvec_* on a halfvec column)")
         .raise(),
     }
     .to_string()
@@ -1224,18 +1271,22 @@ unsafe extern "C-unwind" fn count_build_callback(
 const VECTOR_DATUM_HEADER_BYTES: usize = 8;
 const PLAIN_ROW_BUDGET_BYTES: usize = 8_000;
 
-/// The storage name to put in the notice when `STORAGE PLAIN` would keep a `vector(dim)` column
-/// inline: the column is allowed out of line (EXTENDED or EXTERNAL, pgvector's default), the datum is
-/// wide enough to be moved there, and a PLAIN row still fits one page. MAIN stays inline already.
-fn plain_storage_advice(storage: char, dim: usize) -> Option<&'static str> {
+fn element_bytes(type_name: &str) -> usize {
+    if type_name == "halfvec" { 2 } else { 4 }
+}
+
+/// The storage name to put in the notice when `STORAGE PLAIN` would keep a vector column of
+/// `datum_bytes` inline: the column is allowed out of line (EXTENDED or EXTERNAL, pgvector's default),
+/// the datum is wide enough to be moved there, and a PLAIN row still fits one page. MAIN stays inline
+/// already.
+fn plain_storage_advice(storage: char, datum_bytes: usize) -> Option<&'static str> {
     let name = match storage {
         'x' => "EXTENDED",
         'e' => "EXTERNAL",
         _ => return None,
     };
-    let datum_bytes = VECTOR_DATUM_HEADER_BYTES + 4 * dim;
-    (dim > crate::local::cost::TOAST_DIM_THRESHOLD as usize && datum_bytes < PLAIN_ROW_BUDGET_BYTES)
-        .then_some(name)
+    let toasted = VECTOR_DATUM_HEADER_BYTES + 4 * crate::local::cost::TOAST_DIM_THRESHOLD as usize;
+    (datum_bytes > toasted && datum_bytes < PLAIN_ROW_BUDGET_BYTES).then_some(name)
 }
 
 fn notice_if_plain_storage_would_help(
@@ -1243,10 +1294,10 @@ fn notice_if_plain_storage_would_help(
     schema: &str,
     table: &str,
     column: &str,
-    dimension: usize,
+    datum_bytes: usize,
 ) {
     let Some(storage) = catalog::column_storage(relid, column)
-        .and_then(|storage| plain_storage_advice(storage, dimension))
+        .and_then(|storage| plain_storage_advice(storage, datum_bytes))
     else {
         return;
     };
@@ -1258,7 +1309,7 @@ fn notice_if_plain_storage_would_help(
             "pg_pinecone: {table}.{column} is stored out of line (STORAGE {storage}), so every rescored \
              row costs a TOAST fetch; keep the {}-byte vector inline with: ALTER TABLE {table} ALTER \
              COLUMN {column} SET STORAGE PLAIN",
-            VECTOR_DATUM_HEADER_BYTES + 4 * dimension
+            datum_bytes
         ),
         pgrx::function_name!(),
     )
@@ -1348,12 +1399,12 @@ unsafe extern "C-unwind" fn ambuild(
             .find(|c| c.attnum == attnum)
             // internal
             .unwrap_or_else(|| error!("pg_pinecone: indexed column not found on {display}"));
-        if column.type_name != "vector" {
+        if !matches!(column.type_name.as_str(), "vector" | "halfvec") {
             if n_key_atts == 2 {
                 SqlError::new(
                     PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
                     format!(
-                        "pg_pinecone: column \"{}\" of {display} has type {}, not vector",
+                        "pg_pinecone: column \"{}\" of {display} has type {}, not vector or halfvec",
                         column.name, column.type_name
                     ),
                 )
@@ -1366,11 +1417,11 @@ unsafe extern "C-unwind" fn ambuild(
             SqlError::new(
                 PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
                 format!(
-                    "pg_pinecone: column \"{}\" of {display} has type {}, not vector",
+                    "pg_pinecone: column \"{}\" of {display} has type {}, not vector or halfvec",
                     column.name, column.type_name
                 ),
             )
-            .hint("index a vector(n) column")
+            .hint("index a vector(n) or halfvec(n) column")
             .raise();
         }
         let dimension = catalog::vector_dimension(heap_relid, &column.name);
@@ -1435,7 +1486,7 @@ unsafe extern "C-unwind" fn ambuild(
                 &schema,
                 &table,
                 &column.name,
-                dimension as usize,
+                VECTOR_DATUM_HEADER_BYTES + element_bytes(&column.type_name) * dimension as usize,
             );
             let (heap_tuples, index_tuples) = crate::local::build::ambuild_local(
                 heap,
@@ -2890,7 +2941,7 @@ unsafe extern "C-unwind" fn amendscan(_scan: pg_sys::IndexScanDesc) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{IterativeScan, plain_storage_advice};
+    use super::{IterativeScan, f16_to_f32, plain_storage_advice};
 
     #[test]
     fn auto_is_off_for_a_remote_index_and_explicit_modes_stay_as_set() {
@@ -2905,28 +2956,55 @@ mod tests {
     }
 
     #[test]
+    fn every_half_precision_value_converts_exactly() {
+        for h in 0..=u16::MAX {
+            let sign = if h & 0x8000 == 0 { 1.0 } else { -1.0 };
+            let exp = i32::from((h >> 10) & 0x1f);
+            let man = f64::from(h & 0x3ff);
+            let got = f16_to_f32(h);
+            match exp {
+                0x1f if man == 0.0 => assert_eq!(f64::from(got), sign * f64::INFINITY),
+                0x1f => assert!(got.is_nan(), "{h:#06x}"),
+                0 => assert_eq!(f64::from(got), sign * man * 2f64.powi(-24), "{h:#06x}"),
+                _ => assert_eq!(
+                    f64::from(got),
+                    sign * (1.0 + man / 1024.0) * 2f64.powi(exp - 15),
+                    "{h:#06x}"
+                ),
+            }
+            assert_eq!(got.is_sign_negative(), h & 0x8000 != 0, "{h:#06x}");
+        }
+    }
+
+    #[test]
     fn external_and_extended_vectors_of_toasted_width_get_advice() {
-        assert_eq!(plain_storage_advice('e', 768), Some("EXTERNAL"));
-        assert_eq!(plain_storage_advice('x', 1536), Some("EXTENDED"));
+        assert_eq!(plain_storage_advice('e', 8 + 4 * 768), Some("EXTERNAL"));
+        assert_eq!(plain_storage_advice('x', 8 + 4 * 1536), Some("EXTENDED"));
     }
 
     #[test]
     fn plain_and_main_columns_get_none() {
-        assert_eq!(plain_storage_advice('p', 768), None);
-        assert_eq!(plain_storage_advice('m', 768), None);
+        assert_eq!(plain_storage_advice('p', 8 + 4 * 768), None);
+        assert_eq!(plain_storage_advice('m', 8 + 4 * 768), None);
     }
 
     #[test]
     fn a_vector_below_the_toast_threshold_is_inline_anyway() {
-        assert_eq!(plain_storage_advice('e', 128), None);
-        assert_eq!(plain_storage_advice('e', 500), None);
-        assert_eq!(plain_storage_advice('e', 501), Some("EXTERNAL"));
+        assert_eq!(plain_storage_advice('e', 8 + 4 * 128), None);
+        assert_eq!(plain_storage_advice('e', 8 + 4 * 500), None);
+        assert_eq!(plain_storage_advice('e', 8 + 4 * 501), Some("EXTERNAL"));
+    }
+
+    #[test]
+    fn a_halfvec_is_toasted_at_twice_the_dimension() {
+        assert_eq!(plain_storage_advice('e', 8 + 2 * 768), None);
+        assert_eq!(plain_storage_advice('e', 8 + 2 * 1024), Some("EXTERNAL"));
     }
 
     #[test]
     fn a_vector_that_cannot_share_a_page_with_a_row_gets_none() {
-        assert_eq!(plain_storage_advice('e', 1997), Some("EXTERNAL"));
-        assert_eq!(plain_storage_advice('e', 1998), None);
-        assert_eq!(plain_storage_advice('e', 3072), None);
+        assert_eq!(plain_storage_advice('e', 8 + 4 * 1997), Some("EXTERNAL"));
+        assert_eq!(plain_storage_advice('e', 8 + 4 * 1998), None);
+        assert_eq!(plain_storage_advice('e', 8 + 4 * 3072), None);
     }
 }

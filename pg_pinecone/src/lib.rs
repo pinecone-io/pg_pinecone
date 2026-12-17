@@ -20552,6 +20552,124 @@ mod tests {
         assert!(mean_recall >= 0.9, "mean recall@10 = {mean_recall}");
     }
 
+    fn nearest_halfvec_ids(
+        table: &str,
+        op: &str,
+        query: &[f32],
+        k: usize,
+        exact: bool,
+    ) -> Vec<i64> {
+        let on_off = if exact { "off" } else { "on" };
+        Spi::run(&format!(
+            "SET enable_seqscan = {}; SET pinecone.am_enabled = {on_off}",
+            if exact { "on" } else { "off" }
+        ))
+        .expect("pick the plan");
+        let ids = Spi::connect(|client| {
+            client
+                .select(
+                    &format!(
+                        "SELECT id FROM {table} ORDER BY embedding {op} '{}'::halfvec LIMIT {k}",
+                        vector_literal(query)
+                    ),
+                    None,
+                    &[],
+                )
+                .expect("nearest halfvec ids")
+                .map(|row| row.get_by_name::<i64, _>("id").unwrap().unwrap())
+                .collect()
+        });
+        Spi::run("SET enable_seqscan = on; SET pinecone.am_enabled = on").expect("restore");
+        ids
+    }
+
+    /// A native index on a `halfvec` column builds, takes inserts and scans for every metric, at the
+    /// recall the `vector` smoke test holds, against exact search on the same column.
+    #[pg_test]
+    fn am_local_halfvec_recall_every_metric() {
+        install_am_opclasses();
+        let (dim, n) = (64, 10_000);
+        let vectors = deterministic_clustered_vectors(42, n + 200, dim, 20);
+        for (metric, op) in [("l2", "<->"), ("cosine", "<=>"), ("ip", "<#>")] {
+            let table = format!("am_local_halfvec_{metric}");
+            Spi::run(&format!(
+                "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding halfvec({dim}))"
+            ))
+            .expect("create table");
+            bulk_insert_vectors(&table, &vectors[..n]);
+            Spi::run(&format!(
+                "CREATE INDEX ON {table} USING pinecone (embedding halfvec_{metric}_ops) \
+                 WITH (mode = 'local', seed = 42, rescore_multiplier = 10)"
+            ))
+            .expect("create a native index on halfvec");
+            for (i, v) in vectors.iter().enumerate().skip(n) {
+                Spi::run(&format!(
+                    "INSERT INTO {table} VALUES ({}, '{}')",
+                    i + 1,
+                    vector_literal(v)
+                ))
+                .expect("insert after the build");
+            }
+            let queries = 20;
+            let recall: f64 = (0..queries)
+                .map(|qi| {
+                    let query = &vectors[qi * ((n + 200) / queries) + 7];
+                    let exact: std::collections::HashSet<i64> =
+                        nearest_halfvec_ids(&table, op, query, 10, true)
+                            .into_iter()
+                            .collect();
+                    let approx = nearest_halfvec_ids(&table, op, query, 10, false);
+                    approx.iter().filter(|id| exact.contains(id)).count() as f64 / 10.0
+                })
+                .sum::<f64>()
+                / queries as f64;
+            assert!(recall >= 0.9, "{metric}: mean recall@10 = {recall}");
+        }
+    }
+
+    /// The exact bootstrap ranks a TOASTed `halfvec` exactly as a seqscan does: the rescore reads
+    /// half-precision elements, not the bytes of a `vector`.
+    #[pg_test]
+    fn am_local_halfvec_bootstrap_matches_the_seqscan_order() {
+        install_am_opclasses();
+        let table = "am_local_halfvec_exact";
+        let dim = 1_100;
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding halfvec({dim}))"
+        ))
+        .expect("create table");
+        let vectors = deterministic_clustered_vectors(9, 300, dim, 6);
+        bulk_insert_vectors(table, &vectors[..250]);
+        Spi::run(&format!(
+            "CREATE INDEX ON {table} USING pinecone (embedding halfvec_l2_ops) WITH (mode = 'local')"
+        ))
+        .expect("create index");
+        for (i, v) in vectors.iter().enumerate().skip(250) {
+            Spi::run(&format!(
+                "INSERT INTO {table} VALUES ({}, '{}')",
+                i + 1,
+                vector_literal(v)
+            ))
+            .expect("insert");
+        }
+        assert!(
+            Spi::get_one::<bool>(&format!(
+                "SELECT pg_relation_size(reltoastrelid) > 0 FROM pg_class WHERE relname = '{table}'"
+            ))
+            .expect("toast size")
+            .expect("toast relation"),
+            "the fixture must exercise the detoasted path"
+        );
+        for qi in [3, 120, 260] {
+            let query = &vectors[qi];
+            assert_eq!(
+                nearest_halfvec_ids(table, "<->", query, 20, false),
+                nearest_halfvec_ids(table, "<->", query, 20, true),
+                "query {qi}"
+            );
+        }
+    }
+
     /// A native build reports each phase to `pg_stat_progress_create_index` as it starts, in the order the
     /// DEBUG1 line lists them, and the view's function names every subphase.
     #[pg_test]
@@ -31773,6 +31891,48 @@ mod tests {
             Spi::run(&format!("SELECT pinecone.set_engine('{table}', 'native')"))
                 .expect("set_engine to the current engine is a no-op");
         }
+    }
+
+    /// On a `halfvec` column `create_index` picks the `halfvec_*` operator class for hnsw and for the
+    /// native index, and `set_engine` keeps it.
+    #[pg_test]
+    fn lifecycle_a_halfvec_column_takes_halfvec_operator_classes() {
+        install_am_opclasses();
+        let (hnsw, native) = ("lc_halfvec_hnsw", "lc_halfvec_native");
+        for table in [hnsw, native] {
+            Spi::run(&format!(
+                "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding halfvec(2)); \
+                 INSERT INTO {table} SELECT g, ARRAY[g, g * 2]::real[]::halfvec FROM generate_series(1, 20) g"
+            ))
+            .expect("create a halfvec table");
+        }
+        let opclass = |table: &str| {
+            crate::catalog::index_first_opclass_name(relid_of(&format!(
+                "{table}_embedding_pinecone_idx"
+            )))
+        };
+        Spi::run(&format!(
+            "SELECT pinecone.create_index('{hnsw}', 'embedding', engine => 'pgvector', metric => 'l2')"
+        ))
+        .expect("pgvector engine on halfvec");
+        assert_eq!(opclass(hnsw).as_deref(), Some("halfvec_l2_ops"));
+        Spi::run(&format!("SELECT pinecone.set_engine('{hnsw}', 'native')"))
+            .expect("set_engine pgvector -> native on halfvec");
+        assert_eq!(index_access_methods(hnsw).as_deref(), Some("pinecone"));
+        assert_eq!(opclass(hnsw).as_deref(), Some("halfvec_l2_ops"));
+
+        Spi::run(&format!(
+            "SELECT pinecone.create_index('{native}', 'embedding', engine => 'native', metric => 'ip')"
+        ))
+        .expect("native engine on halfvec");
+        assert_eq!(opclass(native).as_deref(), Some("halfvec_ip_ops"));
+        Spi::run("SET LOCAL enable_seqscan = off").expect("set enable_seqscan");
+        let first = Spi::get_one::<i64>(&format!(
+            "SELECT id FROM {native} ORDER BY embedding <#> '[1,2]' LIMIT 1"
+        ))
+        .expect("scan")
+        .expect("a row");
+        assert_eq!(first, 20);
     }
 
     /// A pgvector row whose hnsw index is gone (what 0.10.0 left after a `DROP INDEX`; here the event

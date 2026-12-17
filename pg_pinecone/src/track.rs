@@ -318,6 +318,9 @@ fn resolve_metric(
         ("vector_cosine_ops", "cosine"),
         ("vector_l2_ops", "l2"),
         ("vector_ip_ops", "ip"),
+        ("halfvec_cosine_ops", "cosine"),
+        ("halfvec_l2_ops", "l2"),
+        ("halfvec_ip_ops", "ip"),
     ]
     .into_iter()
     .filter(|(opclass, _)| opclasses.iter().any(|o| o == opclass))

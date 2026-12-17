@@ -1154,15 +1154,15 @@ fn validate_engine(engine: &str, func: &str) {
     }
 }
 
-fn opclass_for_metric(metric: &str, func: &str) -> &'static str {
-    match metric {
-        "cosine" => "vector_cosine_ops",
-        "l2" => "vector_l2_ops",
-        "ip" => "vector_ip_ops",
-        other => invalid(format!("{func}: metric '{other}' is not supported"))
+/// `column_type` is `vector` or `halfvec`; pgvector's hnsw and the pinecone access method name
+/// their operator classes alike.
+fn opclass_for_metric(column_type: &str, metric: &str, func: &str) -> String {
+    if !matches!(metric, "cosine" | "l2" | "ip") {
+        invalid(format!("{func}: metric '{metric}' is not supported"))
             .hint("pass metric => 'cosine', 'l2', or 'ip'")
-            .raise(),
+            .raise();
     }
+    format!("{column_type}_{metric}_ops")
 }
 
 /// `create_index`'s `filter_column`: only the engines that keep a per-record key can carry one,
@@ -1260,7 +1260,6 @@ pub(crate) fn create_index(
     partition_column: Option<&str>,
 ) {
     validate_engine(engine, "pinecone.create_index");
-    let opclass = opclass_for_metric(metric, "pinecone.create_index");
     let relid = tbl.oid();
     let display = catalog::display_name(&tbl);
 
@@ -1295,16 +1294,18 @@ pub(crate) fn create_index(
         )
         .raise()
     });
-    if column_type != "vector" {
+    if !matches!(column_type.as_str(), "vector" | "halfvec") {
         SqlError::new(
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
             format!(
-                "pinecone.create_index: column \"{col}\" of {display} has type {column_type}, not vector"
+                "pinecone.create_index: column \"{col}\" of {display} has type {column_type}, not \
+                 vector or halfvec"
             ),
         )
-        .hint("pass a vector(n) column")
+        .hint("pass a vector(n) or halfvec(n) column")
         .raise();
     }
+    let opclass = opclass_for_metric(&column_type, metric, "pinecone.create_index");
 
     let schema = tbl.namespace().to_string();
     let table = tbl.name().to_string();
@@ -1390,7 +1391,7 @@ pub(crate) fn create_index(
                 .hint("CREATE EXTENSION vector")
                 .raise()
             });
-            let opclass_ident = pgrx::spi::quote_qualified_identifier(ns.as_str(), opclass);
+            let opclass_ident = pgrx::spi::quote_qualified_identifier(ns.as_str(), &opclass);
             Spi::run(&format!(
                 "CREATE INDEX {name_ident} ON {table_ident} USING hnsw ({col_ident} {opclass_ident})"
             ))
@@ -1789,7 +1790,7 @@ fn pgvector_to_native(heap_relid: pg_sys::Oid, display: &str) {
         .hint("create the index on each leaf partition")
         .raise();
     }
-    if catalog::column_type(heap_relid, &row.vector_column).is_none() {
+    let Some(column_type) = catalog::column_type(heap_relid, &row.vector_column) else {
         SqlError::new(
             PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
             format!(
@@ -1798,7 +1799,7 @@ fn pgvector_to_native(heap_relid: pg_sys::Oid, display: &str) {
             ),
         )
         .raise();
-    }
+    };
     let (schema, table) = catalog::resolve_table_name(heap_relid)
         // internal
         .unwrap_or_else(|| error!("pinecone.set_engine: could not resolve {display}"));
@@ -1813,7 +1814,7 @@ fn pgvector_to_native(heap_relid: pg_sys::Oid, display: &str) {
         .hint("drop all but one first")
         .raise();
     }
-    let opclass = opclass_for_metric(&row.metric, "pinecone.set_engine");
+    let opclass = opclass_for_metric(&column_type, &row.metric, "pinecone.set_engine");
     // internal
     let run = |sql: String| Spi::run(&sql).unwrap_or_else(|e| error!("pinecone.set_engine: {e}"));
     run(format!(
