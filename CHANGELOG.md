@@ -7,6 +7,11 @@
   each rescored row's read; the rescore ranks by the stored values. The update script adds the operator classes
   (`pinecone._install_opclasses()`), with pgvector 0.7.0 or later. A remote-mode access-method index takes a
   `halfvec` column too.
+- **A bounded native build stays within its memory budget in small containers.** The bounded path sized
+  its k-means sample from the budget but encoded the rows in fixed batches of 65,536 vectors: 268 MB at
+  1024 dimensions, more than a 500 MB container's whole budget, so the build was OOM-killed and Postgres
+  restarted. The batch is now at most a quarter of the budget. On Railway with a 500 MB limit, 200k x 1024-d
+  builds in 77 s with a 160 MB peak.
 - **`pg_stat_progress_create_index` shows a native build's phase.** The `phase` column reads
   `building index: scanning table`, `sampling table` (bounded path), `training k-means`, `assigning and encoding rows`,
   `calibrating defaults` or `writing index pages`, and `tuples_done` / `tuples_total` count the rows assigned, encoded
