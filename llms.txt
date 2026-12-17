@@ -1,6 +1,6 @@
 # pg_pinecone
 
-> pg_pinecone is an open-source PostgreSQL 17/18 extension (Rust, pgrx) that backs one pgvector `vector` column with one of three interchangeable engines: `pgvector` (pgvector's own HNSW/IVFFlat), `native` (the default; the search engine Pinecone uses at scale, in-process, with filtered search and no network access), and `remote` (a Pinecone serverless index that Postgres keeps every row for). It also keeps a Pinecone full-text index in sync with a table for BM25, vector, and hybrid search from SQL.
+> pg_pinecone is an open-source PostgreSQL 17/18/19 extension (Rust, pgrx) that backs one pgvector `vector` column with one of three interchangeable engines: `pgvector` (pgvector's own HNSW/IVFFlat), `native` (the default; the search engine Pinecone uses at scale, in-process, with filtered search and no network access), and `remote` (a Pinecone serverless index that Postgres keeps every row for). It also keeps a Pinecone full-text index in sync with a table for BM25, vector, and hybrid search from SQL.
 
 Requires pgvector on the server and superuser access to install. Everything is SQL in the `pinecone` schema: `SELECT pinecone.create_index('items', 'embedding')` builds a native index with no API key; `SELECT pinecone.set_engine(...)` switches engines; `SELECT pinecone.track_docs(...)` sets up full-text search; `SELECT * FROM pinecone.doctor()` diagnoses an install. Queries stay plain pgvector SQL (`ORDER BY embedding <=> $1 LIMIT k`).
 
