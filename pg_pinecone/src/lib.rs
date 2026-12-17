@@ -20904,7 +20904,7 @@ mod tests {
             .expect("oid")
             .expect("a row");
         let heap = unsafe { pgrx::PgRelation::with_lock(heap_oid, pg_sys::AccessShareLock as i32) };
-        let bytes = unsafe { crate::local::build::estimated_vector_bytes(heap.as_ptr(), 384) };
+        let bytes = unsafe { crate::local::build::estimated_vector_bytes(heap.as_ptr(), 384, 4) };
         drop(heap);
         let floats = 20_000u64 * 384 * 4;
         assert!(
@@ -31933,6 +31933,29 @@ mod tests {
         .expect("scan")
         .expect("a row");
         assert_eq!(first, 20);
+    }
+
+    /// pgvector reached 0.7.0 after pg_pinecone was installed: no `halfvec_*_ops` for `pinecone` yet.
+    #[pg_test]
+    fn lifecycle_a_missing_halfvec_operator_class_names_the_fix() {
+        install_am_opclasses();
+        Spi::run(
+            "CREATE TABLE lc_halfvec_noclass (id bigint PRIMARY KEY, embedding halfvec(2)); \
+             ALTER EXTENSION pg_pinecone DROP OPERATOR CLASS halfvec_l2_ops USING pinecone; \
+             DROP OPERATOR CLASS halfvec_l2_ops USING pinecone",
+        )
+        .expect("drop the class");
+        let error = fts_sql_error(
+            "SELECT pinecone.create_index('lc_halfvec_noclass', 'embedding', engine => 'native', metric => 'l2')",
+        );
+        fts_assert_error(&error, "42704", &["halfvec_l2_ops"]);
+        assert!(
+            error
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("_install_opclasses")),
+            "{error:?}"
+        );
     }
 
     /// A pgvector row whose hnsw index is gone (what 0.10.0 left after a `DROP INDEX`; here the event

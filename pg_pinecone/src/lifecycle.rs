@@ -1165,6 +1165,18 @@ fn opclass_for_metric(column_type: &str, metric: &str, func: &str) -> String {
     format!("{column_type}_{metric}_ops")
 }
 
+/// A `halfvec` class is missing when pgvector reached 0.7.0 after pg_pinecone was installed.
+fn require_pinecone_opclass(opclass: &str, func: &str) {
+    if !crate::am::opclass_exists(opclass) {
+        SqlError::new(
+            PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT,
+            format!("{func}: operator class {opclass} for USING pinecone does not exist"),
+        )
+        .hint("run SELECT pinecone._install_opclasses(); and retry")
+        .raise();
+    }
+}
+
 /// `create_index`'s `filter_column`: only the engines that keep a per-record key can carry one,
 /// and an equality operator class has to exist for its type.
 fn require_filter_column(relid: pg_sys::Oid, display: &str, engine: &str, column: &str) {
@@ -1399,6 +1411,7 @@ pub(crate) fn create_index(
             .unwrap_or_else(|e| error!("pinecone.create_index: {e}"));
         }
         "native" => {
+            require_pinecone_opclass(&opclass, "pinecone.create_index");
             Spi::run(&format!(
                 "CREATE INDEX {name_ident} ON {table_ident} USING pinecone \
                  ({col_ident} {opclass}{filter_key}) WITH (mode = 'local')"
@@ -1414,6 +1427,7 @@ pub(crate) fn create_index(
                     ))
                     .raise();
             }
+            require_pinecone_opclass(&opclass, "pinecone.create_index");
             Spi::run(&format!(
                 "CREATE INDEX {name_ident} ON {table_ident} USING pinecone \
                  ({col_ident} {opclass}{filter_key}) WITH (mode = 'remote')"
@@ -1815,6 +1829,7 @@ fn pgvector_to_native(heap_relid: pg_sys::Oid, display: &str) {
         .raise();
     }
     let opclass = opclass_for_metric(&column_type, &row.metric, "pinecone.set_engine");
+    require_pinecone_opclass(&opclass, "pinecone.set_engine");
     // internal
     let run = |sql: String| Spi::run(&sql).unwrap_or_else(|e| error!("pinecone.set_engine: {e}"));
     run(format!(

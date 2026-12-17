@@ -453,7 +453,7 @@ fn type_exists(ns: &str, name: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn opclass_exists(name: &str) -> bool {
+pub(crate) fn opclass_exists(name: &str) -> bool {
     Spi::get_one_with_args::<bool>(
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_opclass c \
          JOIN pg_catalog.pg_am a ON a.oid = c.opcmethod \
@@ -724,6 +724,17 @@ pub(crate) unsafe fn read_elements(v: *const pg_sys::varlena, out: &mut [f32]) {
         } else {
             std::ptr::copy_nonoverlapping(base, out.as_mut_ptr() as *mut u8, out.len() * 4);
         }
+    }
+}
+
+/// 2 for a `halfvec` index, 4 for `vector`.
+pub(crate) unsafe fn index_element_bytes(index: pg_sys::Relation) -> u32 {
+    let name = unsafe { std::ffi::CStr::from_ptr(pg_sys::format_type_be(*(*index).rd_opcintype)) };
+    let name = name.to_bytes();
+    if name == b"halfvec" || name.ends_with(b".halfvec") {
+        2
+    } else {
+        4
     }
 }
 
@@ -1319,7 +1330,7 @@ fn notice_if_plain_storage_would_help(
     )
     .set_hint(format!(
         "existing rows move inline when the table is rewritten: VACUUM FULL {table}. A row must fit \
-         one 8 KB page: about 2,000 dimensions at most, fewer next to other wide columns."
+         one 8 KB page: about 2,000 dimensions at most (4,000 for halfvec), fewer next to other wide columns."
     ))
     .report(pgrx::PgLogLevel::NOTICE);
 }
@@ -1433,7 +1444,7 @@ unsafe extern "C-unwind" fn ambuild(
                     column.name
                 ),
             )
-            .hint("declare it as vector(n), e.g. vector(1536)")
+            .hint("declare it as vector(n) or halfvec(n), e.g. vector(1536)")
             .raise();
         }
 
@@ -2392,6 +2403,7 @@ unsafe extern "C-unwind" fn amcostestimate(
             return;
         }
         let meta = crate::local::metapage::read(index_rel);
+        let element_bytes = index_element_bytes(index_rel);
         // A native index below format 3 cannot serve a scan: the disabled cost sends the planner to
         // another path (a seqscan), with one WARNING per backend and index. Only the cost is
         // disabled, not a PG18 `disabled_nodes` count, so `enable_seqscan = off` still reaches
@@ -2451,6 +2463,7 @@ unsafe extern "C-unwind" fn amcostestimate(
                     rescore_pages_fetched,
                     pool_rows,
                     nprobe,
+                    element_bytes,
                 );
                 let (startup, total, pages) = crate::local::cost::local_cost(&inputs, &costs);
                 *index_startup_cost = startup;
