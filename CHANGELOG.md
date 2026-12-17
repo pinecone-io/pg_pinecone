@@ -15,7 +15,7 @@
 - **A native insert logs its record, not its list page.** List pages now give each array room for the page's
   records at a fixed offset (index format 4), so an insert writes only its record's bytes and the WAL carries
   those: 321 bytes a row against 4,181 at 256 dimensions. On wiki_dpr 1M x 768-d, appends logged 10.5 KB a row,
-  6.8 KB of it index page images (`bench/vector/REPORT-bulk-append-0.15.md`). Format-3 indexes (0.10 to 0.15) keep
+  about 7.0 KB of it index page images (`bench/vector/REPORT-bulk-append-0.15.md`). Format-3 indexes (0.10 to 0.15) keep
   working as before, logging the page; `REINDEX` moves them to format 4. Same records a page, same scans.
 - **`pg_stat_progress_create_index` shows a native build's phase.** The `phase` column reads
   `building index: scanning table`, `sampling table` (bounded path), `training k-means`, `assigning and encoding rows`,
