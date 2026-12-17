@@ -38,7 +38,7 @@ Full-text / hybrid search over text columns is a separate lane: `pinecone.track_
 
 Requirements: PostgreSQL 17, 18 or 19, superuser, pgvector installed on the server.
 
-- Docker (pgvector image plus pg_pinecone; `pg17`, `pg18`, `latest` = pg18):
+- Docker (pgvector image plus pg_pinecone; `pg17`, `pg18`, `pg19`, `latest` = pg18):
   `docker run -d -e POSTGRES_PASSWORD=secret pineconeteam/pg_pinecone:pg17 -c shared_preload_libraries=pg_pinecone`
   (the `-c` flag goes after the image name; it is only needed for `remote` and `track_docs`).
 - Prebuilt release: from https://github.com/pinecone-io/pg_pinecone/releases, unpack

@@ -117,7 +117,7 @@ pass its path to `--pg-config`).
 git clone https://github.com/pinecone-io/pg_pinecone.git
 cd pg_pinecone/pg_pinecone
 cargo install cargo-pgrx --version 0.19.5 --locked
-cargo pgrx init --pg17 "$(which pg_config)"   # use --pg18 for PostgreSQL 18
+cargo pgrx init --pg17 "$(which pg_config)"   # --pg18 / --pg19 for PostgreSQL 18 / 19
 cargo pgrx install --release                  # builds and installs into that Postgres
 ```
 
