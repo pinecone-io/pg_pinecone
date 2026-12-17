@@ -370,7 +370,7 @@ unsafe extern "C-unwind" fn collect_build_callback(
             if let Some(&query) = stream.query_at.get(&tid_key(*tid)) {
                 stream.pass.leave_out(query, row);
             }
-            if state.vectors.len() == ASSIGN_BATCH_ROWS {
+            if state.vectors.len() == stream.batch_rows {
                 stream.flush(&state.vectors);
                 state.vectors = ChunkedRows::new(state.vectors.dim());
             }
@@ -946,11 +946,13 @@ struct Stream<'a> {
     query_at: std::collections::HashMap<u64, usize>,
     /// The sample's row count, the progress view's total while the scan runs.
     expected_rows: usize,
+    /// Rows buffered before a batch is encoded: [`stream_batch_rows`].
+    batch_rows: usize,
 }
 
 impl Stream<'_> {
     fn flush(&mut self, batch: &ChunkedRows) {
-        batch.for_each_batch(ASSIGN_BATCH_ROWS, &mut |rows| {
+        batch.for_each_batch(self.batch_rows, &mut |rows| {
             self.assigned.append(assign_rows_parallel(
                 rows,
                 self.km,
@@ -1096,6 +1098,17 @@ fn kmeans_sample_rows(budget: Option<u64>, dim: usize) -> usize {
 }
 
 const MIN_BOUNDED_SAMPLE: usize = 10_000;
+
+/// Rows the bounded scan buffers before it encodes them: their vectors at most a quarter of the budget
+/// (a fixed 65,536 rows was 268 MB at 1024-d, past a 500 MB container's whole budget), at least
+/// `MIN_STREAM_BATCH` so the encoding threads still get work.
+fn stream_batch_rows(budget: Option<u64>, dim: usize) -> usize {
+    budget.map_or(ASSIGN_BATCH_ROWS, |b| {
+        ((b / 4 / (dim as u64 * 4)) as usize).clamp(MIN_STREAM_BATCH, ASSIGN_BATCH_ROWS)
+    })
+}
+
+const MIN_STREAM_BATCH: usize = 1_024;
 
 /// The build for a table whose vectors exceed the memory budget: k-means trains on a block sample,
 /// and one scan encodes every row and finds the calibration queries' exact neighbours, keeping
@@ -1244,6 +1257,7 @@ unsafe fn ambuild_bounded(
         pass: calibrate::ExactPass::new(metric, queries, parallelism),
         query_at,
         expected_rows: rows,
+        batch_rows: stream_batch_rows(budget, dim),
     };
     let collected = {
         let mut state = CollectState {
@@ -1710,6 +1724,17 @@ mod tests {
         assert_eq!(budget_bytes(Some(128 << 30), 64 << 20), Some(64 << 30));
         assert_eq!(budget_bytes(Some(8 << 30), 16 << 30), Some(16 << 30));
         assert_eq!(budget_bytes(None, 16 << 30), None);
+    }
+
+    #[test]
+    fn the_bounded_scan_buffers_at_most_a_quarter_of_the_budget() {
+        assert_eq!(stream_batch_rows(None, 768), ASSIGN_BATCH_ROWS);
+        assert_eq!(stream_batch_rows(Some(64 << 30), 768), ASSIGN_BATCH_ROWS);
+        let budget = 250_000_000;
+        let rows = stream_batch_rows(Some(budget), 1024);
+        assert!(rows * 1024 * 4 <= budget as usize / 4, "{rows} rows");
+        assert!(rows > MIN_STREAM_BATCH);
+        assert_eq!(stream_batch_rows(Some(1 << 20), 2048), MIN_STREAM_BATCH);
     }
 
     #[test]
