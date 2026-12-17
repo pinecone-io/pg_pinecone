@@ -13,7 +13,7 @@
 #   make uninstall
 #   make pgxn-zip         # pg_pinecone-<version>.zip for manager.pgxn.org
 #
-# PostgreSQL 17 and 18. Override the target with PG_CONFIG=/path/to/pg_config.
+# PostgreSQL 17, 18 and 19. Override the target with PG_CONFIG=/path/to/pg_config.
 
 PG_CONFIG ?= pg_config
 DISTNAME = pg_pinecone
@@ -32,8 +32,8 @@ all: package
 package:
 	set -eu; \
 	case "$(PG_MAJOR)" in \
-	  17|18) ;; \
-	  *) printf '%s\n' "pg_pinecone supports PostgreSQL 17 and 18; $(PG_CONFIG) reports: '$(PG_VERSION_LINE)'" >&2; exit 1 ;; \
+	  17|18|19) ;; \
+	  *) printf '%s\n' "pg_pinecone supports PostgreSQL 17, 18 and 19; $(PG_CONFIG) reports: '$(PG_VERSION_LINE)'" >&2; exit 1 ;; \
 	esac; \
 	command -v cargo >/dev/null 2>&1 || { printf '%s\n' "cargo is required to build pg_pinecone" >&2; exit 1; }; \
 	cargo pgrx --version >/dev/null 2>&1 || { printf '%s\n' "cargo-pgrx $(PGRX_VERSION) is required; run 'make install-pgrx'" >&2; exit 1; }; \
