@@ -90,7 +90,7 @@ phase() {
             SRC=$HOME/pg_pinecone-src PGC=$PG_PINECONE_BENCH_PG/bin/pg_config
             PGRX=$(sed -n 's/^pgrx = "=\([0-9.]*\)".*/\1/p' "$SRC/pg_pinecone/Cargo.toml")
             CPGRX=$HOME/.cargo-pgrx-$PGRX/bin/cargo-pgrx
-            sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 -y install clang libclang-dev pkg-config libssl-dev
+            sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 -y install clang libclang-dev libicu-dev pkg-config libssl-dev
             [ -x "$HOME/.cargo/bin/rustup" ] || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
             source "$HOME/.cargo/env"
             [ -x "$CPGRX" ] || cargo install cargo-pgrx --version "$PGRX" --locked --root "$HOME/.cargo-pgrx-$PGRX"
@@ -150,7 +150,7 @@ phase() {
             PGC=$PG_PINECONE_BENCH_PG/bin/pg_config
             PGRX=$(sed -n 's/^pgrx = "=\([0-9.]*\)".*/\1/p' "$HOME/pg_pinecone-src-A/pg_pinecone/Cargo.toml")
             CPGRX=$HOME/.cargo-pgrx-$PGRX/bin/cargo-pgrx
-            sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 -y install clang libclang-dev pkg-config libssl-dev
+            sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 -y install clang libclang-dev libicu-dev pkg-config libssl-dev
             [ -x "$HOME/.cargo/bin/rustup" ] || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
             source "$HOME/.cargo/env"
             [ -x "$CPGRX" ] || cargo install cargo-pgrx --version "$PGRX" --locked --root "$HOME/.cargo-pgrx-$PGRX"
