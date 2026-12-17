@@ -12,7 +12,7 @@ Recall@10 against exact truth over the rows live after the append. Box facts: `b
 
 ## Verdict
 
-1. **Native appends about 12x faster than hnsw.** By COPY: native 5,400 to 5,500 rows/s, FP32 hnsw 416 to 454, FP16 hnsw
+1. **Native appends about 12x faster than hnsw.** By COPY: native 5,377 to 5,512 rows/s, FP32 hnsw 388 to 454, FP16 hnsw
    443 to 447. +1M rows takes native 3 minutes and either hnsw 37.
 2. **For a load that doubles the table, dropping the index and building again is faster than appending, for all three.** Native
    105 s (16 s COPY, 89 s build) against 184 s appending; FP32 hnsw 186 s against 2,204 s; FP16 hnsw 150 s against 2,236 s. The
@@ -25,12 +25,12 @@ Recall@10 against exact truth over the rows live after the append. Box facts: `b
    region, to 17 lists (27 after an even append) and reads 0.950 and 0.958. hnsw at `ef_search` 80: 0.951 (FP32) and 0.953 (FP16)
    overall, 0.975 and 0.977 in the region.
 5. **Native writes the least WAL per appended row; most of it is the index's.** WAL per row: native 10.5 KB, FP16 hnsw 10.8 to
-   12.2 KB, FP32 hnsw 14.0 to 14.9 KB. The heap's share is about 3.7 KB (native's load-then-build cell, whose build writes 0.13
-   GB). So native's index writes about 6.8 KB of WAL per row while it grows by 130 bytes a row, the same per row at +10 % and
+   12.2 KB, FP32 hnsw 14.0 to 14.9 KB. The heap's share is about 3.4 KB (native's load-then-build cell: 3.7 KB, less the 0.27 GB
+   index its build writes). So native's index writes about 7.0 KB of WAL per row while it grows by 130 bytes a row, the same per row at +10 % and
    +100 %; hnsw grows 2 to 4 KB a row.
 6. **Searches barely slow the appends; the appends barely slow hnsw's searches.** Native's append rate drops 1 to 3 % beside
    4 search clients, hnsw's 0 to 17 %. Search throughput: native 2,847 QPS alone, 2,833 during the +10 % appends and 2,559
-   during the +1M COPY (p99 3.02 ms against 1.86 alone); hnsw 3,439 (FP32) and 3,182 (FP16) alone, within 3 % during every append.
+   during the +1M COPY (p99 3.02 ms against 1.86 alone); hnsw 3,439 (FP32) and 3,182 (FP16) alone, within 3.1 % during every append.
 7. **COPY beats INSERT only for native.** Native 5,512 against 4,019 rows/s; hnsw within 10 %, where the graph insert dominates.
 
 ## Base (1M rows)
@@ -61,7 +61,7 @@ Rows/s, WAL bytes per appended row, recall@10 after (native at `rescore_multipli
 
 Index growth: native 0.01 GB at +100k and 0.13 GB at +1M; FP32 hnsw 0.41 and 4.09 GB; FP16 hnsw 0.20 and 2.05 GB. The table
 grows 0.42 and 4.22 GB for all three. (In this run's JSON, from `7f61f75`, `heap_growth` is `pg_total_relation_size` and includes the index; the table's growth
-above is it minus `index_growth`. Later commits record the table alone.)
+above is it minus `index_growth`, so it still holds the primary key's growth. Later commits record the table alone, a little less.)
 
 Skewed region (118 of 500 queries): native 0.973 after the append, 0.958 after a REINDEX; FP32 hnsw 0.914 / 0.975 / 0.986; FP16
 hnsw 0.918 / 0.977 / 0.990.
@@ -70,11 +70,11 @@ Native REINDEX after +1M: 88 s, in memory (no `sample` phase, peak `RssAnon` 6.5
 the even append, 17 lists and 0.950 after the skewed one.
 
 Search during the appends, 4 clients: native 2,833 QPS (p99 2.29 ms) at +100k COPY, 2,559 (3.02 ms) at +1M; FP32 hnsw 3,456
-and 3,410 (2.07, 2.01 ms); FP16 hnsw 3,233 and 3,282 (2.12, 2.17 ms).
+and 3,410 (2.07, 2.01 ms); FP16 hnsw 3,233 and 3,282 (2.12, 2.17 ms). During the +100k INSERT: native 2,833, FP32 hnsw 3,346, FP16 hnsw 3,159.
 
 ## Not verified
 
-- Why native's index writes about 6.8 KB of WAL per row for 130 bytes of growth. Each insert is a GenericXLog record in delta
+- Why native's index writes about 7.0 KB of WAL per row for 130 bytes of growth. Each insert is a GenericXLog record in delta
   mode (`local/insert.rs`); the size suggests the delta covers most of a page. Not measured per record.
 - One session, one box, 1M base rows, PostgreSQL 17. 10M, other batch sizes, and appends beside updates or deletes.
 - Autovacuum off; each cell ends with `ANALYZE`. A live table would vacuum during the append.

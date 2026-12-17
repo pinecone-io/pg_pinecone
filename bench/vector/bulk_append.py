@@ -135,9 +135,15 @@ def measure(dsn: str, system, metric: str, queries, gt, sweep_values, region=Non
 class SearchLoad:
     def __init__(self, dsn, system, metric, queries, sweep_value, clients):
         self.args = (dsn, system, distance_operator(metric), queries, sweep_value)
-        self.clients, self.stop, self.lat, self.threads = clients, threading.Event(), [], []
+        self.clients, self.stop, self.lat, self.threads, self.errors = clients, threading.Event(), [], [], []
 
     def _run(self, seed):
+        try:
+            self._search(seed)
+        except Exception as e:
+            self.errors.append(e)
+
+    def _search(self, seed):
         dsn, system, op, queries, sv = self.args
         rng = np.random.default_rng(seed)
         with psycopg.connect(dsn, autocommit=True) as conn:
@@ -160,6 +166,8 @@ class SearchLoad:
         self.stop.set()
         for t in self.threads:
             t.join()
+        if self.errors and exc[0] is None:
+            raise RuntimeError(f"{len(self.errors)} of {self.clients} search clients failed") from self.errors[0]
 
     def summary(self, seconds: float) -> dict:
         lat = np.array(self.lat or [float("nan")])
