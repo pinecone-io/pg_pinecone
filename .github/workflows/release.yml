@@ -219,7 +219,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/pg${{ matrix.pg }}.0
-          key: pg${{ matrix.pg }}.0-${{ matrix.arch }}-icu
+          key: pg${{ matrix.pg }}.0-${{ matrix.arch }}-icu-gnu17
 
       - name: Build PostgreSQL ${{ matrix.pg }}.0 (Linux)
         if: matrix.os == 'linux' && steps.pg-headers.outputs.cache-hit != 'true'
@@ -227,7 +227,8 @@ jobs:
           sudo apt-get install -y libicu-dev bison flex libreadline-dev zlib1g-dev
           curl -sSfL "https://ftp.postgresql.org/pub/source/v${{ matrix.pg }}.0/postgresql-${{ matrix.pg }}.0.tar.bz2" | tar xj -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/postgresql-${{ matrix.pg }}.0"
-          ./configure --prefix="$HOME/pg${{ matrix.pg }}.0" --with-icu
+          # 17.0 predates GCC 15, which defaults to C23 (typedef bool).
+          ./configure --prefix="$HOME/pg${{ matrix.pg }}.0" --with-icu CFLAGS="-O2 -std=gnu17"
           make -j"$(nproc)" -s
           make -s install
 
