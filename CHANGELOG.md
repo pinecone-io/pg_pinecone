@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Native indexes on `halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` for
+  `USING pinecone`, and `create_index` / `set_engine` pick them for a `halfvec` column. Half the table and half
+  each rescored row's read; the rescore ranks by the stored values. The update script adds the operator classes
+  (`pinecone._install_opclasses()`), with pgvector 0.7.0 or later. A remote-mode access-method index takes a
+  `halfvec` column too.
 - **`pg_stat_progress_create_index` shows a native build's phase.** The `phase` column reads
   `building index: scanning table`, `sampling table` (bounded path), `training k-means`, `assigning and encoding rows`,
   `calibrating defaults` or `writing index pages`, and `tuples_done` / `tuples_total` count the rows assigned, encoded

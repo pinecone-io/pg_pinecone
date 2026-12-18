@@ -87,7 +87,8 @@ const CODE_OP_FACTOR: f64 = 0.25;
 const TOAST_FETCH_PAGES: f64 = 3.0;
 
 /// Postgres's `TOAST_TUPLE_THRESHOLD` is ~2KB; a `vector(d)` datum is
-/// `8 + 4d` bytes. Above this dim the rescore fetch pays the TOAST path.
+/// `8 + 4d` bytes. Above this dim the rescore fetch pays the TOAST path
+/// (twice it for a `halfvec`, `8 + 2d` bytes).
 pub(crate) const TOAST_DIM_THRESHOLD: u32 = 500;
 
 /// Flat-mode multiplier over the seqscan-equivalent work — the flat scan is
@@ -142,6 +143,8 @@ pub(crate) struct LocalCostInputs {
     pub(crate) heap_pages: f64,
     pub(crate) is_flat: bool,
     pub(crate) dim: u32,
+    /// Bytes per heap element: 4 for `vector`, 2 for `halfvec`.
+    pub(crate) element_bytes: u32,
     /// The width of a stored code in bits (`D`).
     pub(crate) code_bits: u32,
     /// The index has a filter column: its list records carry the value and a NULL flag.
@@ -198,7 +201,7 @@ pub(crate) fn local_cost(inputs: &LocalCostInputs, costs: &PlannerCosts) -> (f64
     let probed_list_pages = (probed_tuples / records_per_page(inputs)).ceil();
 
     let pool = rescore_pool(inputs.pool, inputs.rows);
-    let toast_mult = if inputs.dim > TOAST_DIM_THRESHOLD {
+    let toast_mult = if inputs.dim * inputs.element_bytes > 4 * TOAST_DIM_THRESHOLD {
         TOAST_FETCH_PAGES
     } else {
         1.0
@@ -232,6 +235,7 @@ pub(crate) fn local_inputs(
     rescore_pages_fetched: f64,
     pool: u32,
     nprobe: u32,
+    element_bytes: u32,
 ) -> LocalCostInputs {
     let rows = if planner_rows > 0.0 {
         planner_rows
@@ -243,6 +247,7 @@ pub(crate) fn local_inputs(
         heap_pages,
         is_flat: meta.is_flat,
         dim: meta.dim,
+        element_bytes,
         code_bits: meta.code_bits,
         has_filter: meta.has_filter(),
         n_lists: meta.n_lists,
@@ -303,6 +308,7 @@ mod tests {
             heap_pages: 620.0,
             is_flat: false,
             dim: 16,
+            element_bytes: 4,
             code_bits: 512,
             has_filter: false,
             n_lists: 224,
@@ -327,6 +333,7 @@ mod tests {
             heap_pages: 7.0,
             is_flat: true,
             dim: 16,
+            element_bytes: 4,
             code_bits: 512,
             has_filter: false,
             n_lists: 0,
@@ -352,6 +359,7 @@ mod tests {
             heap_pages: 5_000.0,
             is_flat: false,
             dim,
+            element_bytes: 4,
             code_bits: 1024,
             has_filter: false,
             n_lists: 317,
@@ -367,6 +375,15 @@ mod tests {
             "a TOASTed (768d) rescore pool must cost more than an inline (128d) one: \
              wide={wide:.0} narrow={narrow:.0}"
         );
+        let half = |dim| LocalCostInputs {
+            element_bytes: 2,
+            ..mk(dim)
+        };
+        let (_, half_768, _) = local_cost(&half(768), &costs);
+        let (_, half_1024, _) = local_cost(&half(1024), &costs);
+        let (_, wide_1024, _) = local_cost(&mk(1024), &costs);
+        assert!(half_768 < wide, "a halfvec(768) is inline");
+        assert_eq!(half_1024, wide_1024, "a halfvec(1024) is TOASTed");
     }
 
     #[test]
@@ -384,6 +401,7 @@ mod tests {
             heap_pages: 7_600.0,
             is_flat: false,
             dim: 768,
+            element_bytes: 4,
             code_bits: 1024,
             has_filter: false,
             n_lists: 1000,
@@ -450,6 +468,7 @@ mod tests {
             for has_filter in [false, true] {
                 let inputs = LocalCostInputs {
                     dim,
+                    element_bytes: 4,
                     code_bits,
                     has_filter,
                     ..million_by_768(16, 200)

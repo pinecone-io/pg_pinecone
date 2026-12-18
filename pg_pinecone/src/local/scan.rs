@@ -1502,10 +1502,7 @@ unsafe fn fetch_vector_into(
         }
         let orig = datum.cast_mut_ptr::<pg_sys::varlena>();
         let v = pg_sys::pg_detoast_datum(orig);
-        let base = v as *const u8;
-        // Same pgvector `vector` layout as `am::parse_vector`: varlena
-        // header (4B), int16 dim, int16 unused, then dim f32s.
-        let vdim = std::ptr::read_unaligned(base.add(4) as *const i16) as usize;
+        let vdim = crate::am::vector_dim(v);
         if vdim != out.len() {
             // A same-column heap value can't legitimately differ from the
             // index's dimension (typmod-enforced) — corrupt data deserves an
@@ -1517,7 +1514,7 @@ unsafe fn fetch_vector_into(
             .hint("REINDEX the index")
             .raise();
         }
-        std::ptr::copy_nonoverlapping(base.add(8), out.as_mut_ptr() as *mut u8, out.len() * 4);
+        crate::am::read_elements(v, out);
         if !std::ptr::eq(v, orig) {
             pg_sys::pfree(v as *mut std::ffi::c_void);
         }

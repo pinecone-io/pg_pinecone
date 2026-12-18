@@ -495,7 +495,8 @@ pub(crate) unsafe fn ambuild_local(
         filter_heap_attnum,
     };
     let budget = MemoryBudget::new();
-    let estimated_bytes = unsafe { estimated_vector_bytes(heap, dim) };
+    let estimated_bytes =
+        unsafe { estimated_vector_bytes(heap, dim, crate::am::index_element_bytes(index)) };
     if (bounded_forced() || budget.limit.is_some_and(|limit| estimated_bytes > limit))
         && let Some(built) =
             unsafe { ambuild_bounded(heap, index_info, &shape, rebuild, budget.limit) }
@@ -867,8 +868,13 @@ unsafe fn write_clustered(
 
 /// The planner's row estimate times `4 x dim`, capped by the heap and TOAST bytes the vectors live in:
 /// on a table never analyzed (`reltuples = -1`) the planner takes a vector to be 32 bytes wide, so an
-/// inline vector's rows come out many times too many (20k x 384-d: 480k).
-pub(crate) unsafe fn estimated_vector_bytes(heap: pg_sys::Relation, dim: u32) -> u64 {
+/// inline vector's rows come out many times too many (20k x 384-d: 480k). A `halfvec` heap holds 2
+/// bytes an element against the build's 4, so its cap doubles.
+pub(crate) unsafe fn estimated_vector_bytes(
+    heap: pg_sys::Relation,
+    dim: u32,
+    element_bytes: u32,
+) -> u64 {
     let (mut pages, mut tuples, mut allvisfrac) = (0, 0.0, 0.0);
     unsafe {
         pg_sys::estimate_rel_size(
@@ -880,7 +886,7 @@ pub(crate) unsafe fn estimated_vector_bytes(heap: pg_sys::Relation, dim: u32) ->
         )
     };
     let planner = tuples.max(0.0) as u64 * dim as u64 * 4;
-    planner.min(unsafe { heap_and_toast_bytes(heap) })
+    planner.min(unsafe { heap_and_toast_bytes(heap) } * 4 / element_bytes as u64)
 }
 
 unsafe fn heap_and_toast_bytes(heap: pg_sys::Relation) -> u64 {
