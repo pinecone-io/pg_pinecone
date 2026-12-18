@@ -334,7 +334,7 @@ fn headline_error(code: Code, message: String) -> ! {
 fn headline_config(tbl: &PgRelation, column: &str) -> &'static str {
     let relid = tbl.oid();
     // Reading the declaration is a reader's right: SELECT on the table, nothing on the registry.
-    docs_outbox::require_select(relid, tbl.name());
+    docs_outbox::require_select(relid, &tbl.name());
     if let Some(row) = docs_registry::as_owner(|| docs_registry::lookup(relid)) {
         let columns = declared(&row)
             .unwrap_or_else(|message| headline_error(Code::ERRCODE_DATA_CORRUPTED, message));

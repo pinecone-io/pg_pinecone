@@ -71,7 +71,10 @@ fn tables_owner() -> pg_sys::Oid {
             // internal
             error!("pg_pinecone: the document registry pinecone.doc_tables is missing");
         }
-        let owner = (*pg_sys::heap_tuple_get_struct::<pg_sys::FormData_pg_class>(tuple)).relowner;
+        let owner = (*pg_sys::GETSTRUCT!(tuple)
+            .get()
+            .cast::<pg_sys::FormData_pg_class>())
+        .relowner;
         pg_sys::ReleaseSysCache(tuple);
         owner
     }

@@ -450,7 +450,7 @@ pub(crate) fn interruptible_sleep(duration: Duration) {
         let chunk = remaining.min(SLEEP_CHUNK);
         std::thread::sleep(chunk);
         remaining -= chunk;
-        pgrx::check_for_interrupts!();
+        pgrx::check_for_interrupts();
     }
 }
 

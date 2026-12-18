@@ -154,7 +154,7 @@ use pgrx::{
     prelude::*,
 };
 
-use crate::am::{IterativeScan, iterative_scan, max_scan_tuples};
+use crate::am::{IterativeScan, iterative_scan, max_scan_tuples, tid_of};
 
 use super::{
     blockscan::{self, CandBuf, Candidate, Plan, ScanCounters, Scoring, nan_last},
@@ -841,7 +841,7 @@ unsafe fn next_iterative_batch(
             state.cont = None;
             return None;
         }
-        pg_sys::check_for_interrupts!();
+        pgrx::check_for_interrupts();
         let step = cont.nprobe.max(1);
         let (index, heap, snapshot) = (
             (*scan).indexRelation,
@@ -1176,7 +1176,7 @@ pub(crate) unsafe fn cached_directory(index: pg_sys::Relation, meta: &MetaPage) 
         let mut hops = 0u64;
         let mut block = meta.centroid_dir_start;
         while block != INVALID_BLOCK {
-            pg_sys::check_for_interrupts!();
+            pgrx::check_for_interrupts();
             hops += 1;
             if hops > max_hops {
                 crate::backend::corrupt!(
@@ -1408,11 +1408,11 @@ unsafe fn scan_list(
         while block != INVALID_BLOCK {
             // A corrupt/cyclic chain must
             // ERROR, not spin the backend forever inside an uninterruptible
-            // loop — `check_for_interrupts!` keeps a long (bounded, but
+            // loop — `check_for_interrupts()` keeps a long (bounded, but
             // possibly slow against a huge index) walk cancellable, and the
             // hop count itself is the hard backstop for an actually-cyclic
             // chain.
-            pg_sys::check_for_interrupts!();
+            pgrx::check_for_interrupts();
             hops += 1;
             if hops > max_hops {
                 crate::backend::corrupt!(
@@ -1449,16 +1449,6 @@ unsafe fn scan_list(
             block = next_block;
         }
     }
-}
-
-/// A stored `(block, offset)` as the executor's TID.
-fn tid_of((block, offset): (u32, u16)) -> pg_sys::ItemPointerData {
-    let mut tid = pg_sys::ItemPointerData {
-        ip_blkid: pg_sys::BlockIdData { bi_hi: 0, bi_lo: 0 },
-        ip_posid: 0,
-    };
-    pgrx::itemptr::item_pointer_set_all(&mut tid, block, offset);
-    tid
 }
 
 /// Fetches the indexed vector column of the heap tuple at `tid` (its
@@ -1546,7 +1536,7 @@ unsafe fn rescore_and_sort(
         for tid in tids {
             // A batch is up to a pool of heap fetches, and an iterative scan
             // runs several per `amgettuple`: stay cancellable.
-            pg_sys::check_for_interrupts!();
+            pgrx::check_for_interrupts();
             if fetch_vector_into(fetch, slot, snapshot, tid, meta.heap_attnum, &mut scratch) {
                 let dist = exact_distance(meta.metric, query, &scratch);
                 rescored.push((tid, dist));
@@ -1587,7 +1577,7 @@ unsafe fn rescore_candidates(
         let outcome = blockscan::rescore_progressive(cands, plan, prune, &mut |c| {
             // A batch is up to a pool of heap fetches, and an iterative scan runs several per
             // `amgettuple`: stay cancellable.
-            pg_sys::check_for_interrupts!();
+            pgrx::check_for_interrupts();
             fetch_vector_into(
                 fetch,
                 slot,
@@ -2005,7 +1995,7 @@ unsafe fn mode_l_scan(
             let mut hops = 0u64;
             while block != INVALID_BLOCK {
                 // See `scan_list`'s identical guard for the rationale.
-                pg_sys::check_for_interrupts!();
+                pgrx::check_for_interrupts();
                 hops += 1;
                 if hops > max_hops {
                     crate::backend::corrupt!(

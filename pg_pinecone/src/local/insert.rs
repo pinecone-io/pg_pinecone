@@ -336,7 +336,7 @@ unsafe fn append_to_chain(
             // `scan::scan_list`'s identical guard — a corrupt/cyclic chain
             // must ERROR here, not hold this record's exclusive page locks
             // in an uninterruptible spin.
-            pg_sys::check_for_interrupts!();
+            pgrx::check_for_interrupts();
             hops += 1;
             if hops > max_hops {
                 crate::backend::corrupt!(
