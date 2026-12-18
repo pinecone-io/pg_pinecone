@@ -63,7 +63,7 @@ Install it one of six ways:
 - **Homebrew** (Homebrew's `postgresql@18`): `brew install pinecone-io/tap/pgpinecone` builds it from
   source and installs `pgvector` too (add `shared_preload_libraries = 'pg_pinecone'` to
   `postgresql.conf` for the `remote` engine).
-- **Pigsty** (EL 9/10, Debian 12/13, Ubuntu 22.04/24.04/26.04): with the
+- **Pigsty** (PostgreSQL 17–19; EL 9/10, Debian 12/13, Ubuntu 22.04/24.04/26.04): with the
   [Pigsty](https://pigsty.io) repo, `pig install pg_pinecone` installs its RPM or DEB package and
   `pgvector`. Pigsty maintains the package.
 
