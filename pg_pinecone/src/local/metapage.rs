@@ -1136,7 +1136,7 @@ unsafe fn refuse_format(index: pg_sys::Relation, stored: Stored) -> ! {
         PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
         newer_format_message(&name, stored),
         None,
-        None,
+        Some(&crate::backend::reindex_hint(index)),
     )
 }
 

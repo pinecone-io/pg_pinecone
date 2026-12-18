@@ -30328,6 +30328,8 @@ mod tests {
         let named = format!("pg_pinecone index '{index}' has format version 5");
         let refused = |error: FtsError| {
             fts_assert_error(&error, "55000", &[&named, "reads up to 4", "REINDEX it"]);
+            fts_assert_hint(&error, "REINDEX INDEX ");
+            fts_assert_hint(&error, &index);
         };
         Spi::run("SET enable_seqscan = off").expect("force the index");
         refused(fts_sql_error(&format!(
@@ -30366,6 +30368,8 @@ mod tests {
         let named = format!("pg_pinecone index '{index}' has format version 5");
         let refused = |error: FtsError| {
             fts_assert_error(&error, "55000", &[&named, "reads up to 4", "REINDEX it"]);
+            fts_assert_hint(&error, "REINDEX INDEX ");
+            fts_assert_hint(&error, &index);
         };
         Spi::run("SET enable_seqscan = off").expect("force the index");
         refused(fts_sql_error(&format!(
