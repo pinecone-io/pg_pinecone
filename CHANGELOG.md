@@ -9,6 +9,11 @@
 - **Docs: a 1 % key at 10M rows can read below 0.95 recall.** It runs mode H, whose filtered ramp probes 0.285 of the
   lists at 3,163 lists; on wiki_dpr 10M a 1.04 % key read recall@10 0.943, and `SET pinecone.scan_fraction = 0.35` reads
   0.968. `reference.md` says so under `pinecone.scan_fraction`. No code change.
+- **Built with pgrx 0.19.5** (was 0.19.2). Building from source (PGXN, Docker, CONTRIBUTING) needs `cargo-pgrx`
+  0.19.5 and ICU's headers. No catalog change. pgrx 0.19.4's CVE-2026-6460 check compiles in only against
+  17.12+/18.7+ headers: the Docker images and source builds on a patched minor have it; the Linux release tarballs,
+  built against each major's .0 headers so they load on every minor, do not. pg_pinecone was not exposed either
+  way: it passes no composite arguments and reads rows through SPI.
 
 ## 0.15.0 — 2026-12-14
 

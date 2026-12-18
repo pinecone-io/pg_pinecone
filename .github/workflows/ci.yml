@@ -77,7 +77,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }}
+          sudo apt-get install -y postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} libicu-dev
           PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
           echo "PG_CONFIG=$PG_CONFIG" >> "$GITHUB_ENV"
           # cargo pgrx test installs the extension into the system Postgres dirs
@@ -92,11 +92,11 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-pgrx
-          key: cargo-pgrx-0.19.2-${{ runner.os }}-${{ runner.arch }}
+          key: cargo-pgrx-0.19.5-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install cargo-pgrx
         if: steps.cargo-pgrx-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-pgrx --version 0.19.2 --locked --force
+        run: cargo install cargo-pgrx --version 0.19.5 --locked --force
 
       - name: cargo pgrx init
         run: cargo pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
@@ -165,7 +165,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }}
+          sudo apt-get install -y postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} libicu-dev
           PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
           echo "PG_CONFIG=$PG_CONFIG" >> "$GITHUB_ENV"
           # the drill installs both versions' files without sudo
@@ -181,11 +181,11 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-pgrx
-          key: cargo-pgrx-0.19.2-${{ runner.os }}-${{ runner.arch }}
+          key: cargo-pgrx-0.19.5-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install cargo-pgrx
         if: env.UPGRADE_BASES != '' && steps.cargo-pgrx-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-pgrx --version 0.19.2 --locked --force
+        run: cargo install cargo-pgrx --version 0.19.5 --locked --force
 
       - name: cargo pgrx init
         if: env.UPGRADE_BASES != ''

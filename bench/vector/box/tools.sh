@@ -6,7 +6,7 @@ STATE=${STATE:-/data/state}
 APT="sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 -y"
 sudo chmod -x /etc/update-motd.d/* 2> /dev/null || true
 $APT update > /dev/null
-$APT install linux-tools-common "linux-tools-$(uname -r)" binutils elfutils numactl clang libclang-dev pkg-config libssl-dev build-essential git curl jq \
+$APT install linux-tools-common "linux-tools-$(uname -r)" binutils elfutils numactl clang libclang-dev libicu-dev pkg-config libssl-dev build-essential git curl jq \
     libreadline-dev zlib1g-dev flex bison strace rsync bc python3-venv 2>&1 | tail -3
 PERF=$(command -v perf || true)
 [ -n "$PERF" ] || PERF=$(ls /usr/lib/linux-tools/*/perf | tail -1)
