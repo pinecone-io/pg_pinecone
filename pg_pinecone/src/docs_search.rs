@@ -870,7 +870,7 @@ pub(crate) fn search_docs(
     };
     // The caller's right comes first: it decides whether the registry is read for them at all,
     // so an untracked table and a tracked one look the same to a role without SELECT.
-    docs_outbox::require_select(relid, tbl.name());
+    docs_outbox::require_select(relid, &tbl.name());
     let row = docs_registry::as_owner(|| docs_registry::lookup(relid));
     if engine == Engine::Local {
         return search_local(&tbl, row.as_ref(), &args, k, partition.as_ref());

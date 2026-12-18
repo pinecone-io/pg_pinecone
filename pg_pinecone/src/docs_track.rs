@@ -803,7 +803,7 @@ pub(crate) fn untrack_docs(tbl: PgRelation, drop_index: bool, force: bool) {
     }
     docs_registry::as_owner(|| {
         docs_registry::delete(relid);
-        docs_sync::drop_triggers(tbl.namespace(), tbl.name());
+        docs_sync::drop_triggers(&tbl.namespace(), &tbl.name());
         docs_outbox::clear_relid(relid);
     });
     partition_registry::forget_partitions(relid, Lane::Docs);

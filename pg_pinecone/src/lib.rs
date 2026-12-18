@@ -988,7 +988,7 @@ mod pinecone {
         docs_outbox::flush(
             tbl.oid(),
             &catalog::display_name(&tbl),
-            tbl.name(),
+            &tbl.name(),
             timeout_ms,
         )
     }
@@ -1031,7 +1031,7 @@ mod pinecone {
             name!(failed_at, TimestampWithTimeZone),
         ),
     > {
-        let rows = docs_outbox::failed_docs(tbl.oid(), &catalog::display_name(&tbl), tbl.name());
+        let rows = docs_outbox::failed_docs(tbl.oid(), &catalog::display_name(&tbl), &tbl.name());
         TableIterator::new(rows.into_iter().map(|d| (d.id, d.error, d.failed_at)))
     }
 
@@ -1786,7 +1786,7 @@ mod tests {
     /// Regression test: `backend::interruptible_sleep` (the sleep fn
     /// `pinecone.promote`'s client uses for retry backoff / `wait_index_ready`
     /// polling) must still sleep for ~the full requested duration despite
-    /// slicing it into ≤100ms chunks and calling `check_for_interrupts!`
+    /// slicing it into ≤100ms chunks and calling `check_for_interrupts()`
     /// between them — run inside a real backend (unlike a plain `#[test]`,
     /// which has no valid Postgres interrupt state for that macro to read).
     #[pg_test]
@@ -3319,30 +3319,31 @@ mod tests {
         assert_eq!(still_there, 20, "table must survive the injection attempt");
     }
 
-    // PG19 removed `standard_conforming_strings = off`.
-    #[cfg(not(feature = "pg19"))]
     #[pg_test]
-    fn topk_filter_backslash_value_is_safe_when_scs_is_off() {
+    fn topk_filter_backslash_value_is_safe() {
         create_extension_vector();
-        setup_filter_fixture("topk_bs_scs_off");
+        setup_filter_fixture("topk_backslash");
 
         // An adversarial row whose category ends in a backslash, inserted via
         // a bound parameter so the value itself never passes through SQL
         // literal parsing — only pinecone.topk's `filter` argument (and its
         // quote_string) are under test here.
         Spi::run_with_args(
-            "INSERT INTO topk_bs_scs_off (id, embedding, category, score, active) \
+            "INSERT INTO topk_backslash (id, embedding, category, score, active) \
              VALUES (999, ARRAY[0.0::real, 0.0::real, 0.0::real]::vector, $1, 999, true)",
             &["adversarial\\".to_string().into()],
         )
         .expect("insert adversarial row");
 
+        // Exercise the legacy setting where supported. PG19 always uses standard strings.
+        #[cfg(not(feature = "pg19"))]
         Spi::run("SET standard_conforming_strings = off")
             .expect("SET standard_conforming_strings = off");
 
         let filter = r#"{"category": {"$eq": "adversarial\\"}}"#;
-        let got = topk_call("topk_bs_scs_off", vec![0.3, -0.2, 4.0], 25, Some(filter));
+        let got = topk_call("topk_backslash", vec![0.3, -0.2, 4.0], 25, Some(filter));
 
+        #[cfg(not(feature = "pg19"))]
         Spi::run("RESET standard_conforming_strings").expect("RESET standard_conforming_strings");
 
         assert_eq!(
@@ -3351,8 +3352,8 @@ mod tests {
             "expected only the adversarial row to match, got {got:?}"
         );
 
-        let still_there = Spi::get_one::<i64>("SELECT count(*) FROM topk_bs_scs_off")
-            .expect("count topk_bs_scs_off")
+        let still_there = Spi::get_one::<i64>("SELECT count(*) FROM topk_backslash")
+            .expect("count topk_backslash")
             .expect("count is NOT NULL");
         assert_eq!(
             still_there, 21,
@@ -27600,11 +27601,7 @@ mod tests {
             .split_once(':')
             .map(|(b, o)| (b.parse::<u32>().unwrap(), o.parse::<u16>().unwrap()))
             .expect("block:offset");
-        let mut tid = pg_sys::ItemPointerData {
-            ip_blkid: pg_sys::BlockIdData { bi_hi: 0, bi_lo: 0 },
-            ip_posid: 0,
-        };
-        pgrx::itemptr::item_pointer_set_all(&mut tid, block, offset);
+        let tid = crate::am::tid_of((block, offset));
         let index_oid =
             Spi::get_one::<pg_sys::Oid>(&format!("SELECT '{table}_idx'::regclass::oid"))
                 .expect("index oid query")

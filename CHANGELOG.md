@@ -9,8 +9,8 @@
 - **Docs: a 1 % key at 10M rows can read below 0.95 recall.** It runs mode H, whose filtered ramp probes 0.285 of the
   lists at 3,163 lists; on wiki_dpr 10M a 1.04 % key read recall@10 0.943, and `SET pinecone.scan_fraction = 0.35` reads
   0.968. `reference.md` says so under `pinecone.scan_fraction`. No code change.
-- **Built with pgrx 0.19.5** (was 0.19.2), which includes the CVE-2026-6460 fix from 0.19.4. Building from
-  source (PGXN, Docker, CONTRIBUTING) needs `cargo-pgrx` 0.19.5. No catalog change.
+- **Built with pgrx 0.20.1** (was 0.19.2), which includes the CVE-2026-6460 fix from 0.19.4. Building from
+  source (PGXN, Docker, CONTRIBUTING) needs `cargo-pgrx` 0.20.1. No catalog change.
 - **Tests and PGXN metadata target pgvector 1.0.0.** The Docker images already ship it (their
   `pgvector/pgvector` base); `install-pgvector.sh` and `META.json`'s recommended version move from 0.8.6. No code change.
 - **PostgreSQL 19 support.** Release tarballs and the Docker images (`pg19` tag) cover Postgres 19, and CI tests it.

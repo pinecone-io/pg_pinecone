@@ -126,7 +126,7 @@ pub(crate) unsafe fn ambulkdelete_local(
             while block != INVALID_BLOCK {
                 // Same rationale as
                 // `scan::scan_list`'s identical guard.
-                pg_sys::check_for_interrupts!();
+                pgrx::check_for_interrupts();
                 // Between pages, with no buffer held: honour vacuum_cost_delay like core's index AMs.
                 vacuum_delay();
                 hops += 1;
@@ -182,7 +182,7 @@ pub(crate) unsafe fn read_list_heads(
             // Same rationale as
             // `scan::scan_list`'s identical guard — this walks the SAME
             // centroid-directory page chain `scan::cached_directory` does.
-            pg_sys::check_for_interrupts!();
+            pgrx::check_for_interrupts();
             hops += 1;
             if hops > max_hops {
                 crate::backend::corrupt!(
@@ -295,13 +295,7 @@ unsafe fn sweep_page(
         let mut keep: Vec<usize> = Vec::with_capacity(n_in_page);
         let mut dropped = 0usize;
         for i in 0..n_in_page {
-            let (tid_block, tid_offset) = list_page.tid(i);
-            let mut tid = pg_sys::ItemPointerData {
-                ip_blkid: pg_sys::BlockIdData { bi_hi: 0, bi_lo: 0 },
-                ip_posid: 0,
-            };
-            pgrx::itemptr::item_pointer_set_all(&mut tid, tid_block, tid_offset);
-
+            let tid = crate::am::tid_of(list_page.tid(i));
             if is_dead(tid) {
                 dropped += 1;
             } else {
@@ -388,8 +382,8 @@ pub(crate) unsafe fn debug_list_pages(
                 // diagnostic whose whole purpose is inspecting corruption —
                 // bounded by the relation's own block count, not the much
                 // looser `u64::from(INVALID_BLOCK)` this used to use, and
-                // cancellable via `check_for_interrupts!` besides.
-                pg_sys::check_for_interrupts!();
+                // cancellable via `check_for_interrupts()` besides.
+                pgrx::check_for_interrupts();
                 hops += 1;
                 if hops > max_hops {
                     crate::backend::corrupt!(

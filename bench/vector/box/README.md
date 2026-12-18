@@ -76,7 +76,7 @@ git archive --format=tar --prefix=pg_pinecone-src/ "$SRC_SHA" Cargo.toml Cargo.l
 On the box (`B=~/pg_pinecone/bench`, `S=$B/vector/box/step.sh`, `P=$B/vector/box/phase.sh`): `$B/vector/box/install-pg_pinecone.sh`, `$B/vector/box/setup-box.sh`, then
 
 ```
-$S hvinstall $P hv_install         # rustup, cargo-pgrx 0.19.5 (the workspace pin) under its own --root, pg_pinecone from ~/pg_pinecone-src into the PGDG Postgres 17
+$S hvinstall $P hv_install         # rustup, cargo-pgrx 0.20.1 (the workspace pin) under its own --root, pg_pinecone from ~/pg_pinecone-src into the PGDG Postgres 17
 $S data $P data                    # wiki_dpr, as above
 $S hvprep $P hv_prep               # k-means, FP32 and FP16-rounded ground truth (same dataset key as local_1m)
 $S hvsmoke $P hv_smoke             # smoke-halfvec-native.yaml: every arm kind of hv_1m at 50k rows on the main build
