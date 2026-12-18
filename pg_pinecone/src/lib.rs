@@ -20707,7 +20707,9 @@ mod tests {
                 .expect("create index");
                 crate::local::build::FORCE_FORMAT_3.store(false, Ordering::Relaxed);
             }
-            // The first touch of a page since the last checkpoint may log its image; touch them all first.
+            // The first touch of a page since the last checkpoint may log its image: checkpoint now, so
+            // none is due mid-measurement, then touch them all first.
+            Spi::run("CHECKPOINT").expect("checkpoint");
             wal(&format!(
                 "INSERT INTO {table} SELECT id + 100000, embedding FROM {table} WHERE id <= 500"
             ));
