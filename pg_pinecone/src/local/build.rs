@@ -918,6 +918,21 @@ fn scaled_rows(rows_seen: usize, blocks_read: usize, nblocks: u32) -> usize {
 pub(crate) static FORCE_BOUNDED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(feature = "pg_test")]
+pub(crate) static FORCE_BATCH_ROWS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn batch_rows(budget: Option<u64>, dim: usize) -> usize {
+    #[cfg(feature = "pg_test")]
+    {
+        let forced = FORCE_BATCH_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        if forced > 0 {
+            return forced;
+        }
+    }
+    stream_batch_rows(budget, dim)
+}
+
 fn bounded_forced() -> bool {
     #[cfg(feature = "pg_test")]
     {
@@ -1258,7 +1273,7 @@ unsafe fn ambuild_bounded(
         pass: calibrate::ExactPass::new(metric, queries, parallelism),
         query_at,
         expected_rows: rows,
-        batch_rows: stream_batch_rows(budget, dim),
+        batch_rows: batch_rows(budget, dim),
     };
     let collected = {
         let mut state = CollectState {

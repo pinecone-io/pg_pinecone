@@ -20877,6 +20877,63 @@ mod tests {
         );
     }
 
+    /// The bounded scan's batch size only decides when it encodes: 4,096-row batches write the pages
+    /// 65,536-row batches do.
+    #[pg_test]
+    fn am_local_bounded_build_pages_do_not_depend_on_the_batch() {
+        use std::sync::atomic::Ordering;
+        install_am_opclasses();
+        let table = "am_local_bounded_batch";
+        let dim = 16;
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}))"
+        ))
+        .expect("create table");
+        let vectors = deterministic_clustered_vectors(11, 20_000, dim, 20);
+        bulk_insert_vectors(table, &vectors);
+        Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+
+        let build = |batch: usize| -> (i64, Vec<Vec<i64>>) {
+            crate::local::build::FORCE_BOUNDED.store(true, Ordering::Relaxed);
+            crate::local::build::FORCE_BATCH_ROWS.store(batch, Ordering::Relaxed);
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops) \
+                 WITH (mode = 'local', seed = 7, small_n_threshold = 1000)"
+            ))
+            .expect("create index");
+            crate::local::build::FORCE_BATCH_ROWS.store(0, Ordering::Relaxed);
+            crate::local::build::FORCE_BOUNDED.store(false, Ordering::Relaxed);
+            let size = Spi::get_one::<i64>(&format!("SELECT pg_relation_size('{table}_idx')"))
+                .expect("size")
+                .expect("a size");
+            Spi::run("SET LOCAL enable_seqscan = off").expect("set enable_seqscan");
+            let hits = (0..20)
+                .map(|q| {
+                    Spi::connect(|client| {
+                        client
+                            .select(
+                                &format!(
+                                    "SELECT id FROM {table} ORDER BY embedding <-> '{}' LIMIT 10",
+                                    vector_literal(&vectors[q * 997])
+                                ),
+                                None,
+                                &[],
+                            )
+                            .expect("scan")
+                            .map(|row| row.get::<i64>(1).expect("id").expect("an id"))
+                            .collect()
+                    })
+                })
+                .collect();
+            Spi::run("RESET enable_seqscan").expect("reset enable_seqscan");
+            Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop index");
+            (size, hits)
+        };
+
+        let (size, hits) = build(0);
+        assert_eq!(build(4_096), (size, hits));
+    }
+
     /// On a table never analyzed the planner takes a vector to be 32 bytes wide: 20k inline 384-d rows read
     /// as 480k. The build caps that by the heap and TOAST bytes, and a bounded build sizes its lists from
     /// the rows its sample counts.
