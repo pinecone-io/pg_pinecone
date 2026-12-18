@@ -380,6 +380,12 @@ unsafe fn append_to_chain(
             if list_page.n < capacity && geo.fixed && list_page.n > 0 {
                 let state = pg_sys::GenericXLogStart(index);
                 let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
+                // The delta covers only [0, pd_lower): a slot past it would be lost on replay.
+                debug_assert!(
+                    (*page.cast::<pg_sys::PageHeaderData>()).pd_lower as usize
+                        >= pg_sys::PageGetContents(page).offset_from(page.cast()) as usize
+                            + geo.layout(capacity).end
+                );
                 let contents = std::slice::from_raw_parts_mut(
                     pg_sys::PageGetContents(page).cast::<u8>(),
                     metapage::usable_page_bytes(),
