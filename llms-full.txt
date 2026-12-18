@@ -1236,8 +1236,8 @@ key the index pushes (1 % or 10 % of the rows) plus an uncorrelated residual it 
   cells (16 to 19 ms at one client, 89 to 102 ms at eight); in the fourth it chose hnsw, which
   returned 0 rows at the default `hnsw.max_scan_tuples`. Forced, hnsw reached 10 rows in two cells
   only at `hnsw.max_scan_tuples` 100,000 (49 and 112 ms); the other two gave 3.3 and 8.3 rows (160
-  to 180 ms). pgvector 1.0.0 turns on hnsw iterative scans by default and changes ivfflat's default
-  probes, so its hnsw numbers are not comparable to these.
+  to 180 ms). pgvector 1.0.0 turns on hnsw iterative scans by default, so its default-config result
+  (the 0 rows) may differ.
 - In the three cells that reach recall >= 0.95, pg_pinecone needs 0.95 to 1.8x the sequential scan's
   time at one client and runs 2 to 5x faster at eight (22 to 43 ms against 85 to 103 ms). The scan
   is cheap here: the vectors sit in TOAST (a 100 MB main heap) and the cache is warm.
