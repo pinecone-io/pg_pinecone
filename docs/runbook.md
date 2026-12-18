@@ -754,6 +754,11 @@ A REINDEX is blocking and rebuilds from the table: about 4 minutes per million 7
 
 Do not update before the restart. With `pg_pinecone` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_pinecone.so"`) and the update rolls back; restart and run it again. Check `status()`, `backup_readiness(tbl)` and one query per lane afterwards. CI runs install, restart, update against the last release on every PR (`upgrade-test`: all lanes against a fake Pinecone, in the window between restart and update too, catalog identical to a fresh install).
 
+**With streaming replicas, upgrade the replicas' library before any `CREATE INDEX` or `REINDEX` on the primary.** A
+standby replays the primary's index pages but reads them with its own library: one older than the format a new build
+writes (format 4 from the release after 0.15.0) refuses that index (`... has format version 4 (this build reads up to 3):
+REINDEX it`, SQLSTATE 55000) and cannot `REINDEX` it, being read-only. Indexes the old library built stay readable by both.
+
 ## Upgrading from pinegres (0.9.0 or earlier)
 
 There is no upgrade path: 0.10.0 renamed the extension (`pinegres` became `pg_pinecone`; schema, settings and access method `pinecone`) and Postgres cannot rename an installed extension. Reinstall: `DROP EXTENSION pinegres CASCADE` (your tables, rows and vector columns stay; the registry, queues, sync triggers and `USING pinegres` indexes go, and nothing is sent to Pinecone), install `pg_pinecone`, replace `pinegres` by `pg_pinecone` in `shared_preload_libraries`, restart, `CREATE EXTENSION pg_pinecone`, then set up each table again as for a new install (`pinecone.promote`, `pinecone.create_index`, `pinecone.track_docs`). A promoted or full-text table reloads into Pinecone from the table. From 0.10.0 on, upgrades are [in place](#upgrading-from-0100-and-later).
