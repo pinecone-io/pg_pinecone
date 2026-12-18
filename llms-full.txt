@@ -296,7 +296,7 @@ has to follow the restart immediately. Within a cycle:
 
 ### What `upgrade-test` checks
 
-For Postgres 17 and 18, from the latest release below this version, on a scratch cluster against a fake
+For Postgres 17 and 18 (19 joins once a released build for 19 exists to upgrade from), from the latest release below this version, on a scratch cluster against a fake
 Pinecone:
 
 - installs the released tarball (checked against its `.sha256`; a missing one fails the drill unless
