@@ -210,30 +210,63 @@ jobs:
           sudo apt-get install -y postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }}
           echo "PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config" >> "$GITHUB_ENV"
 
+      # Linux builds compile against the major's .0 headers: newer minors' static inline functions
+      # call symbols an older server lacks (17.12 and 18.7: heap_datum_check), and the library
+      # would then fail to load on it. The smoke step still runs on PGDG's current minor.
+      - name: Cache PostgreSQL ${{ matrix.pg }}.0 headers (Linux)
+        if: matrix.os == 'linux'
+        id: pg-headers
+        uses: actions/cache@v6
+        with:
+          path: ~/pg${{ matrix.pg }}.0
+          key: pg${{ matrix.pg }}.0-${{ matrix.arch }}-icu
+
+      - name: Build PostgreSQL ${{ matrix.pg }}.0 (Linux)
+        if: matrix.os == 'linux' && steps.pg-headers.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y libicu-dev bison flex libreadline-dev zlib1g-dev
+          curl -sSfL "https://ftp.postgresql.org/pub/source/v${{ matrix.pg }}.0/postgresql-${{ matrix.pg }}.0.tar.bz2" | tar xj -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/postgresql-${{ matrix.pg }}.0"
+          ./configure --prefix="$HOME/pg${{ matrix.pg }}.0" --with-icu
+          make -j"$(nproc)" -s
+          make -s install
+
+      - name: Build against the .0 headers (Linux)
+        if: matrix.os == 'linux'
+        run: echo "BUILD_PG_CONFIG=$HOME/pg${{ matrix.pg }}.0/bin/pg_config" >> "$GITHUB_ENV"
+
       - name: Install PostgreSQL ${{ matrix.pg }} (macOS)
         if: matrix.os == 'darwin'
         run: |
           brew install postgresql@${{ matrix.pg }}
           echo "PG_CONFIG=$(brew --prefix postgresql@${{ matrix.pg }})/bin/pg_config" >> "$GITHUB_ENV"
+          echo "BUILD_PG_CONFIG=$(brew --prefix postgresql@${{ matrix.pg }})/bin/pg_config" >> "$GITHUB_ENV"
 
       - name: Install cargo-pgrx
         run: cargo install cargo-pgrx --version "$PGRX_VERSION" --locked
 
       - name: cargo pgrx init
-        run: cargo pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
+        run: cargo pgrx init --pg${{ matrix.pg }} "$BUILD_PG_CONFIG"
 
       - name: Package extension
         working-directory: pg_pinecone
         env:
           # Per-arch target features — see the matrix's rustflags comments.
           RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo pgrx package --pg-config "$PG_CONFIG"
+        run: cargo pgrx package --pg-config "$BUILD_PG_CONFIG"
 
       - name: Build tarball
         run: |
           version="${RELEASE_TAG#v}"
           pkg=$(find target -type d -name 'pg_pinecone-pg${{ matrix.pg }}' | head -1)
           if [ -z "$pkg" ]; then echo "package dir not found" >&2; exit 1; fi
+          # Lay the files out at the paths PGDG's pg_config reports, as before the .0 build.
+          stage=$(mktemp -d)
+          lib="$stage$("$PG_CONFIG" --pkglibdir)" ext="$stage$("$PG_CONFIG" --sharedir)/extension"
+          mkdir -p "$lib" "$ext"
+          find "$pkg" -type f \( -name 'pg_pinecone.so' -o -name 'pg_pinecone.dylib' \) -exec cp {} "$lib/" \;
+          find "$pkg" -type f \( -name 'pg_pinecone.control' -o -name 'pg_pinecone--*.sql' \) -exec cp {} "$ext/" \;
+          pkg="$stage"
           asset="pg_pinecone-${version}-pg${{ matrix.pg }}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz"
           tar -C "$pkg" -czf "$asset" .
           shasum -a 256 "$asset" > "$asset.sha256"
