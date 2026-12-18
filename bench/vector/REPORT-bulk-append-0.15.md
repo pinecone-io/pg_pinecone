@@ -27,10 +27,12 @@ Recall@10 against exact truth over the rows live after the append. Box facts: `b
 5. **Native writes the least WAL per appended row; most of it is the index's.** WAL per row: native 10.5 KB, FP16 hnsw 10.8 to
    12.2 KB, FP32 hnsw 14.0 to 14.9 KB. The heap's share is about 3.4 KB (native's load-then-build cell: 3.7 KB, less the 0.27 GB
    index its build writes). So native's index writes about 7.0 KB of WAL per row while it grows by 130 bytes a row, the same per row at +10 % and
-   +100 %; hnsw grows 2 to 4 KB a row.
+   +100 %; hnsw grows 2 to 4 KB a row. That is a full-page image per insert: in 0.15 the in-place append logs its page whole,
+   since the columnar arrays shift (`local/insert.rs`). [#87](https://github.com/pinecone-io/pg_pinecone/pull/87) logs a delta instead.
 6. **Searches barely slow the appends; the appends barely slow hnsw's searches.** Native's append rate drops 1 to 3 % beside
    4 search clients, hnsw's 0 to 17 %. Search throughput: native 2,847 QPS alone, 2,833 during the +10 % appends and 2,559
-   during the +1M COPY (p99 3.02 ms against 1.86 alone); hnsw 3,439 (FP32) and 3,182 (FP16) alone, within 3.1 % during every append.
+   during the +1M COPY (p99 3.02 ms against 1.86 alone); hnsw 3,439 (FP32) and 3,182 (FP16) alone, within 3.1 % during every append. Not iso-recall: the clients run at the
+   lowest sweep value, native 0.928 against hnsw 0.861 (FP32) and 0.870 (FP16).
 7. **COPY beats INSERT only for native.** Native 5,512 against 4,019 rows/s; hnsw within 10 %, where the graph insert dominates.
 
 ## Base (1M rows)
@@ -74,8 +76,9 @@ and 3,410 (2.07, 2.01 ms); FP16 hnsw 3,233 and 3,282 (2.12, 2.17 ms). During the
 
 ## Not verified
 
-- Why native's index writes about 7.0 KB of WAL per row for 130 bytes of growth. Each insert is a GenericXLog record in delta
-  mode (`local/insert.rs`); the size suggests the delta covers most of a page. Not measured per record.
+- WAL per record: native's 7.0 KB a row matches a full-page image less the page's free hole, not measured per record.
+- Checkpoints during the +1M cells: `max_wal_size` is 16 GB and they write 10.5 to 14.9 GB of WAL, so a checkpoint lands
+  mid-cell and adds full-page images; probably why FP32 hnsw's WAL per row rises from 14.0 KB at +100k to 14.9 KB at +1M.
 - One session, one box, 1M base rows, PostgreSQL 17. 10M, other batch sizes, and appends beside updates or deletes.
 - Autovacuum off; each cell ends with `ANALYZE`. A live table would vacuum during the append.
 - Native's held-out recall is below its 0.95 target at the default; the cells compare against that base, at the same settings.
