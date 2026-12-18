@@ -17,6 +17,8 @@
 #             install-pg_pinecone.sh first; no ab_build)
 #         ab_build ab_prep ab_1m ab_5m ab_10m ab_10m_bounded ab_vector_dims   (native build-memory A/B: ~/pg_pinecone-src-A and -B
 #             as box/README.md "Native build-memory A/B" says; A, B, A on one loaded table per size, no Pinecone)
+#         append_prep append_smoke append_1m   (internal issue 155: bulk_append.py, configs/bulk_append_1m.yaml after
+#             data_wikidpr10m, on the installed release; no Pinecone)
 #         settings   (settings-<label>.json of the run; BOX_LABEL required)
 # local_1m, c1, c2 and ext run the configs/*-0.10.yaml variants; remote_filtered keeps its index (remote_filtered_keep.yaml).
 # No key sits in any environment: remote legs read it from the file $EE_ENV. Finished phases leave $STATE/done-<phase>.
@@ -229,6 +231,15 @@ SELECT sum(vector_dims(embedding)) FROM items;"
             done | tee "$STATE/ab-vector-dims.txt"
             "$PGB/pg_ctl" -D "$D" -m fast stop
             ;;
+        append_prep) env -u PINECONE_API_KEY "$PY" bulk_append.py --config configs/bulk_append_1m.yaml --prep-only -v ;;
+        append_smoke)
+            # A 20k-row synthetic artifact for the rehearsal; no download.
+            "$PY" -c "import numpy as np, json; r=np.random.default_rng(0); c=r.normal(size=(40,64)).astype(np.float32)*3
+v=(c[r.integers(40,size=40000)]+r.normal(size=(40000,64))).astype(np.float32); q=(c[r.integers(40,size=50)]+r.normal(size=(50,64))).astype(np.float32)
+np.savez('$PG_PINECONE_BENCH_DATA/vector/datasets_cache/smoke_bulk_append.npz', vectors=v, queries=q, warmup_pool=q[:10], query_bank=q, meta_json=np.array(json.dumps({'base_content_sha': 'smoke'})))"
+            env -u PINECONE_API_KEY "$PY" bulk_append.py --config configs/smoke-bulk-append.yaml --data-dir "$CL/pgdata-appendsmoke" -v
+            ;;
+        append_1m) env -u PINECONE_API_KEY "$PY" bulk_append.py --config configs/bulk_append_1m.yaml --data-dir "$CL/pgdata-append1m" -v ;;
         settings) "$PY" "$V/box/settings.py" "${BOX_LABEL:?set BOX_LABEL}" ;;
         *) echo "unknown phase $1" >&2; return 2 ;;
     esac
