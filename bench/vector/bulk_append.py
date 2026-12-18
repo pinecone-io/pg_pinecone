@@ -41,7 +41,7 @@ from harness import util
 from harness import workloads as wl_mod
 from harness.datasets import CACHE_DIR
 from harness.pgctl import PgInstance
-from harness.runner import BENCH_DIR, RESULTS_DIR
+from harness.runner import BENCH_DIR, RESULTS_DIR, _machine_info
 from harness.systems import default_systems, distance_operator
 
 log = logging.getLogger("bulk_append")
@@ -282,14 +282,15 @@ def run(cfg: dict, data_dir: str | None, prep_only: bool, out: Path) -> dict | N
         return None
 
     results = dict(name=cfg["name"], started=dt.datetime.now(dt.timezone.utc).isoformat(), config=cfg,
-                   git_sha=util.git_sha(str(BENCH_DIR)), git_dirty=util.git_dirty(str(BENCH_DIR)), systems={})
+                   git_sha=util.git_sha(str(BENCH_DIR)), git_dirty=util.git_dirty(str(BENCH_DIR)), machine=_machine_info(),
+                   systems={})
     partial = out.with_suffix(".partial.json")
     with PgInstance(data_dir=Path(data_dir) if data_dir else None, conf_overrides=cfg["postgres"],
                     external=cfg.get("external_pg")) as pg:
         with pg.connect() as conn:
             conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
             results["server_version"] = conn.execute("SHOW server_version").fetchone()[0]
-            results["settings"] = {s: conn.execute(f"SHOW {s}").fetchone()[0] for s in SETTINGS}
+            results["pg_settings"] = {s: conn.execute(f"SHOW {s}").fetchone()[0] for s in SETTINGS}
         for system in default_systems(cfg["systems"]):
             system.dimension = vectors.shape[1]
             log.info("== %s", system.name)
