@@ -36,16 +36,16 @@ Full-text / hybrid search over text columns is a separate lane: `pinecone.track_
 
 ## Install
 
-Requirements: PostgreSQL 17 or 18, superuser, pgvector installed on the server.
+Requirements: PostgreSQL 17, 18 or 19, superuser, pgvector installed on the server.
 
-- Docker (pgvector image plus pg_pinecone; `pg17`, `pg18`, `latest` = pg18):
+- Docker (pgvector image plus pg_pinecone; `pg17`, `pg18`, `pg19`, `latest` = pg18):
   `docker run -d -e POSTGRES_PASSWORD=secret pineconeteam/pg_pinecone:pg17 -c shared_preload_libraries=pg_pinecone`
   (the `-c` flag goes after the image name; it is only needed for `remote` and `track_docs`).
 - Prebuilt release: from https://github.com/pinecone-io/pg_pinecone/releases, unpack
-  `pg_pinecone-<version>-pg<17|18>-<platform>.tar.gz`, copy the archive's `lib/pg_pinecone.so` into `$(pg_config --pkglibdir)/`
+  `pg_pinecone-<version>-pg<17|18|19>-<platform>.tar.gz`, copy the archive's `lib/pg_pinecone.so` into `$(pg_config --pkglibdir)/`
   and every `extension/pg_pinecone*` file (both nested under its install prefix) into `$(pg_config --sharedir)/extension/`.
   Linux x86_64 builds need an x86-64-v3 CPU.
-- PGXN: `pgxn install pg_pinecone` with Rust and `cargo install cargo-pgrx --version 0.19.2 --locked` on the box.
+- PGXN: `pgxn install pg_pinecone` with Rust and `cargo install cargo-pgrx --version 0.20.1 --locked` on the box.
 - Postgres.app (macOS, PG 18): the `.pkg` from the releases page, then stop/start the server.
 - Railway and Render templates come with the extensions already created.
 

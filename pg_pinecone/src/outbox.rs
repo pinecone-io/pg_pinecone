@@ -1468,7 +1468,7 @@ fn run_chunks(
     loop {
         match dispatch_backfill(relid, job_id, payload.take(), client, gate, scoped) {
             DispatchOutcome::InProgress if !clock.spent() => {
-                pgrx::check_for_interrupts!();
+                pgrx::check_for_interrupts();
                 payload = job_payload(job_id);
             }
             outcome => return outcome,

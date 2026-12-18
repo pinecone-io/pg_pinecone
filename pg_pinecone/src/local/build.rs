@@ -955,7 +955,7 @@ impl Stream<'_> {
             self.pass.feed(rows);
         });
         report_tuples(self.assigned.cluster.len(), self.expected_rows);
-        pg_sys::check_for_interrupts!();
+        pgrx::check_for_interrupts();
     }
 }
 
@@ -1066,7 +1066,7 @@ unsafe fn sample_blocks(
                 std::ptr::null_mut(),
             );
             state.end_block(keep);
-            pg_sys::check_for_interrupts!();
+            pgrx::check_for_interrupts();
         }
     }
     state
@@ -1349,7 +1349,7 @@ fn calibrate_defaults(
         workers: parallelism,
     };
     let interrupt = || {
-        pg_sys::check_for_interrupts!();
+        pgrx::check_for_interrupts();
     };
     let outcome = run(&built, &settings, &interrupt)?;
     let seconds = started.elapsed().as_secs_f64();
@@ -1618,7 +1618,7 @@ unsafe fn write_page(index: pg_sys::Relation, body: &[u8]) {
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
 
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(
@@ -1672,7 +1672,7 @@ pub(crate) unsafe fn test_overwrite_directory_entry(
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
         let contents = pg_sys::PageGetContents(page).cast::<u8>();

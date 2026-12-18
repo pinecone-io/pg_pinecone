@@ -787,7 +787,7 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
         let page = pg_sys::BufferGetPage(buffer);
         let contents = pg_sys::PageGetContents(page);
         // `read_unaligned` throughout (matching `write`'s `write_unaligned`)
@@ -1206,7 +1206,7 @@ pub(crate) unsafe fn peek(index: pg_sys::Relation) -> Option<(Stored, Option<Mod
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
         let contents = pg_sys::PageGetContents(pg_sys::BufferGetPage(buffer));
         let tag = std::ptr::read_unaligned(contents as *const u32);
         let peeked = stored_of(contents as *const u8, tag).map(|stored| {
@@ -1360,7 +1360,7 @@ pub(crate) unsafe fn write(index: pg_sys::Relation, meta: &MetaPage) {
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
 
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(
@@ -1417,7 +1417,7 @@ pub(crate) unsafe fn flip_mode(index: pg_sys::Relation, new_mode: Mode) {
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
 
         let state = pg_sys::GenericXLogStart(index);
         // Flag `0` (delta mode), matching `bump_inserted_on_page`: only the
@@ -1597,7 +1597,7 @@ pub(crate) unsafe fn test_corrupt_n_lists(index: pg_sys::Relation, value: u32) {
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
         let contents = pg_sys::PageGetContents(page).cast::<u8>();
@@ -1622,7 +1622,7 @@ pub(crate) unsafe fn test_write_u32(index: pg_sys::Relation, offset: usize, valu
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
         let contents = pg_sys::PageGetContents(page).cast::<u8>();
@@ -1693,7 +1693,7 @@ pub(crate) unsafe fn read_inserted_count_fresh(index: pg_sys::Relation) -> u32 {
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
         let contents = pg_sys::PageGetContents(pg_sys::BufferGetPage(buffer));
         let version = std::ptr::read_unaligned(contents as *const u32);
         let count = match version {

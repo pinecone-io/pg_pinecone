@@ -37,7 +37,7 @@ to switch between them.
 
 ## Quickstart
 
-**Requirements:** PostgreSQL 17 or 18, superuser access, and [pgvector][pgvector] installed on the
+**Requirements:** PostgreSQL 17, 18 or 19, superuser access, and [pgvector][pgvector] installed on the
 server.
 
 Install it one of five ways:
@@ -52,12 +52,12 @@ Install it one of five ways:
 - **Docker**: [`pineconeteam/pg_pinecone`](https://hub.docker.com/r/pineconeteam/pg_pinecone) is the
   [`pgvector/pgvector`](https://hub.docker.com/r/pgvector/pgvector) image with `pg_pinecone` added
   (`amd64` and `arm64`).
-  `pg17`, `pg18`, and `latest` track the current release (`latest` is Postgres 18):
+  `pg17`, `pg18`, `pg19`, and `latest` track the current release (`latest` is Postgres 18):
   `docker run -d -e POSTGRES_PASSWORD=secret pineconeteam/pg_pinecone:pg17`
   (add `-c shared_preload_libraries=pg_pinecone` for the `remote` engine).
   The same images, with their signatures, are on Hugging Face as
   [`cr.hf.co/pinecone/pg_pinecone`](https://huggingface.co/containers/pinecone/pg_pinecone).
-- **PGXN**: with Rust, cargo-pgrx 0.19.2, and the [PGXN client](https://pgxn.github.io/pgxnclient/),
+- **PGXN**: with Rust, cargo-pgrx 0.20.1, and the [PGXN client](https://pgxn.github.io/pgxnclient/),
   `pgxn install pg_pinecone` builds the [PGXN release](https://pgxn.org/dist/pg_pinecone/) for the
   `pg_config` on your `PATH`.
 - **Homebrew** (Homebrew's `postgresql@18`): `brew install pinecone-io/tap/pgpinecone` builds it from
@@ -104,15 +104,15 @@ Short, runnable SQL and app examples in this repository: [examples/](examples/) 
 
 ## Build from source
 
-pg_pinecone is built with [pgrx](https://github.com/pgcentralfoundation/pgrx). You need a Rust
-toolchain and the headers of the Postgres you're building for (`pg_config` on your `PATH`, or
+pg_pinecone is built with [pgrx](https://github.com/pgcentralfoundation/pgrx). You need Rust 1.99.1
+or later and the headers of the Postgres you're building for (`pg_config` on your `PATH`, or
 pass its path to `--pg-config`).
 
 ```bash
 git clone https://github.com/pinecone-io/pg_pinecone.git
 cd pg_pinecone/pg_pinecone
-cargo install cargo-pgrx --version 0.19.2 --locked
-cargo pgrx init --pg17 "$(which pg_config)"   # use --pg18 for PostgreSQL 18
+cargo install cargo-pgrx --version 0.20.1 --locked
+cargo pgrx init --pg17 "$(which pg_config)"   # --pg18 / --pg19 for PostgreSQL 18 / 19
 cargo pgrx install --release                  # builds and installs into that Postgres
 ```
 

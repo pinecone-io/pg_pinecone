@@ -3,10 +3,10 @@ ARG PG_MAJOR=17
 
 FROM pgvector/pgvector:pg${PG_MAJOR} AS build
 ARG PG_MAJOR
-ARG PGRX_VERSION=0.19.2
+ARG PGRX_VERSION=0.20.1
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential clang libclang-dev pkg-config curl ca-certificates git \
+      build-essential clang libclang-dev libicu-dev pkg-config curl ca-certificates git \
       postgresql-server-dev-${PG_MAJOR} \
     && rm -rf /var/lib/apt/lists/*
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \

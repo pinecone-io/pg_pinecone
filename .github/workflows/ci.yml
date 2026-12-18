@@ -53,7 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17, 18]
+        pg: [17, 18, 19]
         arch: [x86_64]
         include:
           - pg: 18
@@ -92,11 +92,11 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-pgrx
-          key: cargo-pgrx-0.19.2-${{ runner.os }}-${{ runner.arch }}
+          key: cargo-pgrx-0.20.1-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install cargo-pgrx
         if: steps.cargo-pgrx-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-pgrx --version 0.19.2 --locked --force
+        run: cargo install cargo-pgrx --version 0.20.1 --locked --force
 
       - name: cargo pgrx init
         run: cargo pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
@@ -130,6 +130,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # 19 joins once a release built for 19 exists to upgrade from.
         pg: [17, 18]
         arch: [x86_64]
         include:
@@ -181,11 +182,11 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-pgrx
-          key: cargo-pgrx-0.19.2-${{ runner.os }}-${{ runner.arch }}
+          key: cargo-pgrx-0.20.1-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install cargo-pgrx
         if: env.UPGRADE_BASES != '' && steps.cargo-pgrx-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-pgrx --version 0.19.2 --locked --force
+        run: cargo install cargo-pgrx --version 0.20.1 --locked --force
 
       - name: cargo pgrx init
         if: env.UPGRADE_BASES != ''

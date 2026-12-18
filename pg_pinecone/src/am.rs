@@ -700,6 +700,17 @@ pub(crate) unsafe fn parse_vector(d: pg_sys::Datum) -> Vec<f32> {
 // TID <-> Pinecone id ("block:offset")
 // ---------------------------------------------------------------------------
 
+/// A stored `(block, offset)` as the executor's TID.
+pub(crate) fn tid_of((block, offset): (u32, u16)) -> pg_sys::ItemPointerData {
+    pg_sys::ItemPointerData {
+        ip_blkid: pg_sys::BlockIdData {
+            bi_hi: (block >> 16) as u16,
+            bi_lo: block as u16,
+        },
+        ip_posid: offset,
+    }
+}
+
 pub(crate) fn tid_to_id(tid: pg_sys::ItemPointerData) -> String {
     let (block, offset) = item_pointer_get_both(tid);
     format!("{block}:{offset}")
@@ -733,12 +744,7 @@ fn id_to_tid(id: &str) -> Result<pg_sys::ItemPointerData, String> {
     if offset == pg_sys::InvalidOffsetNumber || offset > pg_sys::MaxOffsetNumber {
         return Err(format!("malformed remote id '{id}' — bad offset"));
     }
-    let mut tid = pg_sys::ItemPointerData {
-        ip_blkid: pg_sys::BlockIdData { bi_hi: 0, bi_lo: 0 },
-        ip_posid: 0,
-    };
-    pgrx::itemptr::item_pointer_set_all(&mut tid, block, offset);
-    Ok(tid)
+    Ok(tid_of((block, offset)))
 }
 
 // ---------------------------------------------------------------------------
@@ -824,7 +830,7 @@ unsafe fn am_handler_owner(index: pg_sys::Relation) -> pg_sys::Oid {
     unsafe {
         let relam = (*(*index).rd_rel).relam;
         let am_tup = pg_sys::SearchSysCache1(
-            pg_sys::SysCacheIdentifier::AMOID as i32,
+            pg_sys::SysCacheIdentifier::AMOID as _,
             relam.into_datum().expect("pg_sys::Oid is never SQL NULL"),
         );
         if am_tup.is_null() {
@@ -834,8 +840,10 @@ unsafe fn am_handler_owner(index: pg_sys::Relation) -> pg_sys::Oid {
                  from inside that access method's own aminsert"
             );
         }
-        let amhandler =
-            (*pg_sys::heap_tuple_get_struct::<pg_sys::FormData_pg_am>(am_tup)).amhandler;
+        let amhandler = (*pg_sys::GETSTRUCT!(am_tup)
+            .get()
+            .cast::<pg_sys::FormData_pg_am>())
+        .amhandler;
         pg_sys::ReleaseSysCache(am_tup);
 
         PgProc::new(amhandler)
@@ -1893,9 +1901,9 @@ unsafe extern "C-unwind" fn aminsert(
 unsafe fn tupdesc_attrs<'a>(tupdesc: pg_sys::TupleDesc) -> &'a [pg_sys::FormData_pg_attribute] {
     unsafe {
         let natts = (*tupdesc).natts as usize;
-        #[cfg(not(feature = "pg18"))]
+        #[cfg(not(any(feature = "pg18", feature = "pg19")))]
         let attrs = (*tupdesc).attrs.as_slice(natts);
-        #[cfg(feature = "pg18")]
+        #[cfg(any(feature = "pg18", feature = "pg19"))]
         let attrs =
             std::slice::from_raw_parts((*tupdesc).compact_attrs.as_ptr().add(natts).cast(), natts);
         attrs
@@ -2318,7 +2326,7 @@ unsafe extern "C-unwind" fn amcostestimate(
             *total = pg_sys::disable_cost;
             // PG18 no longer adds `disable_cost` for `enable_* = off`: it counts disabled nodes
             // ahead of cost, so only this keeps the path behind a disabled seqscan.
-            #[cfg(feature = "pg18")]
+            #[cfg(any(feature = "pg18", feature = "pg19"))]
             {
                 (*path).path.disabled_nodes += 1;
             }
@@ -2422,21 +2430,21 @@ unsafe extern "C-unwind" fn amcostestimate(
 unsafe fn planned_key_value(path: *mut pg_sys::IndexPath) -> Option<i64> {
     use crate::local::metapage::FilterKind;
     use pg_sys::NodeTag::{T_Const, T_OpExpr, T_RelabelType};
-    use pgrx::{PgList, is_a};
+    use pgrx::{PgList, pg_sys::PgNode};
     unsafe {
         let mut value = None;
         for clause in PgList::<pg_sys::IndexClause>::from_pg((*path).indexclauses).iter_ptr() {
             for rinfo in PgList::<pg_sys::RestrictInfo>::from_pg((*clause).indexquals).iter_ptr() {
                 let expr = (*rinfo).clause.cast::<pg_sys::Node>();
-                if !is_a(expr, T_OpExpr) {
+                if !pg_sys::Node::is_a_ptr(expr, T_OpExpr) {
                     return None;
                 }
                 let args = PgList::<pg_sys::Node>::from_pg((*expr.cast::<pg_sys::OpExpr>()).args);
                 let konst = args.iter_ptr().find_map(|mut arg| {
-                    while is_a(arg, T_RelabelType) {
+                    while pg_sys::Node::is_a_ptr(arg, T_RelabelType) {
                         arg = (*arg.cast::<pg_sys::RelabelType>()).arg.cast();
                     }
-                    is_a(arg, T_Const).then(|| arg.cast::<pg_sys::Const>())
+                    pg_sys::Node::is_a_ptr(arg, T_Const).then(|| arg.cast::<pg_sys::Const>())
                 })?;
                 if (*konst).constisnull {
                     return None;
@@ -2890,7 +2898,15 @@ unsafe extern "C-unwind" fn amendscan(_scan: pg_sys::IndexScanDesc) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{IterativeScan, plain_storage_advice};
+    use super::{IterativeScan, id_to_tid, plain_storage_advice, tid_to_id};
+
+    #[test]
+    fn tid_round_trip_preserves_both_halves_of_the_block_number() {
+        for block in [0, 0xffff, 0x1_0000, 0x1234_abcd, u32::MAX - 1] {
+            let id = format!("{block}:7");
+            assert_eq!(tid_to_id(id_to_tid(&id).unwrap()), id);
+        }
+    }
 
     #[test]
     fn auto_is_off_for_a_remote_index_and_explicit_modes_stay_as_set() {

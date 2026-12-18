@@ -64,14 +64,17 @@ fn tables_owner() -> pg_sys::Oid {
         let schema = pg_sys::get_namespace_oid(c"pinecone".as_ptr(), false);
         let relid = pg_sys::get_relname_relid(c"doc_tables".as_ptr(), schema);
         let tuple = pg_sys::SearchSysCache1(
-            pg_sys::SysCacheIdentifier::RELOID as i32,
+            pg_sys::SysCacheIdentifier::RELOID as _,
             relid.into_datum().expect("pg_sys::Oid is never SQL NULL"),
         );
         if tuple.is_null() {
             // internal
             error!("pg_pinecone: the document registry pinecone.doc_tables is missing");
         }
-        let owner = (*pg_sys::heap_tuple_get_struct::<pg_sys::FormData_pg_class>(tuple)).relowner;
+        let owner = (*pg_sys::GETSTRUCT!(tuple)
+            .get()
+            .cast::<pg_sys::FormData_pg_class>())
+        .relowner;
         pg_sys::ReleaseSysCache(tuple);
         owner
     }
