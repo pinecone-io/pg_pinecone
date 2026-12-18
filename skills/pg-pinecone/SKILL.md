@@ -45,7 +45,7 @@ Requirements: PostgreSQL 17 or 18, superuser, pgvector installed on the server.
   `pg_pinecone-<version>-pg<17|18>-<platform>.tar.gz`, copy the archive's `lib/pg_pinecone.so` into `$(pg_config --pkglibdir)/`
   and every `extension/pg_pinecone*` file (both nested under its install prefix) into `$(pg_config --sharedir)/extension/`.
   Linux x86_64 builds need an x86-64-v3 CPU.
-- PGXN: `pgxn install pg_pinecone` with Rust and `cargo install cargo-pgrx --version 0.19.5 --locked` on the box.
+- PGXN: `pgxn install pg_pinecone` with Rust, ICU headers (`libicu-dev`) and `cargo install cargo-pgrx --version 0.19.5 --locked` on the box.
 - Postgres.app (macOS, PG 18): the `.pkg` from the releases page, then stop/start the server.
 - Railway and Render templates come with the extensions already created.
 
