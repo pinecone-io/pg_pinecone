@@ -38,21 +38,24 @@
 //! The tag above picks the struct and never changes meaning. Separately, every v2/v3 payload ends in a
 //! `format_version` word ([`FORMAT_OFFSET`], the same offset in both) that versions the whole index,
 //! list pages included: a later on-disk change bumps it. Zero (a 0.9 page, where the word sits in
-//! `_reserved`) reads as format 1; this build writes [`FORMAT_VERSION`] (3: RaBitQ codes, `pages.rs`).
+//! `_reserved`) reads as format 1; this build writes [`FORMAT_VERSION`] (4: RaBitQ codes in list pages
+//! whose arrays sit at fixed offsets, `pages.rs`) and still reads format 3 (the same codes, arrays packed).
 //! [`read`] refuses a *newer* format with `55000` and "REINDEX it" before it interprets a field. An
 //! *older* one matters only where list pages are read: a remote-mode (or `Demoting`) index carries no
 //! codes and keeps working at format 1 or 2, while a native (`Local`/`Promoting`) one holds codes this
 //! build cannot score. [`read`] still returns it ([`MetaPage::needs_reindex`]) and each entry point
 //! decides: the planner walks away, scans and inserts raise `55000`, VACUUM and the maintenance
-//! readers warn ([`refuse_old_format`], [`warn_old_format`]), until REINDEX writes format 3. Only a
+//! readers warn ([`refuse_old_format`], [`warn_old_format`]), until REINDEX writes format 4. Only a
 //! build (`CREATE INDEX`, `REINDEX`) stamps the word: the in-place page updates ([`flip_mode`],
 //! [`bump_inserted_on_page`]) keep what they read, so an upgrade rewrites no index. No separate
 //! magic: the tag, checked first, is the page's type tag.
 //!
-//! Within format 3 the word's second byte is the **list page layout** ([`LAYOUT_VERSION`]): 0 is the
-//! record-major pages of the 0.10 snapshots before page blocks, 1 the byte-interleaved code blocks
-//! (`pages.rs`). Format 3 stays the format the release ships; a native index of an older layout is
-//! refused exactly like an older format (REINDEX), a newer one like a newer format.
+//! The word's second byte is the **list page layout** within a format ([`LAYOUT_VERSION`]), for changes
+//! made before the format ships. Format 3: 0 is the record-major pages of the 0.10 snapshots before page
+//! blocks (refused like an older format: REINDEX), 1 the byte-interleaved code blocks of 0.10 to 0.15,
+//! packed for the page's records, so an insert rewrites the page. Format 4 (layout 0) keeps those blocks
+//! and gives every array room for a full page at a fixed offset, so an insert writes its record's slots
+//! and logs only them. This build reads format 3 layout 1 and appends to it as before; REINDEX writes 4.
 //!
 //! Format 3 adds the codec fields: `code_bits` (in the slot `k_bits` had: the width of a code, now
 //! always `D`, the dimension padded to 64 and to at least 256), `rotation_rounds` (4) and `bq_bits` (4, bits per query
@@ -259,12 +262,17 @@ const META_VERSION_V2: u32 = 2;
 const META_VERSION_V3: u32 = 3;
 
 /// The index format this build writes and the newest it reads (module docs, "Format version").
-pub(crate) const FORMAT_VERSION: u32 = 3;
+pub(crate) const FORMAT_VERSION: u32 = 4;
 /// Offset of the `format_version` word in the metapage payload: the last of its 88 bytes, in v2 and v3.
 pub(crate) const FORMAT_OFFSET: usize = 84;
-/// The list page layout this build writes and reads within format 3 (module docs): the second byte of
+/// The list page layout this build writes within [`FORMAT_VERSION`] (module docs): the second byte of
 /// the format word.
-pub(crate) const LAYOUT_VERSION: u32 = 1;
+pub(crate) const LAYOUT_VERSION: u32 = 0;
+/// The older format this build still reads and appends to, and its page layout (module docs).
+pub(crate) const PACKED_FORMAT: Stored = Stored {
+    format: 3,
+    layout: 1,
+};
 
 /// What the format word of block 0 says: the format version and, within it, the list page layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,16 +307,17 @@ impl Stored {
         self.format | self.layout << 8
     }
 
-    /// Older than this build reads: an older format, or the format's own older page layout.
+    /// Older than this build reads: below [`PACKED_FORMAT`], or its format with an older page layout.
     pub(crate) fn is_older(self) -> bool {
-        self.format < FORMAT_VERSION
-            || (self.format == FORMAT_VERSION && self.layout < LAYOUT_VERSION)
+        self.format < PACKED_FORMAT.format
+            || (self.format == PACKED_FORMAT.format && self.layout < PACKED_FORMAT.layout)
     }
 
     /// Newer than this build reads.
     pub(crate) fn is_newer(self) -> bool {
         self.format > FORMAT_VERSION
             || (self.format == FORMAT_VERSION && self.layout > LAYOUT_VERSION)
+            || (self.format == PACKED_FORMAT.format && self.layout > PACKED_FORMAT.layout)
     }
 }
 
@@ -452,8 +461,8 @@ pub(crate) struct MetaPage {
     pub(crate) heap_attnum: i16,
     pub(crate) dim: u32,
     pub(crate) n_lists: u32,
-    /// The index's on-disk format word as read (1 for a 0.9 page); a writer's value is ignored:
-    /// every build stamps [`FORMAT_VERSION`].
+    /// The index's on-disk format as read (1 for a 0.9 page), and what [`write`] stores with `layout`: a
+    /// build passes [`Stored::CURRENT`]'s, the unlogged init-fork reset the main fork's.
     pub(crate) format: u32,
     /// The list page layout within the format (the format word's second byte; module docs).
     pub(crate) layout: u32,
@@ -521,6 +530,12 @@ impl MetaPage {
     /// `D / 8`: bytes of one stored code.
     pub(crate) fn code_bytes(&self) -> usize {
         super::pages::code_bytes(self.dim as usize)
+    }
+
+    /// The list pages' geometry: fixed slots from format 4, packed arrays in format 3.
+    pub(crate) fn list_geometry(&self) -> super::pages::Geometry {
+        super::pages::Geometry::new(self.code_bytes(), self.has_filter())
+            .with_fixed_slots(self.format >= FORMAT_VERSION)
     }
 }
 
@@ -1117,39 +1132,50 @@ unsafe fn relation_name(index: pg_sys::Relation) -> String {
 /// Raises the `55000` refusal of an index in a format or page layout newer than this build's.
 unsafe fn refuse_format(index: pg_sys::Relation, stored: Stored) -> ! {
     let name = unsafe { relation_name(index) };
+    crate::backend::error_with_code(
+        PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        newer_format_message(&name, stored),
+        None,
+        Some(&crate::backend::reindex_hint(index)),
+    )
+}
+
+/// The refusal text of an index newer than this build reads: a newer format, or a newer page layout
+/// of a format it reads.
+pub(crate) fn newer_format_message(name: &str, stored: Stored) -> String {
     let what = if stored.format > FORMAT_VERSION {
         format!(
             "format version {} (this build reads up to {FORMAT_VERSION})",
             stored.format
         )
     } else {
+        let readable = if stored.format == FORMAT_VERSION {
+            Stored::CURRENT
+        } else {
+            PACKED_FORMAT
+        };
         format!(
-            "format version {} with page layout {} (this build reads up to layout {LAYOUT_VERSION})",
-            stored.format, stored.layout
+            "format version {} with page layout {} (this build reads layout {} of format {})",
+            stored.format, stored.layout, readable.layout, readable.format
         )
     };
-    crate::backend::error_with_code(
-        PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-        format!("pg_pinecone index '{name}' has {what}: REINDEX it"),
-        None,
-        None,
-    )
+    format!("pg_pinecone index '{name}' has {what}: REINDEX it")
 }
 
 /// The refusal text of a native index older than this build reads (format or page layout), as an
 /// error and as a warning.
 pub(crate) fn old_format_message(name: &str, stored: Stored) -> String {
-    if stored.format < FORMAT_VERSION {
+    if stored.format < PACKED_FORMAT.format {
         format!(
-            "pg_pinecone index '{name}' has format version {} (this build reads \
+            "pg_pinecone index '{name}' has format version {} (this build reads {} and \
              {FORMAT_VERSION}): REINDEX it",
-            stored.format
+            stored.format, PACKED_FORMAT.format
         )
     } else {
         format!(
             "pg_pinecone index '{name}' has format version {} with page layout {} (this build reads \
-             layout {LAYOUT_VERSION}): REINDEX it",
-            stored.format, stored.layout
+             layout {}): REINDEX it",
+            stored.format, stored.layout, PACKED_FORMAT.layout
         )
     }
 }
@@ -1300,7 +1326,7 @@ unsafe fn init_meta_page(page: pg_sys::Page, meta: &MetaPage) {
                 calib_pool_samples: calibration[0],
                 calib_recall_bits: calibration[1],
                 target_recall_bits: calibration[2],
-                format_version: Stored::CURRENT.word(),
+                format_version: meta.stored().word(),
             };
             std::ptr::write_unaligned(contents as *mut MetaPageV3Raw, raw);
             (*header).pd_lower += std::mem::size_of::<MetaPageV3Raw>() as u16;
@@ -1328,7 +1354,7 @@ unsafe fn init_meta_page(page: pg_sys::Page, meta: &MetaPage) {
                 calib_recall_bits: calibration[1],
                 target_recall_bits: calibration[2],
                 _reserved: [0; 2],
-                format_version: Stored::CURRENT.word(),
+                format_version: meta.stored().word(),
             };
             std::ptr::write_unaligned(contents as *mut MetaPageV2Raw, raw);
             (*header).pd_lower += std::mem::size_of::<MetaPageV2Raw>() as u16;
@@ -1751,8 +1777,9 @@ mod tests {
     }
 
     #[test]
-    fn this_build_writes_format_3() {
-        assert_eq!(FORMAT_VERSION, 3);
+    fn this_build_writes_format_4_and_reads_format_3_layout_1() {
+        assert_eq!(Stored::CURRENT, at(4, 0));
+        assert_eq!(PACKED_FORMAT, at(3, 1));
     }
 
     fn at(format: u32, layout: u32) -> Stored {
@@ -1785,8 +1812,8 @@ mod tests {
 
     #[test]
     fn the_layout_rides_in_the_second_byte_of_the_format_word() {
-        assert_eq!(Stored::CURRENT, at(3, LAYOUT_VERSION));
-        assert_eq!(Stored::CURRENT.word(), 3 | 1 << 8);
+        assert_eq!(Stored::CURRENT.word(), 4);
+        assert_eq!(PACKED_FORMAT.word(), 3 | 1 << 8);
         for (word, format, layout) in [
             (0, 1, 0),
             (1, 1, 0),
@@ -1799,7 +1826,7 @@ mod tests {
         ] {
             assert_eq!(Stored::from_word(word), at(format, layout), "{word:#x}");
         }
-        for stored in [Stored::CURRENT, at(3, 0), at(2, 0), at(3, 2)] {
+        for stored in [Stored::CURRENT, at(3, 0), at(2, 0), at(3, 1), at(4, 1)] {
             assert_eq!(Stored::from_word(stored.word()), stored);
         }
     }
@@ -1815,8 +1842,14 @@ mod tests {
             assert!(!format_needs_reindex(old_layout, Some(mode)), "{mode:?}");
         }
         assert!(at(3, 2).is_newer() && !at(3, 2).is_older());
-        assert!(at(4, 0).is_newer() && !at(3, 1).is_newer() && !at(3, 1).is_older());
+        assert!(at(4, 1).is_newer() && at(5, 0).is_newer());
+        assert!(!at(4, 0).is_newer() && !at(4, 0).is_older());
+        assert!(
+            !at(3, 1).is_newer() && !at(3, 1).is_older(),
+            "format 3 layout 1 is still read"
+        );
         assert!(!meta(Mode::Local, 3, 8).needs_reindex());
+        assert!(!meta(Mode::Local, 4, 8).needs_reindex());
         assert!(
             MetaPage {
                 layout: 0,
@@ -1840,19 +1873,20 @@ mod tests {
         let cur = Stored::CURRENT;
         assert_eq!(describe_format(Some((at(1, 0), native))), (Some(1), false));
         assert_eq!(describe_format(Some((at(2, 0), native))), (Some(2), false));
-        assert_eq!(describe_format(Some((cur, native))), (Some(3), true));
+        assert_eq!(describe_format(Some((cur, native))), (Some(4), true));
         assert_eq!(describe_format(Some((at(1, 0), remote))), (Some(1), true));
         assert_eq!(describe_format(Some((at(2, 0), remote))), (Some(2), true));
-        assert_eq!(describe_format(Some((cur, remote))), (Some(3), true));
-        assert_eq!(describe_format(Some((at(4, 0), native))), (Some(4), false));
-        assert_eq!(describe_format(Some((at(4, 0), remote))), (Some(4), false));
-        assert_eq!(describe_format(Some((cur, None))), (Some(3), false));
+        assert_eq!(describe_format(Some((cur, remote))), (Some(4), true));
+        assert_eq!(describe_format(Some((at(5, 0), native))), (Some(5), false));
+        assert_eq!(describe_format(Some((at(5, 0), remote))), (Some(5), false));
+        assert_eq!(describe_format(Some((cur, None))), (Some(4), false));
         assert_eq!(
             describe_format(Some((at(u32::MAX, 0), remote))),
             (Some(i32::MAX), false)
         );
         assert_eq!(describe_format(None), (None, false));
         assert_eq!(describe_format(Some((at(3, 0), native))), (Some(3), false));
+        assert_eq!(describe_format(Some((at(3, 1), native))), (Some(3), true));
         assert_eq!(describe_format(Some((at(3, 2), native))), (Some(3), false));
         assert_eq!(describe_format(Some((at(3, 0), remote))), (Some(3), true));
     }
@@ -2098,6 +2132,8 @@ mod tests {
             format,
             layout: if format >= FORMAT_VERSION {
                 LAYOUT_VERSION
+            } else if format == PACKED_FORMAT.format {
+                PACKED_FORMAT.layout
             } else {
                 0
             },
@@ -2178,11 +2214,29 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_layout_is_refused_with_the_layout_this_build_reads_of_that_format() {
+        assert_eq!(
+            newer_format_message("i", at(4, 1)),
+            "pg_pinecone index 'i' has format version 4 with page layout 1 (this build reads layout 0 \
+             of format 4): REINDEX it"
+        );
+        assert_eq!(
+            newer_format_message("i", at(3, 2)),
+            "pg_pinecone index 'i' has format version 3 with page layout 2 (this build reads layout 1 \
+             of format 3): REINDEX it"
+        );
+        assert_eq!(
+            newer_format_message("i", at(5, 0)),
+            "pg_pinecone index 'i' has format version 5 (this build reads up to 4): REINDEX it"
+        );
+    }
+
+    #[test]
     fn the_refusal_text_names_the_index_the_format_and_reindex() {
         let text = old_format_message("docs_idx", at(2, 0));
         assert_eq!(
             text,
-            "pg_pinecone index 'docs_idx' has format version 2 (this build reads 3): REINDEX it"
+            "pg_pinecone index 'docs_idx' has format version 2 (this build reads 3 and 4): REINDEX it"
         );
         assert_eq!(
             old_format_message("docs_idx", at(3, 0)),

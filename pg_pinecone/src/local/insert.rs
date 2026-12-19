@@ -10,7 +10,8 @@
 //! or extend the chain with a fresh page when the last one is full. The
 //! append is ONE GenericXLog record touching at most TWO pages (the plan's
 //! design claim, verified here: in-place append registers only the last page
-//! — full image, since the columnar arrays all shift; chain extension
+//! — on page layout 2 a delta of the record's slots and the count, on layout 1
+//! a full image, since its columnar arrays all shift; chain extension
 //! registers the old last page — delta, only its `next_block` word changes —
 //! plus the fresh page), comfortably inside `MAX_GENERIC_XLOG_PAGES` (4).
 //!
@@ -260,7 +261,7 @@ pub(crate) unsafe fn aminsert_local(
         // docstring's staleness ordering).
         bump_inserted_count(index, meta);
 
-        append_to_chain(index, head, meta.code_bytes(), meta.has_filter(), &record);
+        append_to_chain(index, head, &meta.list_geometry(), &record);
     }
 }
 
@@ -314,19 +315,19 @@ unsafe fn relation_name(index: pg_sys::Relation) -> String {
 }
 
 /// Walks `head`'s chain to the current tail and appends one record there —
-/// in place if the tail has room (one page, full image: every columnar array
-/// shifts), else by extending the chain (two pages, one record: the old
-/// tail's `next_block` word — delta — plus the fresh `P_NEW` page). See the
-/// module docstring's concurrency section for the locking discipline.
+/// in place if the tail has room (one page: on layout 2 a delta of the record's
+/// slots, on layout 1 a full image, every columnar array shifting), else by
+/// extending the chain (two pages, one record: the old tail's `next_block`
+/// word — delta — plus the fresh `P_NEW` page). See the module docstring's
+/// concurrency section for the locking discipline.
 unsafe fn append_to_chain(
     index: pg_sys::Relation,
     head: pg_sys::BlockNumber,
-    code_bytes: usize,
-    has_filter: bool,
+    geo: &pages::Geometry,
     record: &ListRecord<'_>,
 ) {
     unsafe {
-        let capacity = pages::list_entries_per_page(code_bytes, has_filter);
+        let capacity = geo.capacity;
         let max_hops = metapage::max_chain_hops(index);
         let mut hops = 0u64;
         let mut block = head;
@@ -356,7 +357,7 @@ unsafe fn append_to_chain(
             let contents = pg_sys::PageGetContents(page) as *const u8;
             let buf = std::slice::from_raw_parts(contents, metapage::usable_page_bytes());
 
-            let list_page = match ListPage::parse(buf, code_bytes, has_filter) {
+            let list_page = match ListPage::parse_with(buf, geo) {
                 Ok(list_page) => list_page,
                 Err(problem) => {
                     pg_sys::UnlockReleaseBuffer(buffer);
@@ -376,11 +377,29 @@ unsafe fn append_to_chain(
                 continue;
             }
 
+            if list_page.n < capacity && geo.fixed && list_page.n > 0 {
+                let state = pg_sys::GenericXLogStart(index);
+                let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
+                // The delta covers only [0, pd_lower): a slot past it would be lost on replay.
+                debug_assert!(
+                    (*page.cast::<pg_sys::PageHeaderData>()).pd_lower as usize
+                        >= pg_sys::PageGetContents(page).offset_from(page.cast()) as usize
+                            + geo.layout(capacity).end
+                );
+                let contents = std::slice::from_raw_parts_mut(
+                    pg_sys::PageGetContents(page).cast::<u8>(),
+                    metapage::usable_page_bytes(),
+                );
+                pages::append_in_place(contents, geo, record);
+                pg_sys::GenericXLogFinish(state);
+                pg_sys::UnlockReleaseBuffer(buffer);
+                return;
+            }
             if list_page.n < capacity {
-                // In-place append: rebuild the page body with n+1 records
-                // (the columnar arrays all shift) — one page, full image,
-                // same shape as `vacuum::sweep_page`'s compaction rewrite.
-                let mut appended = ListBody::with_capacity(has_filter, code_bytes, list_page.n + 1);
+                // Layout 1, or an emptied page: rebuild the page body with n+1
+                // records — one page, full image, same shape as
+                // `vacuum::sweep_page`'s compaction rewrite.
+                let mut appended = ListBody::for_geometry(*geo, list_page.n + 1);
                 for i in 0..list_page.n {
                     appended.push(&list_page.record(i));
                 }
@@ -438,7 +457,7 @@ unsafe fn append_to_chain(
             );
             let fresh_block = pg_sys::BufferGetBlockNumber(fresh);
 
-            let mut single = ListBody::with_capacity(has_filter, code_bytes, 1);
+            let mut single = ListBody::for_geometry(*geo, 1);
             single.push(record);
             let body = single.finish(INVALID_BLOCK);
 

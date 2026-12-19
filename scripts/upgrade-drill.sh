@@ -4,8 +4,9 @@
 # Pinecone (scripts/upgrade/fake_pinecone: control, vector, namespace and document planes), builds this tree
 # with `cargo pgrx package`, restarts onto it, runs ALTER EXTENSION pg_pinecone UPDATE and proves the result
 # equals a fresh install of this tree (pg_dump of the extension's objects, normalized) and still works.
-# The access-method indexes keep the format word the base wrote. At this tree's format (HEAD_FORMAT_WORD) the
-# native index stays readable and nothing is rebuilt; an older word leaves it offline until
+# The access-method indexes keep the format word the base wrote. At this tree's format (HEAD_FORMAT_WORD), or the
+# older one it still reads (PACKED_FORMAT_WORD), the native index stays readable and nothing is rebuilt until a
+# REINDEX writes this tree's format; an older word leaves it offline until
 # pinecone.reindex_native_indexes() (the planner walks away with a WARNING, a forced scan and an insert raise
 # 55000, VACUUM warns, pinecone.index_calibration() reports nothing until the rebuild). No such base exists yet.
 # create_index's default: what the base's default built is untouched, the catalog keeps the base's default until
@@ -329,9 +330,12 @@ fixture_schema() {
 # after the 24-byte page header. A base before 0.10 never wrote it, so its pages hold zero there.
 FORMAT_INDEXES="fx.t_am_embedding_pinecone_idx fx.t_nat_idx"
 FORMAT_WORD_AT=108
-# What a build by this tree writes there: format 3 in the low byte and the list page layout (1) in the next
-# (local/metapage.rs Stored::CURRENT), 3 + 256.
-HEAD_FORMAT_WORD=259
+# What a build by this tree writes there: the format in the low byte and the list page layout in the next
+# (local/metapage.rs Stored::CURRENT): format 4, layout 0.
+HEAD_FORMAT_WORD=4
+HEAD_FORMAT=4
+# The older word this tree still reads and appends to (local/metapage.rs PACKED_FORMAT): format 3, layout 1, 3 + 256.
+PACKED_FORMAT_WORD=259
 # What `create_index` builds in this tree when `engine` is left out.
 HEAD_DEFAULT_ENGINE=native
 
@@ -504,19 +508,19 @@ assert_formats_unchanged() {
     pass "$label: the access-method indexes $BASE_VERSION built read through pinecone.index_format() with the format word they were built with ($([ "$NATIVE_STALE" = 1 ] && echo "the remote one readable, the native one offline" || echo "both readable"))"
 }
 
-# REINDEX writes this release's format 3, and so does a new index (the base's native index has it too: built
-# so, or rebuilt by the helper).
+# REINDEX writes this tree's format, and so does a new index; the base's native index gets it from its REINDEX
+# here (or from the helper, when it was offline).
 assert_formats_rebuilt() {
     local index
     sql -c "CREATE INDEX t_nat_idx_fresh ON fx.t_nat USING pinecone (embedding vector_l2_ops) WITH (mode = 'local', small_n_threshold = 50)" \
-        -c "REINDEX INDEX fx.t_am_embedding_pinecone_idx" >/dev/null
+        -c "REINDEX INDEX fx.t_nat_idx" -c "REINDEX INDEX fx.t_am_embedding_pinecone_idx" >/dev/null
     wait_until 90 "the REINDEX of the access-method remote index to drain" "$LANES_READY"
     assert_fake_matches_heap "after the REINDEX of an access-method index"
     for index in fx.t_nat_idx_fresh fx.t_nat_idx fx.t_am_embedding_pinecone_idx; do
-        [ "$(index_format_of "$index")" = "3|t" ] || fail "$index is not format 3 after a build by $HEAD_VERSION: $(index_format_of "$index")"
+        [ "$(index_format_of "$index")" = "$HEAD_FORMAT|t" ] || fail "$index is not format $HEAD_FORMAT after a build by $HEAD_VERSION: $(index_format_of "$index")"
         [ "$(format_word "$index")" = "$HEAD_FORMAT_WORD" ] || fail "$index stores format word $(format_word "$index") after a build by $HEAD_VERSION, not $HEAD_FORMAT_WORD"
     done
-    pass "every access-method index reads format 3 with word $HEAD_FORMAT_WORD: a new one, the base's native one and the REINDEXed remote one"
+    pass "every access-method index reads format $HEAD_FORMAT with word $HEAD_FORMAT_WORD: a new one, the base's native one and the remote one, both REINDEXed"
 }
 
 # The native index the base built (clustered) is offline from the restart until REINDEX, per entry point.
@@ -573,9 +577,9 @@ assert_native_readable() {
     out="$(sql -c "VACUUM fx.t_nat" -c "SELECT * FROM pinecone.maintenance_status()" 2>&1)" \
         || fail "$label: VACUUM or maintenance_status() failed over the native index: $out"
     ! printf '%s\n' "$out" | grep -q '^WARNING:' || fail "$label: the native index $BASE_VERSION built drew a WARNING: $out"
-    [ "$(index_format_of fx.t_nat_idx)" = "3|t" ] \
-        || fail "$label: pinecone.index_format() reports $(index_format_of fx.t_nat_idx) for the native index, not 3|t"
-    pass "$label: the native index $BASE_VERSION built stays readable (format 3, VACUUM and maintenance_status() are quiet)"
+    [ "$(index_format_of fx.t_nat_idx)" = "$NATIVE_FORMAT|t" ] \
+        || fail "$label: pinecone.index_format() reports $(index_format_of fx.t_nat_idx) for the native index, not $NATIVE_FORMAT|t"
+    pass "$label: the native index $BASE_VERSION built stays readable (format $NATIVE_FORMAT, VACUUM and maintenance_status() are quiet)"
 }
 
 # At this tree's format pinecone.reindex_native_indexes() has nothing to rebuild: it lists nothing, a second call
@@ -585,8 +589,8 @@ assert_native_current() {
         || fail "reindex_native_indexes(dry_run => true) lists an index although the native index is at this tree's format"
     [ "$(scalar "SELECT count(*) FROM pinecone.reindex_native_indexes()")" = 0 ] \
         || fail "reindex_native_indexes() rebuilt an index although the native index is at this tree's format"
-    [ "$(index_format_of fx.t_nat_idx)" = "3|t" ] || fail "the native index is $(index_format_of fx.t_nat_idx), not 3|t"
-    [ "$(format_word fx.t_nat_idx)" = "$HEAD_FORMAT_WORD" ] || fail "the native index's format word changed"
+    [ "$(index_format_of fx.t_nat_idx)" = "$NATIVE_FORMAT|t" ] || fail "the native index is $(index_format_of fx.t_nat_idx), not $NATIVE_FORMAT|t"
+    [ "$(format_word fx.t_nat_idx)" = "$NATIVE_WORD" ] || fail "the native index's format word changed"
     [ "$(scalar "SELECT row(i.*) FROM pinecone.index_calibration('fx.t_nat_idx') i")" = "$CALIB_BEFORE" ] \
         || fail "the native index's calibration changed: $CALIB_BEFORE -> $(scalar "SELECT row(i.*) FROM pinecone.index_calibration('fx.t_nat_idx') i")"
     [ "$(PGOPTIONS='-c enable_seqscan=off' scalar "SELECT count(*) FROM (SELECT id FROM fx.t_nat WHERE tenant_id = 2 ORDER BY embedding <=> $QUERY_VECTOR LIMIT 5) q")" = 5 ] \
@@ -614,8 +618,8 @@ SELECT pinecone.create_index('fx.t_new_hnsw', 'embedding', engine => 'pgvector')
 SQL
     [ "$(index_ams fx.t_new)" = pinecone ] || fail "create_index without engine built '$(index_ams fx.t_new)', not a native (pinecone) index"
     [ "$(index_ams fx.t_new_hnsw)" = hnsw ] || fail "create_index(engine => 'pgvector') built '$(index_ams fx.t_new_hnsw)', not hnsw"
-    [ "$(index_format_of fx.t_new_embedding_pinecone_idx)" = "3|t" ] \
-        || fail "the native index create_index built is $(index_format_of fx.t_new_embedding_pinecone_idx), not 3|t"
+    [ "$(index_format_of fx.t_new_embedding_pinecone_idx)" = "$HEAD_FORMAT|t" ] \
+        || fail "the native index create_index built is $(index_format_of fx.t_new_embedding_pinecone_idx), not $HEAD_FORMAT|t"
     plan="$(PGOPTIONS='-c enable_seqscan=off' sql -c "EXPLAIN (COSTS OFF) SELECT id FROM fx.t_new ORDER BY embedding <=> $QUERY_VECTOR LIMIT 5")"
     printf '%s' "$plan" | grep -q 'Index Scan using t_new_embedding_pinecone_idx' \
         || fail "the planner does not use the native index create_index built: $plan"
@@ -626,7 +630,7 @@ SQL
 # deleted the one the base left for fx.t_gone; fx.t_loc's is track()'s), and set_engine(.., 'native') moves fx.t_dflt
 # to a native index under the same name.
 assert_pgvector_rows() {
-    local exact plan
+    local exact plan dflt_format
     [ "$(scalar "SELECT count(*) FROM pinecone.tables WHERE relid = 'fx.t_gone'::regclass")" = 0 ] \
         || fail "the update kept the registry row of fx.t_gone, whose hnsw index was dropped under $BASE_VERSION"
     [ "$(scalar "SELECT count(*) FROM pinecone.tables WHERE relid = 'fx.t_loc'::regclass AND engine = 'pgvector'")" = 1 ] \
@@ -643,8 +647,11 @@ assert_pgvector_rows() {
     sql -c "SELECT pinecone.create_index('fx.t_new_hnsw', 'embedding')" >/dev/null
     sql -c "SELECT pinecone.set_engine('fx.t_dflt', 'native')" -c "SELECT pinecone.set_engine('fx.t_dflt', 'native')" >/dev/null
     [ "$(index_ams fx.t_dflt)" = pinecone ] || fail "set_engine(.., 'native') left fx.t_dflt with '$(index_ams fx.t_dflt)'"
-    [ "$(index_format_of fx.t_dflt_embedding_pinecone_idx)" = "3|t" ] \
-        || fail "the native index set_engine built on fx.t_dflt is $(index_format_of fx.t_dflt_embedding_pinecone_idx), not 3|t"
+    # A base whose default was already native built this index itself, and set_engine keeps it at the base's format.
+    dflt_format="$HEAD_FORMAT"
+    [ "$DFLT_AMS_BEFORE" != pinecone ] || dflt_format="$NATIVE_FORMAT"
+    [ "$(index_format_of fx.t_dflt_embedding_pinecone_idx)" = "$dflt_format|t" ] \
+        || fail "the native index on fx.t_dflt after set_engine(.., 'native') is $(index_format_of fx.t_dflt_embedding_pinecone_idx), not $dflt_format|t"
     [ "$(scalar "SELECT count(*) FROM pinecone.tables WHERE relid = 'fx.t_dflt'::regclass")" = 0 ] \
         || fail "set_engine(.., 'native') kept fx.t_dflt's registry row"
     plan="$(PGOPTIONS='-c enable_seqscan=off' sql -c "EXPLAIN (COSTS OFF) SELECT id FROM fx.t_dflt ORDER BY embedding <=> $QUERY_VECTOR LIMIT 5")"
@@ -665,7 +672,7 @@ assert_native_repaired() {
     [ "$(index_format_of fx.t_nat_idx)" = "1|f" ] || fail "reindex_native_indexes(dry_run => true) changed the native index"
     listed="$(scalar "SELECT coalesce(string_agg(n.index_name || ':' || n.outcome, ','), '') FROM pinecone.reindex_native_indexes() n")"
     [ "$listed" = "fx.t_nat_idx:rebuilt" ] || fail "reindex_native_indexes() returned '$listed', not just fx.t_nat_idx:rebuilt"
-    [ "$(index_format_of fx.t_nat_idx)" = "3|t" ] || fail "the native index is $(index_format_of fx.t_nat_idx) after reindex_native_indexes(), not 3|t"
+    [ "$(index_format_of fx.t_nat_idx)" = "$HEAD_FORMAT|t" ] || fail "the native index is $(index_format_of fx.t_nat_idx) after reindex_native_indexes(), not $HEAD_FORMAT|t"
     [ "$(scalar "SELECT count(*) FROM pinecone.reindex_native_indexes()")" = 0 ] || fail "a second reindex_native_indexes() was not a no-op"
     [ "$(index_format_of fx.t_am_embedding_pinecone_idx)" = "1|t" ] \
         || fail "reindex_native_indexes() touched the remote access-method index: $(index_format_of fx.t_am_embedding_pinecone_idx)"
@@ -675,7 +682,7 @@ assert_native_repaired() {
     snapshot reindexed native
     [ "$(PGOPTIONS='-c enable_seqscan=off' scalar "SELECT count(*) FROM (SELECT id FROM fx.t_nat WHERE tenant_id = 2 ORDER BY embedding <=> $QUERY_VECTOR LIMIT 5) q")" = 5 ] \
         || fail "the rebuilt native index does not answer"
-    pass "reindex_native_indexes() rebuilt fx.t_nat_idx (format 3, scans work) and left the remote access-method index alone"
+    pass "reindex_native_indexes() rebuilt fx.t_nat_idx (format $HEAD_FORMAT, scans work) and left the remote access-method index alone"
 }
 
 new_writes_drain() {
@@ -759,9 +766,11 @@ if version_lt "$BASE_VERSION" 0.10.0; then
         || { cat "$WORK/format-words-before.txt" >&2; fail "an access-method index built by $BASE_VERSION has a nonzero format word"; }
     pass "the access-method indexes $BASE_VERSION built have no format word (zero in the page)"
 fi
-# A native index older than this tree's format is offline until REINDEX; one at it is not.
+# A native index older than the formats this tree reads is offline until REINDEX; one at either is not.
+NATIVE_WORD="$(format_word fx.t_nat_idx)"
+NATIVE_FORMAT=$((NATIVE_WORD & 255))
 NATIVE_STALE=0
-[ "$(format_word fx.t_nat_idx)" = "$HEAD_FORMAT_WORD" ] || NATIVE_STALE=1
+[ "$NATIVE_WORD" = "$HEAD_FORMAT_WORD" ] || [ "$NATIVE_WORD" = "$PACKED_FORMAT_WORD" ] || NATIVE_STALE=1
 SNAP_NATIVE=native
 [ "$NATIVE_STALE" = 0 ] || SNAP_NATIVE=
 # What create_index builds with `engine` left out, and what that built on fx.t_dflt.

@@ -52,7 +52,7 @@ has to follow the restart immediately. Within a cycle:
   part of it applied by hand.
 - **An on-disk layout change bumps the index format version.** The access-method metapage carries
   `format_version` (`FORMAT_VERSION` in `local/metapage.rs`; 0.9 pages hold zero there, read as 1; 0.10
-  writes 3). A change to the layout of any index page bumps it and adds a reader branch for the old
+  writes 3; format 4 moves the list-page arrays to fixed offsets and keeps a reader for 3, `PACKED_FORMAT`). A change to the layout of any index page bumps it and adds a reader branch for the old
   format or a refusal, per entry point: a build meeting a newer format raises 55000 `REINDEX it` rather
   than misread it; an older native format (0.10 refuses 1 and 2: the sketch codes) is refused by
   `MetaPage::needs_reindex` at the planner, the scan, the insert, VACUUM and the maintenance readers, and
@@ -117,10 +117,11 @@ Pinecone:
   worker idles drains after it; new writes drain (a new partition included) and the fake holds exactly the
   tables' ids.
 - **access-method indexes**: each keeps the format word the base wrote and reads through
-  `pinecone.index_format()`. At this tree's format (3, from 0.10.0 on) the native index stays readable, scans,
-  takes inserts and keeps its calibration; `pinecone.reindex_native_indexes()` finds nothing and the update warns
-  of nothing. A new index writes format 3. (An older word would leave the native index refused until the helper
-  rebuilds it: the drill keeps that branch, unexercised, for the next format change.)
+  `pinecone.index_format()`. At this tree's format (4) or the one it still reads (3, layout 1, from 0.10.0 on)
+  the native index stays readable, scans, takes inserts and keeps its calibration;
+  `pinecone.reindex_native_indexes()` finds nothing and the update warns of nothing. A new index, and a REINDEX,
+  writes format 4. (An older word would leave the native index refused until the helper rebuilds it: the drill
+  keeps that branch, unexercised, for the next format change.)
 - **default engine**: the index `create_index` built under the base with `engine` left out (hnsw under 0.10.0) is
   not rebuilt (same `relfilenode`). The function's default is the base's until the update (new library, old
   catalog) and this tree's (`native`) after: a new `create_index` without `engine` builds a native index the

@@ -13,9 +13,12 @@
 //! [`crate::local::metapage::INVALID_BLOCK`] for an empty list) +
 //! `list_count: u32` (informational — the list's total live vector count).
 //!
-//! **List page** (format 3, page layout 1; one list's records, chained across as many pages as needed):
+//! **List page** (format 3; one list's records, chained across as many pages as needed):
 //! `ListPageHeader` (`next_block: u32`, `n_in_page: u32`, 8 bytes), padding up to [`CODES_OFFSET`], then
-//! page-local arrays of `n_in_page` elements (the codes in whole blocks), in this order:
+//! the arrays below, in this order. Format 4 gives each array room for the page's `capacity` records at a
+//! fixed offset, so an insert writes only its record's slots and the WAL carries that delta, not the page.
+//! Format 3 (layout 1, 0.10 to 0.15) packs the arrays for `n_in_page` records, so an insert shifts them and
+//! rewrites the page; this build still reads and appends to it.
 //! ```text
 //! codes   blocks * lanes * D/8 bytes   RaBitQ codes in blocks of `lanes` records (below)
 //! rnorm   n * f32                      |x - c|, the residual norm
@@ -32,7 +35,8 @@
 //! block (`kernel.rs`, FastScan). The last block is zero-padded: its dead lanes are not counted in
 //! `n_in_page`, which counts live records only, and hold the zero code. The codes start at
 //! [`CODES_OFFSET`], where every row of a 64-lane block is one cache line of a page-aligned buffer.
-//! VACUUM compacts every array together and rebuilds the blocks; an insert rewrites the page.
+//! VACUUM compacts every array together and rebuilds the blocks; an insert writes its record's slots
+//! (format 4) or rewrites the page (format 3).
 //!
 //! The filter value lives *alongside* the code on the same page — not in a sidecar relation/fork —
 //! so mode H can skip non-qualifying records before scoring them and mode L can collect
@@ -158,6 +162,8 @@ pub(crate) struct Geometry {
     pub(crate) lanes: usize,
     /// Records per page.
     pub(crate) capacity: usize,
+    /// Format 4: every array has room for `capacity` records at a fixed offset. Format 3 packs them.
+    pub(crate) fixed: bool,
 }
 
 impl Geometry {
@@ -185,6 +191,7 @@ impl Geometry {
             has_filter,
             lanes: BLOCK_LANES[BLOCK_LANES.len() - 1],
             capacity: 0,
+            fixed: true,
         };
         for lanes in BLOCK_LANES {
             let capacity = capacity_with(lanes, code_bytes, has_filter, usable);
@@ -199,6 +206,11 @@ impl Geometry {
         best
     }
 
+    /// With `fixed` false, format 3's packed arrays.
+    pub(crate) fn with_fixed_slots(self, fixed: bool) -> Geometry {
+        Geometry { fixed, ..self }
+    }
+
     /// Bytes of one block's codes.
     pub(crate) fn block_bytes(&self) -> usize {
         self.lanes * self.code_bytes
@@ -210,18 +222,19 @@ impl Geometry {
 
     /// Byte offsets of the arrays of a page holding `n` records.
     pub(crate) fn layout(&self, n: usize) -> ListLayout {
+        let slots = if self.fixed { self.capacity } else { n };
         let codes_off = CODES_OFFSET;
-        let rnorm_off = codes_off + self.blocks(n) * self.block_bytes();
-        let dot_off = rnorm_off + n * SCALAR_SIZE;
-        let rc_off = dot_off + n * SCALAR_SIZE;
-        let pb_off = rc_off + n * SCALAR_SIZE;
-        let tids_off = pb_off + n * PB_SIZE;
-        let fvals_off = tids_off + n * TID_SIZE;
-        let fnulls_off = fvals_off + n * FILTER_VALUE_SIZE;
+        let rnorm_off = codes_off + self.blocks(slots) * self.block_bytes();
+        let dot_off = rnorm_off + slots * SCALAR_SIZE;
+        let rc_off = dot_off + slots * SCALAR_SIZE;
+        let pb_off = rc_off + slots * SCALAR_SIZE;
+        let tids_off = pb_off + slots * PB_SIZE;
+        let fvals_off = tids_off + slots * TID_SIZE;
+        let fnulls_off = fvals_off + slots * FILTER_VALUE_SIZE;
         let end = if n == 0 {
             LIST_HEADER_SIZE
         } else if self.has_filter {
-            fnulls_off + n * FILTER_FLAG_SIZE
+            fnulls_off + slots * FILTER_FLAG_SIZE
         } else {
             fvals_off
         };
@@ -271,7 +284,7 @@ pub(crate) struct ListLayout {
     pub(crate) end: usize,
 }
 
-#[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))] // test seams
+#[cfg_attr(not(test), allow(dead_code))] // test seams
 pub(crate) fn list_layout(n_in_page: usize, code_bytes: usize, has_filter: bool) -> ListLayout {
     Geometry::new(code_bytes, has_filter).layout(n_in_page)
 }
@@ -307,8 +320,14 @@ pub(crate) struct ListBody {
 }
 
 impl ListBody {
+    #[cfg_attr(not(test), allow(dead_code))] // test seam: the current format
     pub(crate) fn with_capacity(has_filter: bool, code_bytes: usize, records: usize) -> ListBody {
-        let geo = Geometry::new(code_bytes, has_filter);
+        ListBody::for_geometry(Geometry::new(code_bytes, has_filter), records)
+    }
+
+    /// A body in `geo`'s page layout: an index's own, so a rewrite keeps the layout its metapage records.
+    pub(crate) fn for_geometry(geo: Geometry, records: usize) -> ListBody {
+        let has_filter = geo.has_filter;
         let (filter_values, filter_flags) = if has_filter {
             (records, records)
         } else {
@@ -354,34 +373,70 @@ impl ListBody {
         }
     }
 
-    /// The bytes to write at `PageGetContents`: header, padding, then the arrays in order.
+    /// The bytes to write at `PageGetContents`: the header, then each array at its layout offset.
     pub(crate) fn finish(self, next_block: u32) -> Vec<u8> {
-        let end = if self.n == 0 {
-            LIST_HEADER_SIZE
-        } else {
-            self.geo.layout(self.n as usize).end
-        };
-        let mut body = Vec::with_capacity(end);
-        body.extend_from_slice(&next_block.to_le_bytes());
-        body.extend_from_slice(&self.n.to_le_bytes());
+        let layout = self.geo.layout(self.n as usize);
+        let mut body = vec![0u8; layout.end];
+        body[..4].copy_from_slice(&next_block.to_le_bytes());
+        body[4..8].copy_from_slice(&self.n.to_le_bytes());
         if self.n > 0 {
-            body.resize(CODES_OFFSET, 0);
-            for array in [
-                &self.codes,
-                &self.rnorm,
-                &self.dot,
-                &self.rc,
-                &self.pb,
-                &self.tids,
-                &self.fvals,
-                &self.fnulls,
+            for (off, array) in [
+                (layout.codes_off, &self.codes),
+                (layout.rnorm_off, &self.rnorm),
+                (layout.dot_off, &self.dot),
+                (layout.rc_off, &self.rc),
+                (layout.pb_off, &self.pb),
+                (layout.tids_off, &self.tids),
+                (layout.fvals_off, &self.fvals),
+                (layout.fnulls_off, &self.fnulls),
             ] {
-                body.extend_from_slice(array);
+                if !array.is_empty() {
+                    body[off..off + array.len()].copy_from_slice(array);
+                }
             }
         }
-        debug_assert_eq!(body.len(), end);
         body
     }
+}
+
+/// Appends `r` as record `n_in_page` of a format-4 page holding at least one record, in place: its code
+/// bytes in their block, its scalars, `pb`, TID and filter pair in their slots, and the count. The bytes
+/// match a [`ListBody`] of the n + 1 records, so the page needs no rewrite and its WAL is the delta.
+pub(crate) fn append_in_place(contents: &mut [u8], geo: &Geometry, r: &ListRecord<'_>) {
+    assert!(
+        geo.fixed,
+        "pg_pinecone: an in-place append needs format 4's fixed slots"
+    );
+    let n = read_u32(contents, 4) as usize;
+    assert!(
+        0 < n && n < geo.capacity,
+        "pg_pinecone: no slot for an in-place append"
+    );
+    assert_eq!(
+        r.code.len(),
+        geo.code_bytes,
+        "pg_pinecone: record code width"
+    );
+    let l = geo.layout(n + 1);
+    let (block, lane) = (n / geo.lanes, n % geo.lanes);
+    let block_start = l.codes_off + block * geo.block_bytes();
+    for (j, byte) in r.code.iter().enumerate() {
+        contents[block_start + j * geo.lanes + lane] = *byte;
+    }
+    let pb: u32 = r.code.iter().map(|b| b.count_ones()).sum();
+    let mut put =
+        |off: usize, bytes: &[u8]| contents[off..off + bytes.len()].copy_from_slice(bytes);
+    put(l.rnorm_off + n * SCALAR_SIZE, &r.rnorm.to_le_bytes());
+    put(l.dot_off + n * SCALAR_SIZE, &r.dot.to_le_bytes());
+    put(l.rc_off + n * SCALAR_SIZE, &r.rc.to_le_bytes());
+    put(l.pb_off + n * PB_SIZE, &(pb as u16).to_le_bytes());
+    put(l.tids_off + n * TID_SIZE, &r.tid.0.to_le_bytes());
+    put(l.tids_off + n * TID_SIZE + 4, &r.tid.1.to_le_bytes());
+    if geo.has_filter {
+        put(l.fvals_off + n * FILTER_VALUE_SIZE, &r.fval.to_le_bytes());
+        put(l.fnulls_off + n * FILTER_FLAG_SIZE, &[r.fnull as u8]);
+    }
+    put(4, &((n + 1) as u32).to_le_bytes());
 }
 
 /// The scalars of one block, copied out of the page as native values.
@@ -429,6 +484,7 @@ fn region(buf: &[u8], off: usize, len: usize) -> Result<&[u8], String> {
 
 impl<'a> ListPage<'a> {
     /// `buf` is the page's contents (`usable_page_bytes()` long); `code_bytes` is `D / 8`.
+    #[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))] // test seam: the current format
     pub(crate) fn parse(
         buf: &'a [u8],
         code_bytes: usize,
@@ -844,9 +900,9 @@ mod tests {
     }
 
     #[test]
-    fn layout_arrays_follow_each_other_without_gaps() {
+    fn format_3_arrays_follow_each_other_without_gaps() {
         for (code_bytes, has_filter) in [(32, false), (96, true), (128, false), (256, true)] {
-            let geo = Geometry::new(code_bytes, has_filter);
+            let geo = Geometry::new(code_bytes, has_filter).with_fixed_slots(false);
             for n in [1, 2, geo.lanes - 1, geo.lanes, geo.lanes + 1, geo.capacity] {
                 let l = geo.layout(n);
                 let blocks = n.div_ceil(geo.lanes);
@@ -864,9 +920,56 @@ mod tests {
                     l.tids_off + 6 * n
                 };
                 assert_eq!(l.end, end, "n = {n}");
-                assert_eq!(list_layout(n, code_bytes, has_filter).end, end);
             }
             assert_eq!(geo.layout(0).end, LIST_HEADER_SIZE);
+        }
+    }
+
+    #[test]
+    fn format_4_arrays_sit_at_the_offsets_of_a_full_page_whatever_the_count() {
+        for (code_bytes, has_filter) in [(32, false), (96, true), (128, false), (256, true)] {
+            let geo = Geometry::new(code_bytes, has_filter);
+            assert!(geo.fixed);
+            let (full, cap) = (geo.layout(geo.capacity), geo.capacity);
+            assert_eq!(
+                full.rnorm_off,
+                CODES_OFFSET + geo.blocks(cap) * geo.block_bytes()
+            );
+            assert_eq!(full.tids_off, full.pb_off + 2 * cap);
+            assert!(full.end <= USABLE);
+            for n in [1, 2, geo.lanes - 1, geo.lanes, geo.lanes + 1, cap] {
+                let l = geo.layout(n);
+                for (a, b) in [
+                    (l.codes_off, full.codes_off),
+                    (l.rnorm_off, full.rnorm_off),
+                    (l.dot_off, full.dot_off),
+                    (l.rc_off, full.rc_off),
+                    (l.pb_off, full.pb_off),
+                    (l.tids_off, full.tids_off),
+                    (l.fvals_off, full.fvals_off),
+                    (l.fnulls_off, full.fnulls_off),
+                    (l.end, full.end),
+                ] {
+                    assert_eq!(a, b, "n = {n}");
+                }
+                assert_eq!(list_layout(n, code_bytes, has_filter).end, full.end);
+            }
+            assert_eq!(geo.layout(0).end, LIST_HEADER_SIZE);
+        }
+    }
+
+    #[test]
+    fn an_in_place_append_writes_the_bytes_of_a_page_built_with_the_record() {
+        for (code_bytes, has_filter) in [(32, false), (96, true), (128, false), (256, true)] {
+            let geo = Geometry::new(code_bytes, has_filter);
+            for n in [1, geo.lanes - 1, geo.lanes, geo.lanes + 1, geo.capacity - 1] {
+                if n >= geo.capacity {
+                    continue;
+                }
+                let mut page = body_of(n, code_bytes, has_filter, 9);
+                append_in_place(&mut page, &geo, &record_of(n, code_bytes, has_filter));
+                assert_eq!(page, body_of(n + 1, code_bytes, has_filter, 9), "n = {n}");
+            }
         }
     }
 
@@ -877,7 +980,8 @@ mod tests {
                 let geo = Geometry::new(dim / 8, has_filter);
                 assert!(geo.capacity >= 16, "D = {dim}: a block's worth must fit");
                 assert!(geo.layout(geo.capacity).end <= USABLE, "D = {dim}");
-                assert!(geo.layout(geo.capacity + 1).end > USABLE, "D = {dim}");
+                let packed = geo.with_fixed_slots(false);
+                assert!(packed.layout(geo.capacity + 1).end > USABLE, "D = {dim}");
             }
         }
         let engine_max = padded_dim(max_centroid_dimension());
@@ -1015,11 +1119,11 @@ mod tests {
     }
 
     #[test]
-    fn a_small_page_has_the_documented_bytes() {
+    fn a_small_format_3_page_has_the_documented_bytes() {
         let (code_bytes, n) = (32usize, 3usize);
-        let geo = Geometry::new(code_bytes, false);
+        let geo = Geometry::new(code_bytes, false).with_fixed_slots(false);
         assert_eq!(geo.lanes, 32);
-        let mut body = ListBody::with_capacity(false, code_bytes, n);
+        let mut body = ListBody::for_geometry(geo, n);
         for r in 0..n {
             body.push(&ListRecord {
                 code: Cow::Owned((0..code_bytes).map(|j| (r * 16 + j) as u8).collect()),
@@ -1185,13 +1289,15 @@ mod tests {
     fn a_buffer_shorter_than_the_arrays_it_claims_is_refused() {
         let body = body_of(100, 32, false, 0);
         let page = page_with(&body);
-        for len in [LIST_HEADER_SIZE, 40, 500, body.len() - 1] {
+        let geo = Geometry::new(32, false);
+        let needed = geo.layout(100).tids_off + 100 * TID_SIZE;
+        for len in [LIST_HEADER_SIZE, 40, 500, needed - 1] {
             assert!(
                 ListPage::parse(&page.0[..len], 32, false).is_err(),
                 "a {len}-byte buffer cannot hold 100 records"
             );
         }
-        assert!(ListPage::parse(&page.0[..body.len()], 32, false).is_ok());
+        assert!(ListPage::parse(&page.0[..needed], 32, false).is_ok());
     }
 
     /// Everything a reader may do with a page that parsed.

@@ -736,12 +736,12 @@ To move an index created before 0.11.0 to native: `SELECT pinecone.set_engine('d
 ([engine lifecycle](#engine-lifecycle-pineconecreate_index--set_engine--promote_index--demote_index)). The 0.11.0 update
 also deletes the registry rows 0.10.0 kept for HNSW indexes dropped under it, which made `create_index` refuse their tables.
 
-**A native index of an older on-disk format is offline from the restart until `REINDEX`.** A release that changes the format says so in its changelog (0.10.0 writes format 3; under `pg_pinecone` nothing older exists, so this first applies at the next format change): a native index built before it cannot be read by the new library. Per entry point: the planner stops choosing it (one WARNING per backend, naming the index); a scan that is forced, and every `INSERT` into its table, fail with `pg_pinecone index '...' has format version 1 (this build reads 3): REINDEX it` (SQLSTATE 55000); `VACUUM` skips it with a WARNING and completes; `pinecone.index_format()` says `readable = false` and never raises. `ALTER EXTENSION pg_pinecone UPDATE` prints a WARNING listing these indexes. Rebuild them right after the update:
+**A native index of an older on-disk format is offline from the restart until `REINDEX`.** A release that changes the format says so in its changelog (0.10.0 writes format 3; under `pg_pinecone` nothing older exists, so this first applies at the next format change): a native index built before it cannot be read by the new library. Per entry point: the planner stops choosing it (one WARNING per backend, naming the index); a scan that is forced, and every `INSERT` into its table, fail with `pg_pinecone index '...' has format version 1 (this build reads 3 and 4): REINDEX it` (SQLSTATE 55000); `VACUUM` skips it with a WARNING and completes; `pinecone.index_format()` says `readable = false` and never raises. `ALTER EXTENSION pg_pinecone UPDATE` prints a WARNING listing these indexes. Rebuild them right after the update:
 
 ```sql
 SELECT * FROM pinecone.reindex_native_indexes(dry_run => true);   -- (index_name, 'stale'): what it would rebuild
 SELECT * FROM pinecone.reindex_native_indexes();                  -- REINDEX INDEX for each, as the caller: 'rebuilt'
-SELECT * FROM pinecone.index_format('docs_idx');                  -- 3 | t
+SELECT * FROM pinecone.index_format('docs_idx');                  -- 4 | t
 ```
 
 An index dropped or renamed while the call runs (a rebuild takes minutes) comes back `skipped` and the others are rebuilt; any other error aborts the call. The helper is one transaction: each rebuilt index keeps its `AccessExclusiveLock` (and the table a `ShareLock`) until the call returns, so writes to a table with a rebuilt index stay blocked for the rest of the run. To release them one index at a time, run the statements separately (in `psql`, `\gexec` runs each row as its own statement):
@@ -753,6 +753,11 @@ SELECT format('REINDEX INDEX %s', index_name) FROM pinecone.reindex_native_index
 A REINDEX is blocking and rebuilds from the table: about 4 minutes per million 768-d rows (the 0.9.0 box build took 235 s). The new index is calibrated for `target_recall` instead of probing 127 lists and rescoring 1,000 rows at 1M rows (a NOTICE says what it chose and `pinecone.index_calibration()` shows it: [reference](reference.md#native-engine-calibrated-defaults)); the calibration adds about 2 s per million 768-d rows to the rebuild with eight workers. Writes to a table with a native index fail from the restart until that index is rebuilt, so run the update and the REINDEX together, one table at a time with `REINDEX INDEX` if the writers cannot all wait. Remote-mode indexes carry no codes and are unaffected: do not REINDEX them for this (it empties and refills the Pinecone namespace).
 
 Do not update before the restart. With `pg_pinecone` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_pinecone.so"`) and the update rolls back; restart and run it again. Check `status()`, `backup_readiness(tbl)` and one query per lane afterwards. CI runs install, restart, update against the last release on every PR (`upgrade-test`: all lanes against a fake Pinecone, in the window between restart and update too, catalog identical to a fresh install).
+
+**With streaming replicas, upgrade the replicas' library before any `CREATE INDEX` or `REINDEX` on the primary.** A
+standby replays the primary's index pages but reads them with its own library: one older than the format a new build
+writes (format 4 from the release after 0.15.0) refuses that index (`... has format version 4 (this build reads up to 3):
+REINDEX it`, SQLSTATE 55000) and cannot `REINDEX` it, being read-only. Indexes the old library built stay readable by both.
 
 ## Upgrading from pinegres (0.9.0 or earlier)
 

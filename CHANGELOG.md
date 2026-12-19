@@ -12,6 +12,13 @@
   1024 dimensions, more than a 500 MB container's whole budget, so the build was OOM-killed and Postgres
   restarted. The batch is now at most a quarter of the budget, in 4,096-row chunks (at least one). On Railway with a 500 MB limit, 200k x 1024-d
   builds in 77 s with a 160 MB peak.
+- **A native insert logs its record, not its list page.** List pages now give each array room for the page's
+  records at a fixed offset (index format 4), so an insert writes only its record's bytes and the WAL carries
+  those: 321 bytes a row against 4,181 at 256 dimensions. On wiki_dpr 1M x 768-d, appends logged 10.5 KB a row,
+  about 7.0 KB of it index page images (`bench/vector/REPORT-bulk-append-0.15.md`). Format-3 indexes (0.10 to 0.15) keep
+  working as before, logging the page; `REINDEX` moves them to format 4. Same records a page, same scans. Upgrade replicas
+  before any `CREATE INDEX`/`REINDEX` on the primary: an older standby cannot read format 4 ([runbook](docs/runbook.md#upgrading-from-0100-and-later)).
+  The refusal of a newer-format index now has `HINT: REINDEX INDEX <name>`.
 - **`pg_stat_progress_create_index` shows a native build's phase.** The `phase` column reads
   `building index: scanning table`, `sampling table` (bounded path), `training k-means`, `assigning and encoding rows`,
   `calibrating defaults` or `writing index pages`, and `tuples_done` / `tuples_total` count the rows assigned, encoded
