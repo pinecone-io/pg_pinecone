@@ -493,18 +493,13 @@ impl<'a> ExactPass<'a> {
     }
 }
 
-/// What a scan reads, regrouped by list: the build's per-row arrays in list order, and the rotated
-/// centroids, computed once per list when a query first reaches it.
+/// What a scan reads: the build's per-row arrays through its lists (not a copy: at 1.5M x 1024-d a
+/// list-ordered copy was another ~225 MB at the build's peak), and the rotated centroids, computed
+/// once per list when a query first reaches it.
 struct Engine<'a> {
     built: &'a Built<'a>,
     rotation: Rotation,
     words_per_code: usize,
-    list_start: Vec<usize>,
-    rows: Vec<u32>,
-    words: Vec<u64>,
-    dot: Vec<f32>,
-    rnorm: Vec<f32>,
-    rc: Vec<f32>,
     rotated_centroids: Vec<OnceLock<Box<[f32]>>>,
 }
 
@@ -512,39 +507,12 @@ impl<'a> Engine<'a> {
     fn new(built: &'a Built<'a>) -> Engine<'a> {
         let rotation = Rotation::new(built.seed, built.centroids[0].len());
         let words_per_code = rotation.padded() / 64;
-        let total: usize = built.lists.iter().map(Vec::len).sum();
-        let mut engine = Engine {
+        Engine {
             built,
             words_per_code,
-            list_start: Vec::with_capacity(built.lists.len() + 1),
-            rows: Vec::with_capacity(total),
-            words: Vec::with_capacity(total * words_per_code),
-            dot: Vec::with_capacity(total),
-            rnorm: Vec::with_capacity(total),
-            rc: Vec::with_capacity(total),
             rotated_centroids: built.centroids.iter().map(|_| OnceLock::new()).collect(),
             rotation,
-        };
-        let code_bytes = words_per_code * 8;
-        for list in built.lists {
-            engine.list_start.push(engine.rows.len());
-            for &row in list {
-                let at = row as usize;
-                engine.rows.push(row);
-                let code = &built.codes[at * code_bytes..(at + 1) * code_bytes];
-                engine.words.extend(
-                    code.as_chunks::<8>()
-                        .0
-                        .iter()
-                        .map(|w| u64::from_le_bytes(*w)),
-                );
-                engine.dot.push(built.dot[at]);
-                engine.rnorm.push(built.rnorm[at]);
-                engine.rc.push(built.rc[at]);
-            }
         }
-        engine.list_start.push(engine.rows.len());
-        engine
     }
 
     fn rotated_centroid(&self, list: usize) -> &[f32] {
@@ -578,7 +546,7 @@ impl QueryScan {
     fn new(engine: &Engine, query: Query, truth: Vec<u32>) -> QueryScan {
         let built = engine.built;
         let mut ranked: Vec<(u32, f32)> = (0..built.centroids.len())
-            .filter(|&l| engine.list_start[l] < engine.list_start[l + 1])
+            .filter(|&l| !built.lists[l].is_empty())
             .map(|l| {
                 (
                     l as u32,
@@ -635,16 +603,20 @@ impl QueryScan {
                 &built.centroids[list],
                 engine.rotated_centroid(list),
             );
-            let words = engine.words_per_code;
-            for slot in engine.list_start[list]..engine.list_start[list + 1] {
-                let row = engine.rows[slot];
+            let code_bytes = engine.words_per_code * 8;
+            let mut code = vec![0u64; engine.words_per_code];
+            for &row in &built.lists[list] {
                 if Some(row) == self.leave_out {
                     continue;
                 }
-                let code = &engine.words[slot * words..(slot + 1) * words];
-                let key =
-                    self.scorer
-                        .key(code, engine.dot[slot], engine.rnorm[slot], engine.rc[slot]);
+                let at = row as usize;
+                let bytes = &built.codes[at * code_bytes..(at + 1) * code_bytes];
+                for (word, le) in code.iter_mut().zip(bytes.as_chunks::<8>().0) {
+                    *word = u64::from_le_bytes(*le);
+                }
+                let key = self
+                    .scorer
+                    .key(&code, built.dot[at], built.rnorm[at], built.rc[at]);
                 self.best.push((key, row));
                 if self.best.len() >= 2 * keep {
                     self.prune(keep);

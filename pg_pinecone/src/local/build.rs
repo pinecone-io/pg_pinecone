@@ -1127,12 +1127,13 @@ fn kmeans_sample_rows(budget: Option<u64>, dim: usize) -> usize {
 
 const MIN_BOUNDED_SAMPLE: usize = 10_000;
 
-/// Rows the bounded scan buffers before it encodes them: their vectors at most a quarter of the budget
-/// (a fixed 65,536 rows was 268 MB at 1024-d, past a 500 MB container's whole budget), at least
-/// `MIN_STREAM_BATCH` so the encoding threads still get work. Whole chunks, as `ChunkedRows` allocates.
+/// Rows the bounded scan buffers before it encodes them: their vectors at most a sixteenth of the
+/// budget, which the per-row state needs (a fixed 65,536 rows was 268 MB at 1024-d, past a 500 MB
+/// container's whole budget), at least `MIN_STREAM_BATCH` so the encoding threads still get work.
+/// Whole chunks, as `ChunkedRows` allocates.
 fn stream_batch_rows(budget: Option<u64>, dim: usize) -> usize {
     budget.map_or(ASSIGN_BATCH_ROWS, |b| {
-        let rows = (b / 4 / (dim as u64 * 4)) as usize;
+        let rows = (b / 16 / (dim as u64 * 4)) as usize;
         (rows / CHUNK_ROWS * CHUNK_ROWS).clamp(MIN_STREAM_BATCH, ASSIGN_BATCH_ROWS)
     })
 }
@@ -1261,6 +1262,7 @@ unsafe fn ambuild_bounded(
             (None, None) => (Vec::new(), Vec::new()),
         };
     drop(for_queries);
+    release_freed_memory();
     phases.next("scan");
 
     let rotation = Rotation::new(seed, dim);
@@ -1361,6 +1363,20 @@ unsafe fn ambuild_bounded(
     phases.finish();
 
     Some((total as f64, total as f64))
+}
+
+/// Returns the samples' freed pages to the OS: glibc keeps freed heap memory, and the scan's per-row
+/// state lands in fresh allocations, so the samples would otherwise stay resident through the scan
+/// (1.5M x 1024-d under 1 GB: ~175 MB).
+fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        malloc_trim(0);
+    }
 }
 
 /// The sample the defaults are calibrated on (the `drawn` queries, else table rows), and what it
@@ -1758,14 +1774,15 @@ mod tests {
     }
 
     #[test]
-    fn the_bounded_scan_buffers_at_most_a_quarter_of_the_budget() {
+    fn the_bounded_scan_buffers_at_most_a_sixteenth_of_the_budget() {
         assert_eq!(stream_batch_rows(None, 768), ASSIGN_BATCH_ROWS);
         assert_eq!(stream_batch_rows(Some(64 << 30), 768), ASSIGN_BATCH_ROWS);
-        let budget = 250_000_000;
+        let budget = 1_000_000_000;
         let rows = stream_batch_rows(Some(budget), 1024);
-        assert!(rows * 1024 * 4 <= budget as usize / 4, "{rows} rows");
+        assert!(rows * 1024 * 4 <= budget as usize / 16, "{rows} rows");
         assert!(rows > MIN_STREAM_BATCH);
         assert_eq!(rows % CHUNK_ROWS, 0);
+        assert_eq!(stream_batch_rows(Some(250_000_000), 1024), MIN_STREAM_BATCH);
         assert_eq!(stream_batch_rows(Some(1 << 20), 2048), MIN_STREAM_BATCH);
     }
 
