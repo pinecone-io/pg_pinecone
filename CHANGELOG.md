@@ -19,6 +19,8 @@
   17.12+/18.7+ headers: the Docker images and source builds on a patched minor have it; the Linux release tarballs,
   built against each major's .0 headers so they load on every minor, do not. pg_pinecone was not exposed either
   way: it passes no composite arguments and reads rows through SPI.
+- **Tests and PGXN metadata target pgvector 1.0.0.** The Docker images already ship it (their
+  `pgvector/pgvector` base); `install-pgvector.sh` and `META.json`'s recommended version move from 0.8.6. No code change.
 
 ## 0.15.0 — 2026-12-14
 
