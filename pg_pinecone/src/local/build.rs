@@ -1395,16 +1395,19 @@ fn calibrate_defaults(
     run: impl FnOnce(&calibrate::Built, &calibrate::Settings, &dyn Fn()) -> Option<calibrate::Outcome>,
 ) -> Option<calibrate::Outcome> {
     let started = std::time::Instant::now();
-    let built = calibrate::Built {
-        metric,
-        seed,
-        kernel: super::scan::kernel_for_scan(),
-        centroids: &km.centroids,
+    let arrays = calibrate::RowArrays {
         lists,
         codes: &assigned.codes,
         rnorm: &assigned.rnorm,
         dot: &assigned.dot,
         rc: &assigned.rc,
+    };
+    let built = calibrate::Built {
+        metric,
+        seed,
+        kernel: super::scan::kernel_for_scan(),
+        centroids: &km.centroids,
+        lists: &arrays,
     };
     let pinned_pool =
         (opts.rescore_multiplier > 0).then(|| opts.rescore_multiplier * ASSUMED_TOP_K as u32);
