@@ -3319,6 +3319,8 @@ mod tests {
         assert_eq!(still_there, 20, "table must survive the injection attempt");
     }
 
+    // PG19 removed `standard_conforming_strings = off`.
+    #[cfg(not(feature = "pg19"))]
     #[pg_test]
     fn topk_filter_backslash_value_is_safe_when_scs_is_off() {
         create_extension_vector();
@@ -19777,6 +19779,8 @@ mod tests {
                 index: idx.as_ptr(),
                 heaprel: heap.as_ptr(),
                 analyze_only: false,
+                #[cfg(feature = "pg19")]
+                is_autovacuum: false,
                 report_progress: false,
                 estimated_count: false,
                 message_level: pg_sys::DEBUG2 as i32,
@@ -49136,7 +49140,7 @@ mod tests {
                     pg_sys::ReadBufferMode::RBM_NORMAL,
                     std::ptr::null_mut(),
                 );
-                pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+                pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
                 let contents = pg_sys::PageGetContents(pg_sys::BufferGetPage(buffer)) as *const u8;
                 let buf = std::slice::from_raw_parts(
                     contents,
@@ -52713,7 +52717,7 @@ pub mod pg_test {
             "full_page_writes = off",
         ];
         // PG17 does not know `io_method` and would not start.
-        #[cfg(feature = "pg18")]
+        #[cfg(any(feature = "pg18", feature = "pg19"))]
         opts.push("io_method = 'sync'");
         // `scripts/smoke.sh` runs `live_worker_drain` as its own isolated
         // `cargo pgrx test` invocation (a fresh cluster, one test), so it's

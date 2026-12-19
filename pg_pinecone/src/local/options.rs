@@ -378,6 +378,7 @@ unsafe fn string_option(base: *const u8, offset: i32) -> Option<String> {
 /// since that invariant lives in Postgres's relcache plumbing, not in this
 /// module's control.
 pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mut pg_sys::bytea {
+    // `isset_offset` exists in PG 18 only (added in 18, removed in 19): keep its cfg `pg18`, not `any(pg18, pg19)`.
     const TAB: &[pg_sys::relopt_parse_elt] = &[
         pg_sys::relopt_parse_elt {
             optname: c"mode".as_ptr(),

@@ -34,12 +34,12 @@ the upgrade path consistent across releases.
 This section is for contributors a maintainer has asked to open a pull request. To install
 pg_pinecone and use it, follow the [quickstart](https://docs.pinecone.io/guides/pg-pinecone/quickstart) instead.
 
-You need PostgreSQL 17 or 18, Rust, ICU's headers (`libicu-dev` on Debian/Ubuntu), and
+You need PostgreSQL 17, 18 or 19, Rust, ICU's headers (`libicu-dev` on Debian/Ubuntu), and
 [cargo-pgrx](https://github.com/pgcentralfoundation/pgrx) 0.19.5:
 
 ```bash
 cargo install cargo-pgrx --version 0.19.5 --locked
-cargo pgrx init --pg17=download          # or point --pg17/--pg18 at an existing pg_config
+cargo pgrx init --pg17=download          # or point --pg17/--pg18/--pg19 at an existing pg_config
 ./scripts/install-pgvector.sh            # pgvector into the pgrx-managed Postgres
 ```
 
@@ -47,7 +47,7 @@ Before you push:
 
 ```bash
 cargo test -p pg_pinecone-client            # client crate, no Postgres
-cd pg_pinecone && cargo pgrx test pg17      # extension tests (pg18 likewise)
+cd pg_pinecone && cargo pgrx test pg17      # extension tests (pg18, pg19 likewise)
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 ```
 
