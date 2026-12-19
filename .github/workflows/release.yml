@@ -275,8 +275,9 @@ jobs:
           version="${RELEASE_TAG#v}"
           pkg=$(find target -type d -name 'pg_pinecone-pg${{ matrix.pg }}' | head -1)
           if [ -z "$pkg" ]; then echo "package dir not found" >&2; exit 1; fi
-          # A Linux library that needs a newer minor's symbols would not load on an older one.
-          if [ "${{ matrix.os }}" = linux ] && find "$pkg" -name pg_pinecone.so -exec nm -D --undefined-only {} \; \
+          # A Linux library that needs a newer minor's symbols would not load on an older one. These two
+          # arrived in 17.12 and 18.7; 19.0 already has them.
+          if [ "${{ matrix.os }}" = linux ] && [ "${{ matrix.pg }}" != 19 ] && find "$pkg" -name pg_pinecone.so -exec nm -D --undefined-only {} \; \
               | grep -wE 'heap_datum_check|DatumGetHeapTupleHeader'; then
             echo "the library references symbols newer than the .0 headers" >&2; exit 1
           fi
