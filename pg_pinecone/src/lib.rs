@@ -20936,6 +20936,74 @@ mod tests {
         );
     }
 
+    /// A bounded build that holds its rows in memory, one that spills them from the start and one that
+    /// spills partway through the scan write the same pages and calibrate the same, with and without a
+    /// filter column.
+    #[pg_test]
+    fn am_local_bounded_build_pages_do_not_depend_on_where_the_rows_are_held() {
+        use std::sync::atomic::Ordering;
+        install_am_opclasses();
+        Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect").expect("pageinspect");
+        let table = "am_local_bounded_held";
+        let dim = 32;
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}), tenant int)"
+        ))
+        .expect("create table");
+        bulk_insert_vectors(table, &deterministic_clustered_vectors(13, 20_000, dim, 20));
+        Spi::run(&format!(
+            "UPDATE {table} SET tenant = CASE WHEN id % 11 = 0 THEN NULL ELSE (id % 7)::int END"
+        ))
+        .expect("tenant");
+        Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+
+        // `estimate` stands in for the sample's row count: 0 keeps the rows in memory until the
+        // allowance moves them, partway through the scan.
+        let build = |filter: &str, allowance: u64, estimate: usize| -> (String, String) {
+            crate::local::build::FORCE_BOUNDED.store(true, Ordering::Relaxed);
+            crate::local::build::FORCE_BATCH_ROWS.store(4_096, Ordering::Relaxed);
+            crate::local::build::FORCE_ALLOWANCE.store(allowance, Ordering::Relaxed);
+            crate::local::build::FORCE_ROWS_ESTIMATE.store(estimate, Ordering::Relaxed);
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops{filter}) \
+                 WITH (mode = 'local', seed = 7, small_n_threshold = 1000)"
+            ))
+            .expect("create index");
+            crate::local::build::FORCE_ROWS_ESTIMATE.store(usize::MAX, Ordering::Relaxed);
+            crate::local::build::FORCE_ALLOWANCE.store(u64::MAX, Ordering::Relaxed);
+            crate::local::build::FORCE_BATCH_ROWS.store(0, Ordering::Relaxed);
+            crate::local::build::FORCE_BOUNDED.store(false, Ordering::Relaxed);
+            // Page bodies only: the header's LSN differs from build to build.
+            let pages = Spi::get_one::<String>(&format!(
+                "SELECT md5(string_agg(md5(substring(get_raw_page('{table}_idx', g::int) from 25)), \
+                 '' ORDER BY g)) FROM generate_series(0, pg_relation_size('{table}_idx') / 8192 - 1) g"
+            ))
+            .expect("digest")
+            .expect("a digest");
+            let calibration = Spi::get_one::<String>(&format!(
+                "SELECT row(c.*)::text FROM pinecone.index_calibration('{table}_idx'::regclass) c"
+            ))
+            .expect("calibration")
+            .expect("a row");
+            Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop index");
+            (pages, calibration)
+        };
+
+        for filter in ["", ", tenant"] {
+            let in_memory = build(filter, u64::MAX - 1, usize::MAX);
+            assert_eq!(
+                build(filter, 0, usize::MAX),
+                in_memory,
+                "spilled from the start, filter {filter:?}"
+            );
+            assert_eq!(
+                build(filter, 500_000, 0),
+                in_memory,
+                "spilled partway, filter {filter:?}"
+            );
+        }
+    }
+
     /// The bounded scan's batch size only decides when it encodes: 4,096-row batches write the pages
     /// 65,536-row batches do.
     #[pg_test]
