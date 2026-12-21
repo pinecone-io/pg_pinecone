@@ -1024,6 +1024,12 @@ impl Held {
     /// page cache can't be reclaimed before the OOM killer acts. The move stays for a low estimate.
     fn new(n_lists: usize, code_bytes: usize, allowance: Option<u64>, rows: usize) -> Held {
         if allowance.is_some_and(|limit| rows as u64 * held_row_bytes(code_bytes) > limit) {
+            notice!(
+                "pg_pinecone: the build's rows (about {:.2} GB) exceed its memory allowance, so it \
+                 holds them in a temp file of about {:.2} GB",
+                rows as f64 * held_row_bytes(code_bytes) as f64 / 1e9,
+                rows as f64 * spill::record_bytes(code_bytes) as f64 / 1e9
+            );
             return Held::Spilled(Spill::new(TempFile::new(), n_lists, code_bytes));
         }
         Held::Memory {
