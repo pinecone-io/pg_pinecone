@@ -32,7 +32,7 @@ pub(crate) const SAMPLE_ROW_DIVISOR: usize = 50;
 /// Sample queries times rows for the exact pass: 200 over a million, 1.7 s with 8 workers at 768-d.
 pub(crate) const TRUTH_BUDGET: u64 = 200_000_000;
 pub(crate) const NPROBE_GRID: [u32; 10] = [8, 12, 16, 25, 37, 50, 75, 100, 150, 200];
-pub(crate) const POOL_GRID: [u32; 6] = [100, 200, 300, 500, 1000, 2000];
+pub(crate) const POOL_GRID: [u32; 7] = [100, 200, 300, 500, 1000, 1500, 2000];
 /// One rescored row in scanned codes; measured 55 (`STORAGE PLAIN`) to 170 (TOAST) at 768-d.
 pub(crate) const RESCORE_COST: f64 = 100.0;
 pub(crate) const BEST_EFFORT_SLACK: f64 = 0.005;
@@ -1117,6 +1117,27 @@ mod tests {
             (25, 300, true)
         );
         assert_eq!(scanned, [8, 12, 16, 25]);
+    }
+
+    #[test]
+    fn a_pool_of_1000_that_misses_the_goal_steps_to_1500_not_2000() {
+        let recall = |_nprobe: u32, pool: u32| match pool {
+            ..1000 => 900,
+            1000 => 955,
+            1500 => 970,
+            _ => 978,
+        };
+        let (chosen, _) = run_search_for(
+            Aim::of(0.95),
+            &nprobe_levels(1_225),
+            &POOL_GRID,
+            1_224.0,
+            recall,
+        );
+        assert_eq!(
+            (chosen.nprobe, chosen.pool, chosen.reached),
+            (8, 1500, true)
+        );
     }
 
     #[test]
