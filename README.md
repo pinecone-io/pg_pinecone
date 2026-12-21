@@ -57,7 +57,7 @@ Install it one of six ways:
   (add `-c shared_preload_libraries=pg_pinecone` for the `remote` engine).
   The same images, with their signatures, are on Hugging Face as
   [`cr.hf.co/pinecone/pg_pinecone`](https://huggingface.co/containers/pinecone/pg_pinecone).
-- **PGXN**: with Rust, cargo-pgrx 0.19.5, ICU's headers, and the [PGXN client](https://pgxn.github.io/pgxnclient/),
+- **PGXN**: with Rust, cargo-pgrx 0.20.1, ICU's headers, and the [PGXN client](https://pgxn.github.io/pgxnclient/),
   `pgxn install pg_pinecone` builds the [PGXN release](https://pgxn.org/dist/pg_pinecone/) for the
   `pg_config` on your `PATH`.
 - **Homebrew** (Homebrew's `postgresql@18`): `brew install pinecone-io/tap/pgpinecone` builds it from
@@ -107,14 +107,14 @@ Short, runnable SQL and app examples in this repository: [examples/](examples/) 
 
 ## Build from source
 
-pg_pinecone is built with [pgrx](https://github.com/pgcentralfoundation/pgrx). You need a Rust
-toolchain, the headers of the Postgres you're building for (`pg_config` on your `PATH`, or
+pg_pinecone is built with [pgrx](https://github.com/pgcentralfoundation/pgrx). You need Rust 1.99.1
+or later, the headers of the Postgres you're building for (`pg_config` on your `PATH`, or
 pass its path to `--pg-config`), and ICU's headers (`libicu-dev` on Debian/Ubuntu, `libicu-devel` on RHEL).
 
 ```bash
 git clone https://github.com/pinecone-io/pg_pinecone.git
 cd pg_pinecone/pg_pinecone
-cargo install cargo-pgrx --version 0.19.5 --locked
+cargo install cargo-pgrx --version 0.20.1 --locked
 cargo pgrx init --pg17 "$(which pg_config)"   # --pg18 / --pg19 for PostgreSQL 18 / 19
 cargo pgrx install --release                  # builds and installs into that Postgres
 ```

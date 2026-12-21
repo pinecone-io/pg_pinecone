@@ -331,7 +331,7 @@ pub(crate) fn wipe_partitions(
 ) -> Result<usize, ClientError> {
     let partitions = partitions_of(relid, lane);
     for (_, namespace) in &partitions {
-        pgrx::check_for_interrupts!();
+        pgrx::check_for_interrupts();
         match lane {
             Lane::Vector => client.delete_namespace(index, namespace),
             Lane::Docs => client.delete_docs(&DeleteDocsRequest {

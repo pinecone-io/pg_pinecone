@@ -100,7 +100,7 @@ pub(crate) fn promote(
     let index_name = index_name
         .map(str::to_string)
         .or_else(|| row.index_name.clone())
-        .unwrap_or_else(|| default_index_name(tbl.namespace(), tbl.name()));
+        .unwrap_or_else(|| default_index_name(&tbl.namespace(), &tbl.name()));
     let namespace = namespace
         .map(str::to_string)
         .or_else(|| row.namespace.clone())
@@ -1662,8 +1662,7 @@ unsafe fn scan_locked_page(
                 offnum += 1;
                 continue; // unused, dead, or a redirect — no tuple data to read.
             }
-            let mut tid = pg_sys::ItemPointerData::default();
-            pgrx::itemptr::item_pointer_set_all(&mut tid, block, offnum);
+            let tid = crate::am::tid_of((block, offnum));
             let mut tuple = pg_sys::HeapTupleData {
                 t_len: (*lp).lp_len(),
                 t_self: tid,
@@ -1712,8 +1711,7 @@ unsafe fn scan_locked_page(
                 offnum += 1;
                 continue;
             }
-            let mut root_tid = pg_sys::ItemPointerData::default();
-            pgrx::itemptr::item_pointer_set_all(&mut root_tid, block, root_offnum);
+            let root_tid = crate::am::tid_of((block, root_offnum));
             out.push(Vector {
                 id: crate::am::tid_to_id(root_tid),
                 values: crate::am::parse_vector(datum),
