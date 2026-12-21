@@ -113,25 +113,37 @@ impl<B: Blocks> Spill<B> {
         }
     }
 
-    pub(crate) fn code_bytes(&self) -> usize {
-        self.code_bytes
-    }
-
     pub(crate) fn rows(&self) -> usize {
         self.lists.iter().map(|l| l.count as usize).sum()
     }
 
-    pub(crate) fn read_list(&self, list: usize, out: &mut Vec<u8>) {
+    /// `list`'s records `from..from + max` in push order, one block resident at a time.
+    pub(crate) fn each_record(
+        &self,
+        list: usize,
+        from: usize,
+        max: usize,
+        each: &mut dyn FnMut(&Spilled<'_>),
+    ) {
         let l = &self.lists[list];
-        let used = self.per_block * record_bytes(self.code_bytes);
-        out.clear();
-        out.reserve(l.count as usize * record_bytes(self.code_bytes));
+        let (rec, per_block) = (record_bytes(self.code_bytes), self.per_block);
+        let end = from.saturating_add(max).min(l.count as usize);
         let mut block = vec![0u8; BLOCK];
-        for &at in &l.written {
-            self.blocks.read(at, &mut block);
-            out.extend_from_slice(&block[..used]);
+        let mut at = from;
+        while at < end {
+            let (b, within) = (at / per_block, at % per_block);
+            let take = (per_block - within).min(end - at);
+            let bytes: &[u8] = if b < l.written.len() {
+                self.blocks.read(l.written[b], &mut block);
+                &block[within * rec..(within + take) * rec]
+            } else {
+                &l.tail[within * rec..(within + take) * rec]
+            };
+            for s in self.records(bytes) {
+                each(&s);
+            }
+            at += take;
         }
-        out.extend_from_slice(&l.tail);
     }
 
     pub(crate) fn records<'a>(&self, raw: &'a [u8]) -> impl Iterator<Item = Spilled<'a>> {
@@ -173,15 +185,8 @@ impl<B: Blocks> Lists for Spill<B> {
         self.lists[list].count as usize
     }
 
-    fn load(&self, list: usize, out: &mut ListData) {
-        let mut raw = Vec::new();
-        self.read_list(list, &mut raw);
-        out.rows.clear();
-        out.words.clear();
-        out.dot.clear();
-        out.rnorm.clear();
-        out.rc.clear();
-        for s in self.records(&raw) {
+    fn load(&self, list: usize, from: usize, max: usize, out: &mut ListData) {
+        self.each_record(list, from, max, &mut |s| {
             out.rows.push(s.row);
             out.words.extend(
                 s.record
@@ -194,7 +199,7 @@ impl<B: Blocks> Lists for Spill<B> {
             out.dot.push(s.record.dot);
             out.rnorm.push(s.record.rnorm);
             out.rc.push(s.record.rc);
-        }
+        });
     }
 }
 
@@ -250,16 +255,11 @@ mod tests {
             !spill.blocks.0.borrow().is_empty(),
             "premise: full blocks were written"
         );
-        let mut raw = Vec::new();
         for list in 0..3 {
-            spill.read_list(list, &mut raw);
-            let rows: Vec<u32> = spill.records(&raw).map(|s| s.row).collect();
-            let expected: Vec<u32> = (0..n).filter(|&r| lists_of(r) == list).collect();
-            assert_eq!(rows, expected, "list {list}");
-            assert_eq!(spill.len(list), expected.len());
-            for s in spill.records(&raw) {
+            let mut rows = Vec::new();
+            spill.each_record(list, 0, usize::MAX, &mut |s| {
                 let want = record(s.row, code_bytes);
-                let got = s.record;
+                let got = &s.record;
                 assert_eq!(got.code, want.code);
                 assert_eq!(
                     (got.rnorm, got.dot, got.rc, got.tid, got.fval, got.fnull),
@@ -267,6 +267,16 @@ mod tests {
                         want.rnorm, want.dot, want.rc, want.tid, want.fval, want.fnull
                     )
                 );
+                rows.push(s.row);
+            });
+            let expected: Vec<u32> = (0..n).filter(|&r| lists_of(r) == list).collect();
+            assert_eq!(rows, expected, "list {list}");
+            assert_eq!(spill.len(list), expected.len());
+            for (from, max) in [(0, 1), (3, 50), (49, 2), (50, 51), (expected.len() - 1, 9)] {
+                let mut part = Vec::new();
+                spill.each_record(list, from, max, &mut |s| part.push(s.row));
+                let want: Vec<u32> = expected.iter().copied().skip(from).take(max).collect();
+                assert_eq!(part, want, "list {list} from {from} max {max}");
             }
         }
     }
@@ -279,8 +289,11 @@ mod tests {
             spill.push(0, row, &record(row, code_bytes));
         }
         let mut data = ListData::default();
-        spill.load(0, &mut data);
+        spill.load(0, 0, usize::MAX, &mut data);
         assert_eq!(data.rows, vec![0, 1, 2, 3, 4]);
+        let mut part = ListData::default();
+        spill.load(0, 3, 10, &mut part);
+        assert_eq!(part.rows, vec![3, 4]);
         assert_eq!(data.words.len(), 5 * 2);
         let first = record(0, code_bytes);
         assert_eq!(

@@ -866,9 +866,7 @@ unsafe fn write_clustered(
             if count == 0 {
                 continue;
             }
-            source.with_list(i, &mut |records| {
-                write_list_pages(index, code_bytes, has_filter, list_heads[i], records)
-            });
+            write_list_pages(index, code_bytes, has_filter, list_heads[i], source, i);
             written += count;
             report_tuples(written, total);
         }
@@ -1005,24 +1003,31 @@ impl Stream<'_> {
     }
 }
 
-/// The bounded scan's per-row records: in memory while they fit `allowance`, else in a temp file
-/// (the table's rows then cost the build ~nothing in memory, but their size in temp disk).
-enum Held {
-    Memory {
-        assigned: Assigned,
-        collected: Vec<CollectedRow>,
-        n_lists: usize,
-        code_bytes: usize,
-        allowance: Option<u64>,
-    },
-    Spilled(Spill<TempFile>),
+/// The bounded scan's per-row records: the first rows in memory while they fit `allowance`, every
+/// row after them in a temp file. Rows already held stay held: moving them would write them in one
+/// burst, and on a small container that burst's dirty page cache can't be reclaimed before the OOM
+/// killer acts. Every held row precedes every spilled one, so a list read as its held rows, then its
+/// spilled ones, is in scan order.
+struct Held {
+    assigned: Assigned,
+    collected: Vec<CollectedRow>,
+    spill: Option<Spill<TempFile>>,
+    n_lists: usize,
+    code_bytes: usize,
+    allowance: Option<u64>,
 }
 
 impl Held {
-    /// Spills from the first row when the sample's row count says the rows will pass `allowance`:
-    /// moving rows already held writes them in one burst, and on a small container the burst's dirty
-    /// page cache can't be reclaimed before the OOM killer acts. The move stays for a low estimate.
+    /// Spills from the first row when the sample's row count says the rows will pass `allowance`.
     fn new(n_lists: usize, code_bytes: usize, allowance: Option<u64>, rows: usize) -> Held {
+        let mut held = Held {
+            assigned: Assigned::with_capacity(0, code_bytes),
+            collected: Vec::new(),
+            spill: None,
+            n_lists,
+            code_bytes,
+            allowance,
+        };
         if allowance.is_some_and(|limit| rows as u64 * held_row_bytes(code_bytes) > limit) {
             notice!(
                 "pg_pinecone: the build's rows (about {:.2} GB) exceed its memory allowance, so it \
@@ -1030,56 +1035,113 @@ impl Held {
                 rows as f64 * held_row_bytes(code_bytes) as f64 / 1e9,
                 rows as f64 * spill::record_bytes(code_bytes) as f64 / 1e9
             );
-            return Held::Spilled(Spill::new(TempFile::new(), n_lists, code_bytes));
+            held.spill = Some(Spill::new(TempFile::new(), n_lists, code_bytes));
         }
-        Held::Memory {
-            assigned: Assigned::with_capacity(0, code_bytes),
-            collected: Vec::new(),
-            n_lists,
-            code_bytes,
-            allowance,
-        }
+        held
     }
 
     fn rows(&self) -> usize {
-        match self {
-            Held::Memory { collected, .. } => collected.len(),
-            Held::Spilled(spill) => spill.rows(),
-        }
+        self.collected.len() + self.spill.as_ref().map_or(0, Spill::rows)
     }
 
     fn add(&mut self, a: Assigned, collected_rows: &[CollectedRow]) {
-        match self {
-            Held::Memory {
-                assigned,
-                collected,
-                code_bytes,
-                allowance,
-                n_lists,
-            } => {
-                assigned.append(a);
-                collected.extend_from_slice(collected_rows);
-                let bytes = collected.len() as u64 * held_row_bytes(*code_bytes);
-                if allowance.is_some_and(|limit| bytes > limit) {
-                    let (n_lists, code_bytes) = (*n_lists, *code_bytes);
-                    let mut spill = Spill::new(TempFile::new(), n_lists, code_bytes);
-                    let assigned = std::mem::replace(assigned, Assigned::with_capacity(0, 0));
-                    let collected = std::mem::take(collected);
-                    spill_rows(&mut spill, 0, &assigned, &collected, code_bytes);
-                    drop((assigned, collected));
-                    release_freed_memory();
-                    notice!(
-                        "pg_pinecone: the build's rows passed its memory allowance at {} rows, so it \
-                         holds them in a temp file of about {:.2} GB",
-                        spill.rows(),
-                        spill.rows() as f64 * spill::record_bytes(code_bytes) as f64 / 1e9
-                    );
-                    *self = Held::Spilled(spill);
-                }
-            }
-            Held::Spilled(spill) => {
-                let (first, code_bytes) = (spill.rows() as u32, spill.code_bytes());
-                spill_rows(spill, first, &a, collected_rows, code_bytes);
+        if let Some(spill) = &mut self.spill {
+            let first = (self.collected.len() + spill.rows()) as u32;
+            spill_rows(spill, first, &a, collected_rows, self.code_bytes);
+            return;
+        }
+        self.assigned.append(a);
+        self.collected.extend_from_slice(collected_rows);
+        let bytes = self.collected.len() as u64 * held_row_bytes(self.code_bytes);
+        if self.allowance.is_some_and(|limit| bytes > limit) {
+            notice!(
+                "pg_pinecone: the build's rows passed its memory allowance at {} rows, so it writes \
+                 the rest to a temp file",
+                self.collected.len()
+            );
+            self.spill = Some(Spill::new(TempFile::new(), self.n_lists, self.code_bytes));
+        }
+    }
+}
+
+/// [`Held`] read list by list: its held rows through `lists`, then its spilled ones.
+struct HeldLists<'a> {
+    held: &'a Held,
+    lists: Vec<Vec<u32>>,
+}
+
+impl HeldLists<'_> {
+    fn memory(&self) -> ListSource<'_> {
+        ListSource {
+            lists: &self.lists,
+            collected: &self.held.collected,
+            assigned: &self.held.assigned,
+            code_bytes: self.held.code_bytes,
+        }
+    }
+
+    fn arrays(&self) -> calibrate::RowArrays<'_> {
+        let a = &self.held.assigned;
+        calibrate::RowArrays {
+            lists: &self.lists,
+            codes: &a.codes,
+            rnorm: &a.rnorm,
+            dot: &a.dot,
+            rc: &a.rc,
+        }
+    }
+}
+
+impl calibrate::Lists for HeldLists<'_> {
+    fn count(&self) -> usize {
+        self.lists.len()
+    }
+
+    fn len(&self, list: usize) -> usize {
+        self.lists[list].len()
+            + self
+                .held
+                .spill
+                .as_ref()
+                .map_or(0, |s| calibrate::Lists::len(s, list))
+    }
+
+    fn load(&self, list: usize, from: usize, max: usize, out: &mut calibrate::ListData) {
+        let held = self.lists[list].len();
+        let before = out.rows.len();
+        self.arrays().load(list, from, max, out);
+        let taken = out.rows.len() - before;
+        if let Some(spill) = &self.held.spill
+            && taken < max
+        {
+            spill.load(list, from.saturating_sub(held), max - taken, out);
+        }
+    }
+}
+
+impl Records for HeldLists<'_> {
+    fn list_len(&self, list: usize) -> usize {
+        calibrate::Lists::len(self, list)
+    }
+
+    fn total(&self) -> usize {
+        self.held.rows()
+    }
+
+    fn each_record(&self, list: usize, each: &mut dyn FnMut(&ListRecord<'_>)) {
+        self.memory().each_record(list, each);
+        if let Some(spill) = &self.held.spill {
+            spill.each_record(list, 0, usize::MAX, &mut |s| each(&s.record));
+        }
+    }
+
+    fn filter_values(&self, each: &mut dyn FnMut(i64, bool)) {
+        self.memory().filter_values(each);
+        if let Some(spill) = &self.held.spill {
+            for list in 0..self.lists.len() {
+                spill.each_record(list, 0, usize::MAX, &mut |s| {
+                    each(s.record.fval, s.record.fnull)
+                });
             }
         }
     }
@@ -1520,54 +1582,22 @@ unsafe fn ambuild_bounded(
             },
         )
     };
-    match &held {
-        Held::Memory {
-            assigned,
-            collected,
-            code_bytes,
-            ..
-        } => {
-            let lists = lists_of(assigned, km.centroids.len());
-            let calibration = calibrate_with(&calibrate::RowArrays {
-                lists: &lists,
-                codes: &assigned.codes,
-                rnorm: &assigned.rnorm,
-                dot: &assigned.dot,
-                rc: &assigned.rc,
-            });
-            phases.next("write");
-            let source = ListSource {
-                lists: &lists,
-                collected,
-                assigned,
-                code_bytes: *code_bytes,
-            };
-            unsafe {
-                write_clustered(
-                    shape,
-                    seed,
-                    &km,
-                    &source,
-                    calibration.as_ref(),
-                    queries_source,
-                )
-            };
-        }
-        Held::Spilled(spill) => {
-            let calibration = calibrate_with(spill);
-            phases.next("write");
-            unsafe {
-                write_clustered(
-                    shape,
-                    seed,
-                    &km,
-                    spill,
-                    calibration.as_ref(),
-                    queries_source,
-                )
-            };
-        }
-    }
+    let source = HeldLists {
+        lists: lists_of(&held.assigned, km.centroids.len()),
+        held: &held,
+    };
+    let calibration = calibrate_with(&source);
+    phases.next("write");
+    unsafe {
+        write_clustered(
+            shape,
+            seed,
+            &km,
+            &source,
+            calibration.as_ref(),
+            queries_source,
+        )
+    };
     phases.finish();
 
     Some((total as f64, total as f64))
@@ -1769,12 +1799,12 @@ fn assign_rows_parallel(
     })
 }
 
-/// What the page writer reads, list by list.
+/// What the page writer reads, list by list, a record at a time.
 trait Records {
     fn list_len(&self, list: usize) -> usize;
     fn total(&self) -> usize;
     /// `list`'s records in build order.
-    fn with_list(&self, list: usize, write: &mut dyn FnMut(&[ListRecord<'_>]));
+    fn each_record(&self, list: usize, each: &mut dyn FnMut(&ListRecord<'_>));
     fn filter_values(&self, each: &mut dyn FnMut(i64, bool));
 }
 
@@ -1811,44 +1841,15 @@ impl Records for ListSource<'_> {
         self.collected.len()
     }
 
-    fn with_list(&self, list: usize, write: &mut dyn FnMut(&[ListRecord<'_>])) {
-        let records: Vec<ListRecord<'_>> = self.lists[list]
-            .iter()
-            .map(|&row| self.record(row as usize))
-            .collect();
-        write(&records);
+    fn each_record(&self, list: usize, each: &mut dyn FnMut(&ListRecord<'_>)) {
+        for &row in &self.lists[list] {
+            each(&self.record(row as usize));
+        }
     }
 
     fn filter_values(&self, each: &mut dyn FnMut(i64, bool)) {
         for r in self.collected {
             each(r.fval, r.fnull);
-        }
-    }
-}
-
-impl Records for Spill<TempFile> {
-    fn list_len(&self, list: usize) -> usize {
-        calibrate::Lists::len(self, list)
-    }
-
-    fn total(&self) -> usize {
-        self.rows()
-    }
-
-    fn with_list(&self, list: usize, write: &mut dyn FnMut(&[ListRecord<'_>])) {
-        let mut raw = Vec::new();
-        self.read_list(list, &mut raw);
-        let records: Vec<ListRecord<'_>> = self.records(&raw).map(|s| s.record).collect();
-        write(&records);
-    }
-
-    fn filter_values(&self, each: &mut dyn FnMut(i64, bool)) {
-        let mut raw = Vec::new();
-        for list in 0..calibrate::Lists::count(self) {
-            self.read_list(list, &mut raw);
-            for s in self.records(&raw) {
-                each(s.record.fval, s.record.fnull);
-            }
         }
     }
 }
@@ -1894,43 +1895,52 @@ unsafe fn write_dir_pages(
     }
 }
 
-/// Writes one list's page chain (`rows` are its records' indexes into `source`, in build order;
-/// columnar codes/scalars/tids — plus fvals/fnulls for a filtered index — per page; see
-/// `pages.rs`'s documented layout).
+/// Writes `list`'s page chain from its records, as `source` yields them in build order
+/// (columnar codes/scalars/tids, plus fvals/fnulls for a filtered index, per page; see `pages.rs`'s
+/// documented layout). One page's records are held at a time.
 unsafe fn write_list_pages(
     index: pg_sys::Relation,
     code_bytes: usize,
     has_filter: bool,
     head_block: pg_sys::BlockNumber,
-    rows: &[ListRecord<'_>],
+    source: &dyn Records,
+    list: usize,
 ) {
+    let count = source.list_len(list);
     let capacity = pages::list_entries_per_page(code_bytes, has_filter);
-    let n_pages = pages::list_page_count(rows.len(), code_bytes, has_filter);
-
-    for page_idx in 0..n_pages {
-        let start = page_idx * capacity;
-        let end = (start + capacity).min(rows.len());
-        // This list's own pages are allocated sequentially starting at
-        // `head_block` (guaranteed by `ambuild_local`'s block-layout plan
-        // and P_NEW's sequential allocation — see module docstring), so the
-        // next page's block number is pure arithmetic, computed before
-        // either page is actually written.
-        let next = if page_idx + 1 < n_pages {
-            head_block + page_idx as u32 + 1
-        } else {
-            INVALID_BLOCK
-        };
-
-        let geo = pages::Geometry::new(code_bytes, has_filter)
-            .with_fixed_slots(build_format() == metapage::Stored::CURRENT);
-        let mut body = ListBody::for_geometry(geo, end - start);
-        for record in &rows[start..end] {
-            body.push(record);
+    let n_pages = pages::list_page_count(count, code_bytes, has_filter);
+    let geo = pages::Geometry::new(code_bytes, has_filter)
+        .with_fixed_slots(build_format() == metapage::Stored::CURRENT);
+    let (mut page_idx, mut on_page) = (0usize, 0usize);
+    let page_len = |page_idx: usize| capacity.min(count - page_idx * capacity);
+    let mut body = ListBody::for_geometry(geo, page_len(0));
+    source.each_record(list, &mut |record| {
+        body.push(record);
+        on_page += 1;
+        if on_page == page_len(page_idx) {
+            // This list's own pages are allocated sequentially starting at
+            // `head_block` (guaranteed by `ambuild_local`'s block-layout plan
+            // and P_NEW's sequential allocation — see module docstring), so the
+            // next page's block number is pure arithmetic, computed before
+            // either page is actually written.
+            let next = if page_idx + 1 < n_pages {
+                head_block + page_idx as u32 + 1
+            } else {
+                INVALID_BLOCK
+            };
+            let full = std::mem::replace(
+                &mut body,
+                ListBody::for_geometry(geo, page_len((page_idx + 1).min(n_pages - 1))),
+            );
+            unsafe { write_page(index, &full.finish(next)) };
+            page_idx += 1;
+            on_page = 0;
         }
-        unsafe {
-            write_page(index, &body.finish(next));
-        }
-    }
+    });
+    assert_eq!(
+        page_idx, n_pages,
+        "pg_pinecone: a list's records differ from its count"
+    ); // internal
 }
 
 /// Allocates a fresh page (`P_NEW`) and writes `body` starting at

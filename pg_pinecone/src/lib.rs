@@ -20937,8 +20937,8 @@ mod tests {
     }
 
     /// A bounded build that holds its rows in memory, one that spills them from the start and one that
-    /// spills partway through the scan write the same pages and calibrate the same, with and without a
-    /// filter column.
+    /// holds the first rows and spills the rest write the same pages and calibrate the same, with and
+    /// without a filter column and with lists far longer than one part of a list.
     #[pg_test]
     fn am_local_bounded_build_pages_do_not_depend_on_where_the_rows_are_held() {
         use std::sync::atomic::Ordering;
@@ -20957,16 +20957,20 @@ mod tests {
         .expect("tenant");
         Spi::run(&format!("ANALYZE {table}")).expect("analyze");
 
-        // `estimate` stands in for the sample's row count: 0 keeps the rows in memory until the
-        // allowance moves them, partway through the scan.
-        let build = |filter: &str, allowance: u64, estimate: usize| -> (String, String) {
+        // `estimate` stands in for the sample's row count: 0 holds the first rows in memory until the
+        // allowance is passed, and spills the rest.
+        let build = |filter: &str,
+                     lists: &str,
+                     allowance: u64,
+                     estimate: usize|
+         -> (String, String) {
             crate::local::build::FORCE_BOUNDED.store(true, Ordering::Relaxed);
             crate::local::build::FORCE_BATCH_ROWS.store(4_096, Ordering::Relaxed);
             crate::local::build::FORCE_ALLOWANCE.store(allowance, Ordering::Relaxed);
             crate::local::build::FORCE_ROWS_ESTIMATE.store(estimate, Ordering::Relaxed);
             Spi::run(&format!(
                 "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops{filter}) \
-                 WITH (mode = 'local', seed = 7, small_n_threshold = 1000)"
+                 WITH (mode = 'local', seed = 7, small_n_threshold = 1000{lists})"
             ))
             .expect("create index");
             crate::local::build::FORCE_ROWS_ESTIMATE.store(usize::MAX, Ordering::Relaxed);
@@ -20989,17 +20993,18 @@ mod tests {
             (pages, calibration)
         };
 
-        for filter in ["", ", tenant"] {
-            let in_memory = build(filter, u64::MAX - 1, usize::MAX);
+        // Two lists of ~10k rows: calibration loads and the page writer stream them in parts.
+        for (filter, lists) in [("", ""), (", tenant", ""), ("", ", n_lists = 2")] {
+            let in_memory = build(filter, lists, u64::MAX - 1, usize::MAX);
             assert_eq!(
-                build(filter, 0, usize::MAX),
+                build(filter, lists, 0, usize::MAX),
                 in_memory,
-                "spilled from the start, filter {filter:?}"
+                "spilled from the start, filter {filter:?}{lists}"
             );
             assert_eq!(
-                build(filter, 500_000, 0),
+                build(filter, lists, 500_000, 0),
                 in_memory,
-                "spilled partway, filter {filter:?}"
+                "held, then spilled the rest, filter {filter:?}{lists}"
             );
         }
     }

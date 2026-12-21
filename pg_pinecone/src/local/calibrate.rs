@@ -111,14 +111,23 @@ impl ListData {
     fn bytes(&self) -> usize {
         self.rows.len() * 16 + self.words.len() * 8
     }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.words.clear();
+        self.dot.clear();
+        self.rnorm.clear();
+        self.rc.clear();
+    }
 }
 
 /// A built index's lists, read on the calling thread only (a build's are in temp files).
 pub(crate) trait Lists {
     fn count(&self) -> usize;
     fn len(&self, list: usize) -> usize;
-    /// Replaces `out` with `list`'s records, in the order the list holds them.
-    fn load(&self, list: usize, out: &mut ListData);
+    /// Appends `list`'s records `from..from + max` (fewer at its end) to `out`, in the list's order.
+    fn load(&self, list: usize, from: usize, max: usize, out: &mut ListData);
 }
 
 /// The build's per-row arrays in row order, read through its row-id lists.
@@ -140,15 +149,12 @@ impl Lists for RowArrays<'_> {
         self.lists[list].len()
     }
 
-    fn load(&self, list: usize, out: &mut ListData) {
+    fn load(&self, list: usize, from: usize, max: usize, out: &mut ListData) {
         let code_bytes = self.codes.len() / self.rnorm.len().max(1);
         let rows = &self.lists[list];
-        out.rows.clone_from(rows);
-        out.words.clear();
-        out.dot.clear();
-        out.rnorm.clear();
-        out.rc.clear();
+        let rows = &rows[from.min(rows.len())..(from + max).min(rows.len())];
         for &row in rows {
+            out.rows.push(row);
             let at = row as usize;
             let code = &self.codes[at * code_bytes..(at + 1) * code_bytes];
             out.words.extend(
@@ -707,6 +713,8 @@ impl QueryScan {
 
 /// Lists loaded at a time: each is read once per level for every query that needs it.
 const LOAD_BYTES: usize = 32 << 20;
+/// Rows of one list loaded at a time: a list as big as the table must not be held whole.
+const LOAD_ROWS: usize = 4_096;
 
 /// Moves every scan to `nprobe` lists, reading each list it needs once, in list order (a build's lists
 /// are on disk), and returns one [`Stats`] per pool. `lists` is read on this thread; the scoring runs
@@ -726,18 +734,27 @@ fn evaluate_level(
         wanted[list as usize] = true;
     }
     let mut next = vec![0usize; scans.len()];
-    let mut loaded: Vec<(usize, ListData)> = Vec::new();
+    let mut loaded: Vec<Loaded> = Vec::new();
     let mut bytes = 0;
     let wanted_lists: Vec<usize> = (0..wanted.len()).filter(|&l| wanted[l]).collect();
     for (i, &list) in wanted_lists.iter().enumerate() {
-        let mut data = ListData::default();
-        lists.load(list, &mut data);
-        bytes += data.bytes();
-        loaded.push((list, data));
-        if bytes >= LOAD_BYTES || i + 1 == wanted_lists.len() {
-            score_loaded(engine, scans, &pending, &mut next, &loaded, keep, workers);
-            loaded.clear();
-            bytes = 0;
+        let len = lists.len(list);
+        let mut from = 0;
+        loop {
+            let mut data = ListData::default();
+            lists.load(list, from, LOAD_ROWS, &mut data);
+            from += LOAD_ROWS;
+            let last = from >= len;
+            bytes += data.bytes();
+            loaded.push(Loaded { list, data, last });
+            if bytes >= LOAD_BYTES || (last && i + 1 == wanted_lists.len()) {
+                score_loaded(engine, scans, &pending, &mut next, &loaded, keep, workers);
+                loaded.clear();
+                bytes = 0;
+            }
+            if last {
+                break;
+            }
         }
     }
     let per_query: Vec<Vec<u8>> = scans
@@ -749,23 +766,32 @@ fn evaluate_level(
         .collect()
 }
 
+/// Part of a list: `last` when it holds the list's end.
+struct Loaded {
+    list: usize,
+    data: ListData,
+    last: bool,
+}
+
 /// Offers each scan the loaded lists it is waiting for; `next[q]` is how far through `pending[q]`
-/// scan `q` is.
+/// scan `q` is, and moves past a list with its last part.
 fn score_loaded(
     engine: &Engine,
     scans: &mut [QueryScan],
     pending: &[Vec<u32>],
     next: &mut [usize],
-    loaded: &[(usize, ListData)],
+    loaded: &[Loaded],
     keep: usize,
     workers: usize,
 ) {
     let run = |chunk: &mut [QueryScan], pending: &[Vec<u32>], next: &mut [usize]| {
         for ((scan, pending), next) in chunk.iter_mut().zip(pending).zip(next.iter_mut()) {
-            for (list, data) in loaded {
-                if pending.get(*next) == Some(&(*list as u32)) {
-                    scan.score(engine, *list, data, keep);
-                    *next += 1;
+            for part in loaded {
+                if pending.get(*next) == Some(&(part.list as u32)) {
+                    scan.score(engine, part.list, &part.data, keep);
+                    if part.last {
+                        *next += 1;
+                    }
                 }
             }
         }
@@ -1808,7 +1834,8 @@ mod tests {
     ) -> Vec<u8> {
         let mut data = ListData::default();
         for list in scan.pending(nprobe) {
-            lists.load(list as usize, &mut data);
+            data.clear();
+            lists.load(list as usize, 0, usize::MAX, &mut data);
             scan.score(engine, list as usize, &data, keep);
         }
         scan.hits(nprobe, pools, keep)
