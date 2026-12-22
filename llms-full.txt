@@ -99,6 +99,20 @@ One-click Postgres 18 with pg_pinecone already installed:
   a private service. Other services in the same workspace and region connect over the private
   network.
 
+## Where it runs
+
+pg_pinecone needs a Postgres where you can install extensions as a superuser.
+
+| Postgres | pg_pinecone |
+|---|---|
+| Your own server, VM or container | Yes: any install method above |
+| Railway, Render | Yes: the one-click deploys above |
+| Postgres.app, Homebrew, Pigsty | Yes |
+| Managed Postgres: Supabase, Neon, Amazon RDS and Aurora, Azure, Google Cloud SQL | Not yet: these install only the extensions on their own list. Run a Postgres with pg_pinecone next to it, for example on Railway or Render. |
+
+Already have a Pinecone index? [Attach it](docs/runbook.md#attach-an-existing-index) to a table instead of
+creating a new one.
+
 ## Examples
 
 | Project | What it shows |
