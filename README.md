@@ -100,10 +100,12 @@ pg_pinecone needs a Postgres where you can install extensions as a superuser.
 
 | Postgres | pg_pinecone |
 |---|---|
-| Your own server, VM or container | Yes: any install method above |
+| Your own server or VM | Yes: any install method above |
+| A host that runs containers, such as Fly.io, Northflank or Coolify | Yes: the Docker image |
 | Railway, Render | Yes: the one-click deploys above |
+| Dokploy, CapRover | Yes: the pg_pinecone template in their catalogs |
 | Postgres.app, Homebrew, Pigsty | Yes |
-| Managed Postgres: Supabase, Neon, Amazon RDS and Aurora, Azure, Google Cloud SQL | Not yet: these install only the extensions on their own list. Run a Postgres with pg_pinecone next to it, for example on Railway or Render. |
+| Managed Postgres: Supabase, Neon, PlanetScale, Amazon RDS and Aurora, Azure, Google Cloud SQL, Elestio, Archil | Not yet: these install only the extensions on their own list. Run a Postgres with pg_pinecone next to it, for example on Railway or Render. |
 
 Already have a Pinecone index? [Attach it](docs/runbook.md#attach-an-existing-index) to a table instead of
 creating a new one.
