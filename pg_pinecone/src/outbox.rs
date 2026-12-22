@@ -1927,6 +1927,40 @@ pub(crate) fn retry(relid: pg_sys::Oid, display: &str) {
     registry::unpark(relid);
 }
 
+/// Implements `pinecone.drain`: up to `max_steps` of the worker's own steps for `relid`, in the
+/// caller's transaction, for a host that cannot preload the worker. `Worker` credentials, so a
+/// session GUC never redirects the stored key. A failure warns and returns, keeping the recorded
+/// attempts (or the park) that an error would roll back.
+pub(crate) fn drain(relid: pg_sys::Oid, display: &str, max_steps: i32) -> i64 {
+    require_tracked(relid, display, "pinecone.drain");
+    if queue_parked(relid) {
+        backend::wrong_state(format!(
+            "pinecone.drain: {display}'s outbox queue is parked"
+        ))
+        .hint(format!(
+            "SELECT pinecone.outbox_retry('{display}') after fixing the cause in pinecone.status()"
+        ))
+        .raise();
+    }
+    let mut processed = 0u64;
+    for _ in 0..max_steps.max(1) {
+        let step = drain_step_reporting(relid, DrainCredentials::Worker);
+        match step.outcome {
+            DrainOutcome::Processed(n) => {
+                processed += n;
+                if n == 0 && !step.chunks_left {
+                    break;
+                }
+            }
+            DrainOutcome::Backoff(err) | DrainOutcome::Parked(err) => {
+                warning!("pinecone.drain: {display}: {}", backend::failure_text(&err));
+                break;
+            }
+        }
+    }
+    processed as i64
+}
+
 /// Implements `pinecone.outbox_discard`: deletes every queued row for `relid`
 /// with `id <= through_id` — the other poison-escape hatch. Deliberately
 /// consistency-affecting (those writes never reach the remote index), so it

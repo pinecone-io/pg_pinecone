@@ -4,6 +4,7 @@
 # with the extension already installed in <pg_config>'s Postgres:
 #   works: pgvector and native engines; promote(.., sync_mode => 'sync') writes and topk
 #   needs the worker: async promote, remote engine and track_docs queue (NO WORKER); flush returns false
+#   pinecone.drain delivers the async and remote-engine queues from the session; track_docs still waits
 #   doctor(remote => false) warns about the preload and fails the worker check
 # Usage: scripts/no-preload-drill.sh [pg_config]. KEEP=1 keeps the work dir. On PostgreSQL 18+, STAGE=<dir> loads
 # the extension from a `cargo pgrx package` tree instead (extension_control_path), leaving the install dirs alone.
@@ -78,9 +79,13 @@ INSERT INTO syn VALUES (51, '[-5,-5,-5]');
 UPDATE syn SET embedding = '[2,2,2]' WHERE id = 1;
 DELETE FROM syn WHERE id = 2;
 SQL
-index="$(sql -c "SELECT index_name FROM pinecone.status() WHERE table_name = 'public.syn'")"
-fake_ids="$(curl -s "$FAKE_CTL/__dump?index=$index&kind=vec" | python3 -c 'import json,sys; print("\n".join(sorted(i for ids in json.load(sys.stdin).values() for i in ids)))')"
-[ "$fake_ids" = "$(sql -c "SELECT id::text FROM syn ORDER BY 1" | sort)" ] || fail "sync promote: the fake's ids differ from the table's"
+fake_matches() {
+  local index
+  index="$(sql -c "SELECT index_name FROM pinecone.status() WHERE table_name = 'public.$1'")"
+  [ "$(curl -s "$FAKE_CTL/__dump?index=$index&kind=vec" | python3 -c 'import json,sys; print("\n".join(sorted(i for ids in json.load(sys.stdin).values() for i in ids)))')" \
+    = "$(sql -c "SELECT id::text FROM $1" | sort)" ]
+}
+fake_matches syn || fail "sync promote: the fake's ids differ from the table's"
 pass "sync promote: Pinecone holds exactly the table's ids after insert, update and delete, with no worker"
 expect "sync promote: topk reads it back" "SELECT id FROM pinecone.topk('syn', ARRAY[-5,-5,-5]::real[], 1)" 51
 
@@ -101,3 +106,9 @@ expect "track_docs: the backfill queues with no worker" "SELECT docs_queue_state
 expect "doctor: preload warns, worker fails" \
   "SELECT string_agg(check_name || '=' || status, ',' ORDER BY check_name) FROM pinecone.doctor(remote => false)
    WHERE check_name IN ('shared_preload_libraries', 'worker')" "shared_preload_libraries=warn,worker=fail"
+
+sql -c "SELECT pinecone.drain('asy')" -c "SELECT pinecone.drain('rem')" >/dev/null
+expect "drain: delivers the async queue from the session" "SELECT backlog FROM pinecone.status() WHERE table_name = 'public.asy'" 0
+fake_matches asy || fail "drain: the fake's ids differ from the async table's"
+pass "drain: Pinecone holds exactly the async table's ids"
+expect "drain: finishes the remote engine's build, which then serves queries" "$(nearest rem)" 51

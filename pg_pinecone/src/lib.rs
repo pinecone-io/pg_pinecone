@@ -927,6 +927,14 @@ mod pinecone {
         outbox::flush(tbl.oid(), &catalog::display_name(&tbl), timeout_ms)
     }
 
+    /// Delivers `tbl`'s queued writes from this session, as the worker would, for up to
+    /// `max_steps` batches or backfill chunks: a scheduler such as pg_cron can stand in for a worker
+    /// that is not preloaded. Returns the queued rows and jobs it delivered.
+    #[pg_extern]
+    fn drain(tbl: PgRelation, max_steps: default!(i32, 10)) -> i64 {
+        outbox::drain(tbl.oid(), &catalog::display_name(&tbl), max_steps)
+    }
+
     /// Declares `tbl` for full-text search: creates the Pinecone document index from the
     /// declared columns (or attaches the existing `index_name` with `adopt_existing => true`
     /// when its schema matches), registers the table, installs the `pg_pinecone_docs_*` triggers
@@ -6569,6 +6577,57 @@ mod tests {
         assert_eq!(outbox_count("outbox_retry_park"), 0);
         assert_eq!(upserts.lock().expect("lock poisoned").len(), 1);
         assert!(deletes.lock().expect("lock poisoned").is_empty());
+    }
+
+    #[pg_test]
+    fn drain_delivers_an_async_backlog_from_the_session() {
+        create_extension_vector();
+        let (_backend, upserts, deletes) = setup_sync_trigger_table_mode("drain_tbl", "async");
+        Spi::run("INSERT INTO drain_tbl (id, embedding, category) VALUES (1, '[1,0]', 'a'), (2, '[0,1]', 'b')")
+            .expect("insert");
+        Spi::run("DELETE FROM drain_tbl WHERE id = 2").expect("delete");
+        assert!(outbox_count("drain_tbl") > 0);
+
+        let delivered = Spi::get_one::<i64>("SELECT pinecone.drain('drain_tbl')")
+            .expect("drain")
+            .expect("drain returns a count");
+        assert!(delivered > 0, "delivered = {delivered}");
+        assert_eq!(outbox_count("drain_tbl"), 0);
+        assert!(!upserts.lock().expect("lock poisoned").is_empty());
+        assert_eq!(deletes.lock().expect("lock poisoned").len(), 1);
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT pinecone.drain('drain_tbl')").expect("drain"),
+            Some(0)
+        );
+    }
+
+    #[pg_test]
+    fn drain_keeps_the_failure_it_records() {
+        create_extension_vector();
+        Spi::run("SET pinecone.outbox_max_attempts = 1").expect("set guc");
+        let _backend = setup_async_table_with_upsert_status("drain_park", 400);
+        Spi::run("INSERT INTO drain_park (id, embedding) VALUES (1, '[1,0]')").expect("insert");
+
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT pinecone.drain('drain_park')").expect("drain warns"),
+            Some(0)
+        );
+        let state = status_rows()
+            .into_iter()
+            .find(|r| r.0 == "public.drain_park")
+            .expect("row present")
+            .13;
+        assert_eq!(state, Some("parked".to_string()));
+    }
+
+    #[pg_test(error = "pinecone.drain: public.drain_parked's outbox queue is parked")]
+    fn drain_refuses_a_parked_queue() {
+        create_extension_vector();
+        Spi::run("SET pinecone.outbox_max_attempts = 1").expect("set guc");
+        let _backend = setup_async_table_with_upsert_status("drain_parked", 400);
+        Spi::run("INSERT INTO drain_parked (id, embedding) VALUES (1, '[1,0]')").expect("insert");
+        Spi::run("SELECT pinecone.drain('drain_parked')").expect("first drain parks");
+        Spi::run("SELECT pinecone.drain('drain_parked')").expect("refused");
     }
 
     #[pg_test]
