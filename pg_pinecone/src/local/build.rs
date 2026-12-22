@@ -1177,8 +1177,8 @@ fn spill_rows(
 }
 
 /// What the build may hold per row before it spills: the memory limit less shared buffers, `working`
-/// (the scan batch and the spill's block per list) and a margin for the backend and the samples'
-/// leftovers. `None` (never spill) where the limit is unknown.
+/// (the scan batch, and a centroid and the spill's block per list) and a margin for the backend and
+/// the samples' leftovers. `None` (never spill) where the limit is unknown.
 fn row_allowance(usable: Option<u64>, shared_buffers: u64, working: u64) -> Option<u64> {
     usable.map(|u| {
         u.saturating_sub(shared_buffers)
@@ -1223,7 +1223,7 @@ fn allowance_for(dim: usize, batch_rows: usize, n_lists: usize) -> Option<u64> {
     row_allowance(
         usable_memory_bytes(),
         shared_buffers,
-        (batch_rows * dim * 4 + n_lists * spill::BLOCK) as u64,
+        (batch_rows * dim * 4 + n_lists * (spill::BLOCK + dim * 4)) as u64,
     )
 }
 
@@ -2073,7 +2073,7 @@ mod tests {
         let rows = 1_500_000 * held_row_bytes(128);
         assert!(rows <= row_allowance(Some(500_000_000), 32 * mb, 16 * mb).unwrap());
         assert!(rows > row_allowance(Some(500_000_000), 128 * mb, 16 * mb).unwrap());
-        let blocks = 1_225 * spill::BLOCK as u64;
+        let blocks = 1_225 * (spill::BLOCK + 1024 * 4) as u64;
         assert!(rows <= row_allowance(Some(500_000_000), 32 * mb, 16 * mb + blocks).unwrap());
     }
 
