@@ -434,6 +434,7 @@ isn't data, and a restored database may lag the remote index until `pinecone.syn
 | `pinecone.untrack` | yes | — (demote first) | errors, names `DROP INDEX` | no |
 | `pinecone.topk` | pgvector operators | Pinecone `/query` | errors, names `DROP INDEX` — query with `ORDER BY` instead | only remote (stored key or session GUC) |
 | `pinecone.flush` / `outbox_retry` / `outbox_discard` | n/a | yes (`sync` tables are no-ops) | yes — same outbox, keyed by table | no |
+| `pinecone.drain` | n/a | yes — delivers the queue from the session, for a server without the worker ([runbook](runbook.md#without-preload)) | yes — same outbox | stored key only; refuses a parked queue (55000) |
 | `pinecone.status` | yes | yes | yes | no — registry-only, never fails |
 | `pinecone.doctor` | yes | yes | yes | only for the Pinecone check (`remote => false` skips it) |
 | `pinecone.worker_version` | n/a (no table involved) | n/a | n/a | no — any role; `(compiled, installed, idle)` of the worker version guard, see [Limits](#limits) |
@@ -1223,6 +1224,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | 55000 | `pinecone.demote/sync: ... is not promoted` | `demote`/`sync` on a table that's still local. | `pinecone.promote(...)` first. |
 | 55000 | `pinecone.demote: index '...' is also used by another tracked table` | `drop_remote_index => true` would strand another table's namespace. | Demote the other table first, or don't drop the index. |
 | 42704 | `pinecone.flush/outbox_retry/outbox_discard: ... is not tracked` | Called on a table with no `pinecone.tables` row. | `pinecone.track(...)`/`pinecone.promote(...)` first. |
+| 55000 | `pinecone.drain: ...'s outbox queue is parked` | A write failed `pinecone.outbox_max_attempts` times; `status()` has the error. | Fix the cause, then `pinecone.outbox_retry(tbl)`. |
 | 55000 | `pinecone.repoint: ... is not promoted (mode = '...')` | `repoint` on a table that isn't (exactly) `'remote'` — e.g. still `'promoting'`. | Wait for promotion to finish, or `pinecone.promote(...)` first. |
 | 22023 | `pinecone.create_index: engine '...' is not supported` | `engine` wasn't `'pgvector'`, `'native'`, or `'remote'`. | Pass one of those three. |
 | 42710 | `pinecone.create_index: ... is already managed with engine '...'` | A second `create_index` call on an already-managed table. | Use `pinecone.set_engine(...)` to switch, or `DROP INDEX` the existing one first. |

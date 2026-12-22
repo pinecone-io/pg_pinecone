@@ -88,14 +88,23 @@ warning already use it.
 Where you can install the extension but not add it to `shared_preload_libraries`, no worker ever runs.
 `CREATE EXTENSION pg_pinecone` still works, and so does everything that does not wait on a queue:
 
-| Works | Needs the worker |
-|---|---|
-| `pgvector` and `native` engines: `create_index`, inserts, queries | `promote(..)` in the default `async` mode: writes queue as `NO WORKER`, `flush` returns `false` |
-| `promote(.., sync_mode => 'sync')`: each statement writes to Pinecone itself; `topk` | `remote` engine indexes (`create_index(.., engine => 'remote')`) |
-| `doctor`, `status` | `track_docs` and the document lane |
+| Works | Works once you call `pinecone.drain` | Needs the worker |
+|---|---|---|
+| `pgvector` and `native` engines: `create_index`, inserts, queries | `promote(..)` in the default `async` mode: writes queue as `NO WORKER`, `flush` returns `false` | `track_docs` and the document lane |
+| `promote(.., sync_mode => 'sync')`: each statement writes to Pinecone itself; `topk` | `remote` engine indexes (`create_index(.., engine => 'remote')`): the build and later writes | |
+| `doctor`, `status` | | |
 
-`doctor()` reports `shared_preload_libraries` as `warn` and `worker` as `fail` once writes are queued.
-CI checks this table on every PR (`scripts/no-preload-drill.sh`).
+`pinecone.drain(tbl, max_steps => 10)` runs the worker's own drain from your session: up to `max_steps` batches of
+100 writes or backfill chunks, under the stored key, and returns how many writes and jobs it delivered. A
+failure is a WARNING, recorded in `status()` as the worker would. Schedule it, for example with pg_cron:
+
+```sql
+SELECT cron.schedule('pinecone-drain-items', '* * * * *', $$SELECT pinecone.drain('items')$$);
+```
+
+Writes then reach Pinecone up to a schedule interval late. `doctor()` reports `shared_preload_libraries` as
+`warn` and `worker` as `fail` while writes are queued. CI checks this table on every PR
+(`scripts/no-preload-drill.sh`).
 
 ## After `ALTER EXTENSION pg_pinecone UPDATE`
 
