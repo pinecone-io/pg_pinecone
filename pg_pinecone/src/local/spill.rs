@@ -55,6 +55,11 @@ impl Blocks for TempFile {
 
 impl Drop for TempFile {
     fn drop(&mut self) {
+        // Unwinding from an error: the resource owner closes and deletes the file at abort, without
+        // flushing the buffer a failed write left dirty, which would raise again and abort.
+        if std::thread::panicking() {
+            return;
+        }
         unsafe { pg_sys::BufFileClose(self.file) };
     }
 }
