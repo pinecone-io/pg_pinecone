@@ -484,7 +484,8 @@ fn worker_check(preloaded: Option<bool>, backlog: i64) -> DoctorRow {
     } else if preloaded == Some(false) {
         (
             "launcher not running: pg_pinecone is not preloaded",
-            "add pg_pinecone to shared_preload_libraries and restart",
+            "add pg_pinecone to shared_preload_libraries and restart; where you cannot, schedule \
+             SELECT pinecone.drain(tbl) (runbook: Without preload)",
         )
     } else {
         (
