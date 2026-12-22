@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **A bounded native build no longer runs out of memory on large tables.** It held every row's code, row
-  address and filter value (about 136 bytes a row at 768 dimensions) until it wrote the pages, outside its
+  address and filter value (about 128 bytes a row at 768 dimensions) until it wrote the pages, outside its
   budget, so 1.5M x 1,024-d was OOM-killed on a 0.5 GB container and Postgres restarted. Those rows now go
   to a temp file when the sample says they won't fit (a NOTICE says so, with the file's size); pages and
   calibrated defaults are the same either way. The build also returns its samples' memory before the scan

@@ -2063,6 +2063,11 @@ mod tests {
     #[test]
     fn the_row_allowance_is_memory_less_shared_buffers_the_batch_and_a_margin() {
         let mb = 1u64 << 20;
+        assert_eq!(
+            (held_row_bytes(96), held_row_bytes(128)),
+            (128, 160),
+            "reference.md's bytes a row at 768 and 1,024 dimensions"
+        );
         assert_eq!(row_allowance(None, 128 * mb, 16 * mb), None);
         assert_eq!(
             row_allowance(Some(500 * mb), 32 * mb, 16 * mb),
