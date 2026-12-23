@@ -24,6 +24,8 @@ pub(crate) struct TempFile {
 
 impl TempFile {
     pub(crate) fn new() -> TempFile {
+        // BufFileCreateTemp reads temp_tablespaces only once this has run in the transaction.
+        unsafe { pg_sys::PrepareTempTablespaces() };
         TempFile {
             file: unsafe { pg_sys::BufFileCreateTemp(false) },
             next: 0,
