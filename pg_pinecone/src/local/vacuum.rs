@@ -172,7 +172,7 @@ pub(crate) unsafe fn read_list_heads(
         while block != INVALID_BLOCK {
             // Same rationale as
             // `scan::scan_list`'s identical guard — this walks the SAME
-            // centroid-directory page chain `scan::cached_directory` does.
+            // centroid-directory page chain `scan::for_each_dir_entry` does.
             pgrx::check_for_interrupts();
             hops += 1;
             if hops > max_hops {
@@ -197,7 +197,7 @@ pub(crate) unsafe fn read_list_heads(
             let dir_page = match pages::DirPage::parse(buf, dim) {
                 Ok(dir_page) => dir_page,
                 Err(problem) => {
-                    // Unlock/release before erroring — see `scan::cached_directory`'s identical
+                    // Unlock/release before erroring — see `scan::for_each_dir_entry`'s identical
                     // comment.
                     pg_sys::UnlockReleaseBuffer(buffer);
                     crate::backend::corrupt!(
@@ -207,7 +207,7 @@ pub(crate) unsafe fn read_list_heads(
                 }
             };
             let next_block = dir_page.next_block;
-            // Same total-count bound as `scan::cached_directory`'s identical
+            // Same total-count bound as `scan::for_each_dir_entry`'s identical
             // copy loop — this reads the SAME directory page format.
             for i in 0..dir_page.n_entries {
                 if out.len() >= meta.n_lists as usize {

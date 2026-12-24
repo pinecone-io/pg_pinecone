@@ -742,40 +742,16 @@ fn format_needs_reindex(stored: Stored, mode: Option<Mode>) -> bool {
     stored.is_older() && mode.is_none_or(Mode::is_native)
 }
 
-/// The `rd_amcache` payload: the parsed metapage plus, once a clustered scan
-/// has read it, a flat copy of the centroid directory (at 1M x
-/// 768d the directory is ~3MB across ~375 pages, and `ivf_scan` used to
-/// re-read and re-parse ALL of it — page locks, per-entry `Vec` allocations
-/// — on EVERY query; it is immutable for a given built index, so one flat
-/// copy per relcache lifetime serves every scan).
+/// The `rd_amcache` payload: the parsed metapage, nothing else. The centroid directory is read in
+/// place from shared buffers by each scan (`scan::for_each_dir_entry`): a per-backend copy cost
+/// `n_lists x (dim + D) x 4` bytes in every connection (#169). `repr(C)` with `meta` first.
 ///
-/// Layout: this struct, then `dir_entries` packed entries of
-/// `dim * 4` centroid-f32 bytes followed by a `u32` list-head block number
-/// (stride `dim * 4 + 4`), then, at offset `n_lists * stride` after the header, `dir_entries`
-/// rotated centroids `P^T c` of `D` f32 each (the RaBitQ rotation of the entry's centroid, filled
-/// with the directory and gone with it). `repr(C)` with `meta` first so the whole payload
-/// is reachable from the single `rd_amcache` pointer; the trailing bytes'
-/// base is `size_of::<AmCache>()`-aligned (a multiple of 8 — `MetaPage`
-/// holds a `u64`), which keeps every entry's f32 span 4-byte aligned (both regions' strides are
-/// multiples of 4).
-///
-/// Staleness safety is exactly [`read`]'s own argument: the directory can
-/// only change through a full rebuild (list-page VACUUM sweeps rewrite
-/// records in place, never centroids or list heads; local `aminsert`
-/// appends to existing list chains and NEVER touches the directory, by
-/// design: see `local::insert`'s module docstring for the empty-list rule
-/// that keeps this true), and every rebuild swaps the relfilenode, which
-/// invalidates the relcache entry, which resets `rd_amcache` to NULL. The
-/// one metapage field inserts DO change (`inserted_since_build`) is
-/// explicitly advisory through this cache — see its field docs. The rotated centroids depend on
-/// nothing but the seed and the directory, so the same argument covers them: a reseed is a rebuild.
+/// Staleness safety is [`read`]'s own argument: every rebuild swaps the relfilenode, which
+/// invalidates the relcache entry, which resets `rd_amcache` to NULL. The one metapage field
+/// inserts change (`inserted_since_build`) is advisory through this cache — see its field docs.
 #[repr(C)]
 pub(crate) struct AmCache {
     pub(crate) meta: MetaPage,
-    /// Entries in the flat directory payload trailing this struct
-    /// (`0` = directory not cached yet — [`read`] always starts it at 0;
-    /// `scan::cached_directory` fills it on the first clustered scan).
-    pub(crate) dir_entries: u32,
 }
 
 /// Reads and validates block 0 of `index`'s `MAIN_FORKNUM` — see this
@@ -985,8 +961,7 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
 
         // Defense-in-depth against a corrupt on-disk metapage: every
         // downstream consumer of `dim`/`n_lists`/`code_bits`
-        // (`scan::cached_directory`'s allocation and copy loop,
-        // `vacuum::read_list_heads`, the page readers' code-byte sizing,
+        // (`scan::for_each_dir_entry`, `vacuum::read_list_heads`, the page readers' code-byte sizing,
         // etc.) trusts these fields to be exactly what `ambuild`
         // would have written — a bit-flipped or otherwise corrupted page
         // could claim, say, `n_lists = u32::MAX`, which would then drive a
@@ -1005,19 +980,10 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
         // specifically earmarked for exactly this kind of AM-private
         // build-time cache (and, like `rd_amcache` itself, cleared whenever
         // the entry is invalidated — see this function's own rustdoc).
-        // Directory starts uncached (`dir_entries = 0`);
-        // `scan::cached_directory` upgrades the payload in place on the
-        // first clustered scan.
         let cached =
             pg_sys::MemoryContextAlloc((*index).rd_indexcxt, std::mem::size_of::<AmCache>())
                 as *mut AmCache;
-        std::ptr::write(
-            cached,
-            AmCache {
-                meta: result,
-                dir_entries: 0,
-            },
-        );
+        std::ptr::write(cached, AmCache { meta: result });
         (*index).rd_amcache = cached as *mut std::ffi::c_void;
 
         result
