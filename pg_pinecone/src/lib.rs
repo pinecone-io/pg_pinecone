@@ -21493,9 +21493,8 @@ mod tests {
         );
     }
 
-    /// Perf-fix regression guard (`local::scan::cached_directory` — the
-    /// centroid directory now lives in `rd_amcache` and is read from pages
-    /// only once per relcache lifetime): a stale cache would be
+    /// Staleness guard for the directory read (`local::scan::for_each_dir_entry`; until #169 a
+    /// per-backend `rd_amcache` copy): a stale cache would be
     /// INDISTINGUISHABLE from a fresh one if the data never changed (same
     /// seed -> byte-identical rebuild), so this test deletes a third of the
     /// rows between the cache-filling queries and the REINDEX — a stale
@@ -29951,7 +29950,7 @@ mod tests {
 
     // =========================================================================
     // Security: schedule_maintenance
-    // ownership, cached_directory/read_list_heads corruption bounds, chain
+    // ownership, for_each_dir_entry/read_list_heads corruption bounds, chain
     // cycle guards, index_drift/_debug_local_list_pages infoleak, NaN
     // poisoning.
     // =========================================================================
@@ -30525,13 +30524,13 @@ mod tests {
         assert_eq!(am_format_of("am_fmt_misc_idx"), (None, false));
     }
 
-    /// `cached_directory`'s own per-page bound
+    /// `for_each_dir_entry`'s own per-page bound
     /// — a directory page whose on-page `n_entries` header claims more
     /// entries than could ever physically fit must raise a clean "corrupt"
     /// ERROR instead of copying past the page (or the destination
     /// allocation)'s bounds.
     #[pg_test]
-    fn scan_cached_directory_rejects_oversized_n_entries() {
+    fn scan_directory_rejects_oversized_n_entries() {
         install_am_opclasses();
         let table = "scan_dir_corrupt_n_entries";
         let dim = 4;

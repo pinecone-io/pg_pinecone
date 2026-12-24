@@ -3,8 +3,8 @@
 //! Replaces the earlier stub `ERROR`.
 //!
 //! ## Clustered (IVF) insert
-//! Assign the new tuple to the nearest centroid (the `rd_amcache`-cached directory — same cache
-//! the scan path uses, `scan::cached_directory`) and encode it (RaBitQ, relative to THAT centroid;
+//! Assign the new tuple to the nearest centroid (the directory read in place from shared buffers,
+//! as the scan does: `scan::for_each_dir_entry`) and encode it (RaBitQ, relative to THAT centroid;
 //! the unit vector for cosine) plus its filter value, for a filtered index — exactly what
 //! `build.rs` would have stored; append it to that list's LAST page,
 //! or extend the chain with a fresh page when the last one is full. The
@@ -206,31 +206,25 @@ pub(crate) unsafe fn aminsert_local(
         };
 
         // Nearest centroid WITH a non-empty list (the empty-list rule — module docstring).
-        let directory = scan::cached_directory(index, meta);
-        let mut best: Option<(usize, pg_sys::BlockNumber, f32)> = None;
-        for i in 0..directory.n_entries {
-            let head = directory.list_head(i);
+        let mut best: Option<(scan::DirSlot, pg_sys::BlockNumber, f32)> = None;
+        scan::for_each_dir_entry(index, meta, |_, head, slot, centroid| {
             if head == INVALID_BLOCK {
-                continue;
+                return;
             }
-            let dist = super::metric::exact_distance(
-                meta.metric.partition(),
-                &vector,
-                directory.centroid(i),
-            );
+            let dist = super::metric::exact_distance(meta.metric.partition(), &vector, centroid);
             // `total_cmp` ordering (same reasoning as
             // `kmeans::nearest_centroid`): a NaN distance (finite inputs can
             // overflow to Inf - Inf) must neither win the assignment (bare
             // `<` would let a first-slot NaN stick, since nothing compares
             // less than it) nor panic the INSERT.
             if best.is_none_or(|(_, _, d)| dist.total_cmp(&d) == std::cmp::Ordering::Less) {
-                best = Some((i, head, dist));
+                best = Some((slot, head, dist));
             }
-        }
+        });
         // Unreachable for any real clustered build: k-means only produces
         // centroids from actual data, so at least one list is non-empty, and
         // the sweep never removes a chain (module docstring).
-        let Some((entry, head, _)) = best else {
+        let Some((slot, head, _)) = best else {
             // internal
             error!("pg_pinecone: clustered local index has no non-empty list to insert into");
         };
@@ -245,7 +239,7 @@ pub(crate) unsafe fn aminsert_local(
         } else {
             &vector
         };
-        let code = rabitq::encode(&rotation, x, directory.centroid(entry));
+        let code = scan::with_dir_centroid(index, meta, slot, |c| rabitq::encode(&rotation, x, c));
         let code_bytes: Vec<u8> = code.bits.iter().flat_map(|w| w.to_le_bytes()).collect();
         let record = ListRecord {
             code: Cow::Borrowed(&code_bytes),
