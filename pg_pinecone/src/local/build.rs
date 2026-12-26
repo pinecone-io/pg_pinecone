@@ -1023,16 +1023,26 @@ struct Held {
 impl Held {
     /// Spills from the first row when the sample's row count says the rows will pass `allowance`.
     fn new(n_lists: usize, code_bytes: usize, allowance: Option<u64>, rows: usize) -> Held {
-        let capacity = held_capacity(allowance, code_bytes, rows);
-        let reserve = capacity.unwrap_or(0);
         let mut held = Held {
-            assigned: Assigned::with_capacity(reserve, code_bytes),
-            collected: Vec::with_capacity(reserve),
+            assigned: Assigned::with_capacity(0, code_bytes),
+            collected: Vec::new(),
             spill: None,
             n_lists,
             code_bytes,
-            capacity,
+            capacity: None,
         };
+        if let Some(fits) = held_capacity(allowance, code_bytes) {
+            // Untouched reserved pages cost nothing against a cgroup limit; a system that refuses
+            // the whole reservation (strict overcommit) gets the sample's estimate with room to spare.
+            let fallback = fits.min(
+                rows.saturating_add(rows / 4)
+                    .saturating_add(ASSIGN_BATCH_ROWS),
+            );
+            if !held.try_reserve(fits) {
+                held.try_reserve(fallback);
+            }
+            held.capacity = Some(held.reserved());
+        }
         if allowance.is_some_and(|limit| rows as u64 * held_row_bytes(code_bytes) > limit) {
             notice!(
                 "pg_pinecone: the build's rows (about {:.2} GB) exceed its memory allowance, so it \
@@ -1047,6 +1057,35 @@ impl Held {
 
     fn rows(&self) -> usize {
         self.collected.len() + self.spill.as_ref().map_or(0, Spill::rows)
+    }
+
+    /// Reserves room for `rows` held rows in every vector; false if any reservation is refused.
+    fn try_reserve(&mut self, rows: usize) -> bool {
+        let a = &mut self.assigned;
+        a.cluster.try_reserve_exact(rows).is_ok()
+            && rows
+                .checked_mul(self.code_bytes)
+                .is_some_and(|bytes| a.codes.try_reserve_exact(bytes).is_ok())
+            && a.rnorm.try_reserve_exact(rows).is_ok()
+            && a.dot.try_reserve_exact(rows).is_ok()
+            && a.rc.try_reserve_exact(rows).is_ok()
+            && self.collected.try_reserve_exact(rows).is_ok()
+    }
+
+    /// Rows every vector has room for without reallocating.
+    fn reserved(&self) -> usize {
+        let a = &self.assigned;
+        [
+            a.cluster.capacity(),
+            a.codes.capacity() / self.code_bytes.max(1),
+            a.rnorm.capacity(),
+            a.dot.capacity(),
+            a.rc.capacity(),
+            self.collected.capacity(),
+        ]
+        .into_iter()
+        .min()
+        .unwrap_or(0)
     }
 
     fn add(&mut self, a: Assigned, collected_rows: &[CollectedRow]) {
@@ -1157,17 +1196,9 @@ impl Records for HeldLists<'_> {
     }
 }
 
-/// Rows [`Held`] reserves room for: those `allowance` covers, and no more than the sample's estimate
-/// with a quarter and a batch to spare (the vectors are reserved, not touched, but a table far smaller
-/// than the allowance needs no more). `None` when the limit is unknown.
-fn held_capacity(allowance: Option<u64>, code_bytes: usize, rows: usize) -> Option<usize> {
-    allowance.map(|limit| {
-        let fits = usize::try_from(limit / held_row_bytes(code_bytes)).unwrap_or(usize::MAX);
-        fits.min(
-            rows.saturating_add(rows / 4)
-                .saturating_add(ASSIGN_BATCH_ROWS),
-        )
-    })
+/// Rows `allowance` covers, what [`Held`] reserves; `None` when the limit is unknown.
+fn held_capacity(allowance: Option<u64>, code_bytes: usize) -> Option<usize> {
+    allowance.map(|limit| usize::try_from(limit / held_row_bytes(code_bytes)).unwrap_or(usize::MAX))
 }
 
 /// A held row's bytes in memory: its code and four scalars, and its `CollectedRow`.
@@ -2086,22 +2117,14 @@ mod tests {
     #[test]
     fn held_rows_are_capped_at_what_the_allowance_covers_and_reserved_up_front() {
         let row = held_row_bytes(128);
+        assert_eq!(held_capacity(None, 128), None, "no limit, no cap");
+        assert_eq!(held_capacity(Some(0), 128), Some(0));
+        assert_eq!(held_capacity(Some(row * 1_000), 128), Some(1_000));
         assert_eq!(
-            held_capacity(None, 128, 1_000_000),
-            None,
-            "no limit, no cap"
+            held_capacity(Some(row * 1_000 + row - 1), 128),
+            Some(1_000),
+            "whole rows only"
         );
-        assert_eq!(held_capacity(Some(0), 128, 1_000_000), Some(0));
-        assert_eq!(
-            held_capacity(Some(row * 1_000), 128, 1_000_000),
-            Some(1_000)
-        );
-        assert_eq!(
-            held_capacity(Some(u64::MAX), 128, 10_000),
-            Some(10_000 + 2_500 + ASSIGN_BATCH_ROWS),
-            "a small table reserves its estimate with room to spare, not the whole allowance"
-        );
-        assert!(held_capacity(Some(u64::MAX), 128, usize::MAX).is_some());
     }
 
     #[test]
