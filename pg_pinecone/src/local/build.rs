@@ -1014,19 +1014,24 @@ struct Held {
     spill: Option<Spill<TempFile>>,
     n_lists: usize,
     code_bytes: usize,
-    allowance: Option<u64>,
+    /// Rows the vectors were reserved for; a batch that would pass it spills instead, so they never
+    /// reallocate (growth would hold up to twice the rows, and both buffers while it copies). `None`
+    /// where the memory limit is unknown: no cap.
+    capacity: Option<usize>,
 }
 
 impl Held {
     /// Spills from the first row when the sample's row count says the rows will pass `allowance`.
     fn new(n_lists: usize, code_bytes: usize, allowance: Option<u64>, rows: usize) -> Held {
+        let capacity = held_capacity(allowance, code_bytes, rows);
+        let reserve = capacity.unwrap_or(0);
         let mut held = Held {
-            assigned: Assigned::with_capacity(0, code_bytes),
-            collected: Vec::new(),
+            assigned: Assigned::with_capacity(reserve, code_bytes),
+            collected: Vec::with_capacity(reserve),
             spill: None,
             n_lists,
             code_bytes,
-            allowance,
+            capacity,
         };
         if allowance.is_some_and(|limit| rows as u64 * held_row_bytes(code_bytes) > limit) {
             notice!(
@@ -1050,17 +1055,22 @@ impl Held {
             spill_rows(spill, first, &a, collected_rows, self.code_bytes);
             return;
         }
+        let held = self.collected.len();
+        if self
+            .capacity
+            .is_some_and(|cap| held + collected_rows.len() > cap)
+        {
+            notice!(
+                "pg_pinecone: the build's rows passed its memory allowance at {held} rows, so it \
+                 writes the rest to a temp file"
+            );
+            let mut spill = Spill::new(TempFile::new(), self.n_lists, self.code_bytes);
+            spill_rows(&mut spill, held as u32, &a, collected_rows, self.code_bytes);
+            self.spill = Some(spill);
+            return;
+        }
         self.assigned.append(a);
         self.collected.extend_from_slice(collected_rows);
-        let bytes = self.collected.len() as u64 * held_row_bytes(self.code_bytes);
-        if self.allowance.is_some_and(|limit| bytes > limit) {
-            notice!(
-                "pg_pinecone: the build's rows passed its memory allowance at {} rows, so it writes \
-                 the rest to a temp file",
-                self.collected.len()
-            );
-            self.spill = Some(Spill::new(TempFile::new(), self.n_lists, self.code_bytes));
-        }
     }
 }
 
@@ -1145,6 +1155,19 @@ impl Records for HeldLists<'_> {
             }
         }
     }
+}
+
+/// Rows [`Held`] reserves room for: those `allowance` covers, and no more than the sample's estimate
+/// with a quarter and a batch to spare (the vectors are reserved, not touched, but a table far smaller
+/// than the allowance needs no more). `None` when the limit is unknown.
+fn held_capacity(allowance: Option<u64>, code_bytes: usize, rows: usize) -> Option<usize> {
+    allowance.map(|limit| {
+        let fits = usize::try_from(limit / held_row_bytes(code_bytes)).unwrap_or(usize::MAX);
+        fits.min(
+            rows.saturating_add(rows / 4)
+                .saturating_add(ASSIGN_BATCH_ROWS),
+        )
+    })
 }
 
 /// A held row's bytes in memory: its code and four scalars, and its `CollectedRow`.
@@ -2058,6 +2081,27 @@ mod tests {
         assert_eq!(rows % CHUNK_ROWS, 0);
         assert_eq!(stream_batch_rows(Some(250_000_000), 1024), MIN_STREAM_BATCH);
         assert_eq!(stream_batch_rows(Some(1 << 20), 2048), MIN_STREAM_BATCH);
+    }
+
+    #[test]
+    fn held_rows_are_capped_at_what_the_allowance_covers_and_reserved_up_front() {
+        let row = held_row_bytes(128);
+        assert_eq!(
+            held_capacity(None, 128, 1_000_000),
+            None,
+            "no limit, no cap"
+        );
+        assert_eq!(held_capacity(Some(0), 128, 1_000_000), Some(0));
+        assert_eq!(
+            held_capacity(Some(row * 1_000), 128, 1_000_000),
+            Some(1_000)
+        );
+        assert_eq!(
+            held_capacity(Some(u64::MAX), 128, 10_000),
+            Some(10_000 + 2_500 + ASSIGN_BATCH_ROWS),
+            "a small table reserves its estimate with room to spare, not the whole allowance"
+        );
+        assert!(held_capacity(Some(u64::MAX), 128, usize::MAX).is_some());
     }
 
     #[test]
