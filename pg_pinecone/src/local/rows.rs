@@ -11,7 +11,7 @@ pub(crate) trait Rows {
 
 impl Rows for Vec<&[f32]> {
     fn len(&self) -> usize {
-        self.as_slice().len()
+        Vec::len(self)
     }
 
     fn read(&self, row: usize, out: &mut Vec<f32>) {
