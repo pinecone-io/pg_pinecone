@@ -12,6 +12,10 @@
   1024 dimensions, more than a 500 MB container's whole budget, so the build was OOM-killed and Postgres
   restarted. The batch is now at most a quarter of the budget, in 4,096-row chunks (at least one). On Railway with a 500 MB limit, 200k x 1024-d
   builds in 77 s with a 160 MB peak.
+- **Calibration can pick a 1,500-row pool.** A pool of 1,000 that just missed the goal went to 2,000, twice
+  the rescored rows; the grid now has 1,500 between them. Same bar, so the same or a cheaper pair. On a 0.5 GB Railway
+  container, where each rescored row is a disk read, 2M x 768-d `halfvec` now calibrates to 1,500: 966 ms p50 at
+  recall@10 0.987 (300 queries), against 1,286 ms at 2,000.
 - **A native insert logs its record, not its list page.** List pages now give each array room for the page's
   records at a fixed offset (index format 4), so an insert writes only its record's bytes and the WAL carries
   those: 321 bytes a row against 4,181 at 256 dimensions. On wiki_dpr 1M x 768-d, appends logged 10.5 KB a row,
