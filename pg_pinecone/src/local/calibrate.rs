@@ -207,24 +207,47 @@ pub(crate) fn pair_cost(nprobe: u32, pool: u32, rows_per_list: f64) -> f64 {
     f64::from(nprobe) * rows_per_list + RESCORE_COST * f64::from(pool)
 }
 
-struct Seen {
-    cost: f64,
-    nprobe: u32,
-    pool: u32,
-    stats: Stats,
-    level: usize,
+/// A pair the search scanned, with its grid cost.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Seen {
+    pub(crate) cost: f64,
+    pub(crate) nprobe: u32,
+    pub(crate) pool: u32,
+    pub(crate) stats: Stats,
+    pub(crate) level: usize,
+}
+
+/// The fewest lists a pair at `level` can refine down to: one more than the level below.
+fn refined_floor(levels: &[u32], level: usize) -> u32 {
+    level
+        .checked_sub(1)
+        .map_or(levels[0], |below| levels[below] + 1)
 }
 
 /// `evaluate(level index)` returns one [`Stats`] per pool; levels are scanned lazily. The cheapest pair
 /// reaching the goal wins and stops the search at the first level that cannot cost less; failing that
 /// the cheapest reaching the floor (every level scanned); failing that the cheapest near the best mean.
+#[cfg(test)]
 pub(crate) fn search(
     levels: &[u32],
     pools: &[u32],
     rows_per_list: f64,
     aim: Aim,
-    mut evaluate: impl FnMut(usize) -> Vec<Stats>,
+    evaluate: impl FnMut(usize) -> Vec<Stats>,
 ) -> Chosen {
+    search_all(levels, pools, rows_per_list, aim, evaluate).0
+}
+
+/// [`search`], and every scanned pair that clears the winner's bar: a pair with more lists and a
+/// smaller pool can refine to below the winner's refined cost, so the caller refines those too. A level
+/// is scanned while its pairs could refine below the winner's grid cost.
+pub(crate) fn search_all(
+    levels: &[u32],
+    pools: &[u32],
+    rows_per_list: f64,
+    aim: Aim,
+    mut evaluate: impl FnMut(usize) -> Vec<Stats>,
+) -> (Chosen, Vec<Seen>) {
     let cheapest_pool = pools.iter().copied().min().unwrap_or(0);
     let mut seen: Vec<Seen> = Vec::new();
     let mut goal_at: Option<usize> = None;
@@ -232,7 +255,7 @@ pub(crate) fn search(
     let mut levels_scanned = 0;
     for (level, &nprobe) in levels.iter().enumerate() {
         if let Some(h) = goal_at
-            && pair_cost(nprobe, cheapest_pool, rows_per_list) >= seen[h].cost
+            && pair_cost(refined_floor(levels, level), cheapest_pool, rows_per_list) >= seen[h].cost
         {
             break;
         }
@@ -283,15 +306,73 @@ pub(crate) fn search(
         level,
         ..
     } = seen[at];
-    Chosen {
-        nprobe,
-        pool,
-        stats,
-        reached: held_to.is_some(),
-        levels_scanned,
-        level,
-        held_to,
+    let rivals = match held_to {
+        Some(bar) => seen
+            .iter()
+            .enumerate()
+            .filter(|&(i, e)| i != at && e.stats.lower_bound() >= bar)
+            .map(|(_, e)| *e)
+            .collect(),
+        None => Vec::new(),
+    };
+    (
+        Chosen {
+            nprobe,
+            pool,
+            stats,
+            reached: held_to.is_some(),
+            levels_scanned,
+            level,
+            held_to,
+        },
+        rivals,
+    )
+}
+
+/// Refines the winner, then every rival that could refine below it (fewer lists, the same pool), and
+/// keeps the cheapest: a grid winner with a large pool can cost more, refined, than a rival with more
+/// lists and a smaller one. `probe(level below, nprobe, pool)` scores one pair. Returns the probes run.
+pub(crate) fn refine_all(
+    chosen: &mut Chosen,
+    mut rivals: Vec<Seen>,
+    levels: &[u32],
+    rows_per_list: f64,
+    mut probe: impl FnMut(usize, u32, u32) -> Stats,
+) -> usize {
+    let Some(bar) = chosen.held_to else {
+        return 0;
+    };
+    let mut probes = 0;
+    if let Some(below) = chosen.level.checked_sub(1) {
+        let pool = chosen.pool;
+        let refined = refine(levels[below], chosen.nprobe, chosen.stats, bar, |nprobe| {
+            probe(below, nprobe, pool)
+        });
+        chosen.nprobe = refined.nprobe;
+        chosen.stats = refined.stats;
+        probes += refined.evaluations;
     }
+    rivals.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+    for rival in rivals {
+        let best = pair_cost(chosen.nprobe, chosen.pool, rows_per_list);
+        let Some(below) = rival.level.checked_sub(1) else {
+            continue;
+        };
+        if pair_cost(levels[below] + 1, rival.pool, rows_per_list) >= best {
+            continue;
+        }
+        let refined = refine(levels[below], rival.nprobe, rival.stats, bar, |nprobe| {
+            probe(below, nprobe, rival.pool)
+        });
+        probes += refined.evaluations;
+        if pair_cost(refined.nprobe, rival.pool, rows_per_list) < best {
+            chosen.nprobe = refined.nprobe;
+            chosen.pool = rival.pool;
+            chosen.stats = refined.stats;
+            chosen.level = rival.level;
+        }
+    }
+    probes
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -851,7 +932,7 @@ pub(crate) fn calibrate_with(
         pools: pools.clone(),
         workers: settings.workers,
     };
-    let mut chosen = search(
+    let (mut chosen, rivals) = search_all(
         &levels,
         &pools,
         rows_per_list,
@@ -861,16 +942,16 @@ pub(crate) fn calibrate_with(
             sweep.level(i)
         },
     );
-    let mut refine_probes = 0;
-    if let (Some(bar), Some(below)) = (chosen.held_to, chosen.level.checked_sub(1)) {
-        let refined = refine(levels[below], chosen.nprobe, chosen.stats, bar, |nprobe| {
+    let refine_probes = refine_all(
+        &mut chosen,
+        rivals,
+        &levels,
+        rows_per_list,
+        |below, nprobe, pool| {
             interrupt();
-            sweep.probe(below, nprobe, chosen.pool)
-        });
-        chosen.nprobe = refined.nprobe;
-        chosen.stats = refined.stats;
-        refine_probes = refined.evaluations;
-    }
+            sweep.probe(below, nprobe, pool)
+        },
+    );
     Some(Outcome {
         nprobe: chosen.nprobe,
         pool: chosen.pool,
@@ -1063,10 +1144,10 @@ mod tests {
         );
         assert_eq!(
             scanned,
-            [8, 12, 16, 25],
-            "37 lists cost at least 47,000 against 45,000"
+            [8, 12, 16, 25, 37],
+            "37 can refine to 26 lists (36,000 under 45,000); 50 only to 38 (48,000)"
         );
-        assert_eq!(chosen.levels_scanned, 4);
+        assert_eq!(chosen.levels_scanned, 5);
     }
 
     #[test]
@@ -1141,6 +1222,43 @@ mod tests {
     }
 
     #[test]
+    fn a_rival_with_more_lists_and_a_smaller_pool_wins_when_it_refines_cheaper() {
+        // 5,000 rows a list: (8, 1500) costs 190,000 and wins the grid over (37, 300) at 215,000, but
+        // pool 300 reaches the bar from 26 lists, and (26, 300) costs 160,000.
+        let levels = [8u32, 12, 16, 25, 37, 50];
+        let pools = [300u32, 1500];
+        let recall = |nprobe: u32, pool: u32| match pool {
+            1500 => 990,
+            _ if nprobe >= 26 => 990,
+            _ => 900,
+        };
+        let (mut chosen, rivals) = search_all(&levels, &pools, 5_000.0, plain(0.95), |i| {
+            pools
+                .iter()
+                .map(|&p| stats_at(recall(levels[i], p)))
+                .collect()
+        });
+        assert_eq!((chosen.nprobe, chosen.pool), (8, 1500), "the grid winner");
+        assert!(
+            rivals.iter().any(|r| (r.nprobe, r.pool) == (37, 300)),
+            "37 is scanned: it can refine to 26 lists, 160,000 under 190,000"
+        );
+        let probes = refine_all(&mut chosen, rivals, &levels, 5_000.0, |_, n, p| {
+            stats_at(recall(n, p))
+        });
+        assert_eq!(
+            (chosen.nprobe, chosen.pool),
+            (26, 300),
+            "the rival refines below the winner"
+        );
+        assert!(probes <= REFINE_EVALUATIONS * 2);
+        assert!(
+            pair_cost(chosen.nprobe, chosen.pool, 5_000.0) < pair_cost(8, 1500, 5_000.0),
+            "never costlier than the grid winner"
+        );
+    }
+
+    #[test]
     fn equal_costs_keep_the_smaller_probe_count() {
         let recall = |nprobe: u32, pool: u32| {
             if nprobe == 50 && pool == 100 {
@@ -1151,7 +1269,11 @@ mod tests {
         };
         let (chosen, scanned) = run_search(&[50, 150], &[100, 200], 100.0, recall);
         assert_eq!((chosen.nprobe, chosen.pool), (50, 200));
-        assert_eq!(scanned, [50], "(150, 100) costs the same 25,000");
+        assert_eq!(
+            scanned,
+            [50, 150],
+            "150 can refine to 51 lists: (51, 100) costs 15,100, under 25,000"
+        );
     }
 
     struct Fixture {
