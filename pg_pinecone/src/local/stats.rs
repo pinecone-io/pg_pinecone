@@ -102,23 +102,44 @@ pub(crate) struct FilterStats {
     pub(crate) total: u32,
 }
 
+/// Per-value counts of a filter column, fed one record at a time.
+#[derive(Default)]
+pub(crate) struct FilterCounts {
+    counts: HashMap<i64, u32>,
+    null_count: u32,
+    total: u32,
+}
+
+impl FilterCounts {
+    pub(crate) fn add(&mut self, value: i64, is_null: bool) {
+        self.total += 1;
+        if is_null {
+            self.null_count += 1;
+        } else {
+            *self.counts.entry(value).or_insert(0) += 1;
+        }
+    }
+}
+
 impl FilterStats {
     /// Exact per-value counting over the build's collected `(value, is_null)`
     /// pairs, then top-N selection. O(rows) time, O(distinct) memory — fine
     /// at `ambuild`, which already holds every vector in memory.
+    #[cfg(test)]
     pub(crate) fn compute(values: impl Iterator<Item = (i64, bool)>) -> Self {
-        let mut counts: HashMap<i64, u32> = HashMap::new();
-        let mut null_count = 0u32;
-        let mut total = 0u32;
+        let mut counts = FilterCounts::default();
         for (value, is_null) in values {
-            total += 1;
-            if is_null {
-                null_count += 1;
-            } else {
-                *counts.entry(value).or_insert(0) += 1;
-            }
+            counts.add(value, is_null);
         }
+        Self::from_counts(counts)
+    }
 
+    pub(crate) fn from_counts(counts: FilterCounts) -> Self {
+        let FilterCounts {
+            counts,
+            null_count,
+            total,
+        } = counts;
         let mut all: Vec<(i64, u32)> = counts.into_iter().collect();
         // Count-descending; value ascending as a deterministic tiebreak so
         // two builds of the same data store identical stats bytes.

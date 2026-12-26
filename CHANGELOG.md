@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **A bounded native build no longer runs out of memory on large tables.** It held every row's code, row
+  address and filter value (about 128 bytes a row at 768 dimensions) until it wrote the pages, outside its
+  budget, so 1.5M x 1,024-d was OOM-killed on a 0.5 GB container and Postgres restarted. Those rows now go
+  to a temp file when the sample says they won't fit (a NOTICE says so, with the file's size); pages and
+  calibrated defaults are the same either way. The build also returns its samples' memory before the scan
+  (glibc kept ~175 MB), encodes in smaller batches on small budgets, and calibrates without copying every
+  row. On a 0.5 GB Railway container: 2M x 768-d `halfvec` builds in 147 to 198 s at default settings.
 - **Native indexes on `halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` for
   `USING pinecone`, and `create_index` / `set_engine` pick them for a `halfvec` column. Half the table and half
   each rescored row's read; the rescore ranks by the stored values. The update script adds the operator classes

@@ -49,7 +49,8 @@ use super::{
     rows::{CHUNK_ROWS, ChunkedRows, Rows},
     sample::{self, BottomK},
     scan::ASSUMED_TOP_K,
-    stats::FilterStats,
+    spill::{self, Spill, TempFile},
+    stats::{FilterCounts, FilterStats},
 };
 
 const P_NEW: pg_sys::BlockNumber = 0xFFFFFFFF;
@@ -296,6 +297,7 @@ pub(crate) struct FilterSpec {
 /// One heap tuple as collected by [`collect_build_callback`]: TID, vector,
 /// and — when the index has a filter column — that column's stored value
 /// (`0` + `fnull = true` for SQL NULL; see `pages.rs`'s filter-array docs).
+#[derive(Clone, Copy)]
 struct CollectedRow {
     tid: pg_sys::ItemPointerData,
     fval: i64,
@@ -365,14 +367,16 @@ unsafe extern "C-unwind" fn collect_build_callback(
         });
         if let Some(stream) = state.stream.as_deref_mut() {
             // Here, not after the scan: the row numbers below are u32.
-            check_row_limit(state.rows.len());
-            let row = (state.rows.len() - 1) as u32;
+            check_row_limit(stream.seen + 1);
+            let row = stream.seen as u32;
+            stream.seen += 1;
             if let Some(&query) = stream.query_at.get(&tid_key(*tid)) {
                 stream.pass.leave_out(query, row);
             }
             if state.vectors.len() == stream.batch_rows {
-                stream.flush(&state.vectors);
+                stream.flush(&state.vectors, &state.rows);
                 state.vectors = ChunkedRows::new(state.vectors.dim());
+                state.rows.clear();
             }
         }
     }
@@ -593,13 +597,19 @@ pub(crate) unsafe fn ambuild_local(
     let lists = lists_of(&assigned, km.centroids.len());
     phases.next("calibrate");
 
+    let arrays = calibrate::RowArrays {
+        lists: &lists,
+        codes: &assigned.codes,
+        rnorm: &assigned.rnorm,
+        dot: &assigned.dot,
+        rc: &assigned.rc,
+    };
     let calibration = calibrate_defaults(
         opts,
         metric,
         seed,
         &km,
-        &lists,
-        &assigned,
+        &arrays,
         parallelism,
         drawn.as_ref(),
         |built, settings, interrupt| match &drawn {
@@ -612,14 +622,18 @@ pub(crate) unsafe fn ambuild_local(
     );
     phases.next("write");
 
+    let source = ListSource {
+        lists: &lists,
+        collected: &collected,
+        assigned: &assigned,
+        code_bytes: pages::code_bytes(dim as usize),
+    };
     unsafe {
         write_clustered(
             &shape,
             seed,
             &km,
-            &lists,
-            &assigned,
-            &collected,
+            &source,
             calibration.as_ref(),
             queries_source,
         )
@@ -753,14 +767,11 @@ unsafe fn write_flat(shape: &Shape, total: usize, rebuild: bool) {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // one arg per build output
 unsafe fn write_clustered(
     shape: &Shape,
     seed: u64,
     km: &KMeans,
-    lists: &[Vec<u32>],
-    assigned: &Assigned,
-    collected: &[CollectedRow],
+    source: &dyn Records,
     calibration: Option<&calibrate::Outcome>,
     queries_source: QueriesSource,
 ) {
@@ -768,7 +779,8 @@ unsafe fn write_clustered(
     let n_lists = km.centroids.len();
     let code_bytes = pages::code_bytes(dim as usize);
     let has_filter = shape.filter_kind != FilterKind::None;
-    let list_counts: Vec<usize> = lists.iter().map(Vec::len).collect();
+    let list_counts: Vec<usize> = (0..n_lists).map(|l| source.list_len(l)).collect();
+    let total = source.total();
 
     // Plan the block layout up front (see module docstring): the optional
     // stats page sits at block 1, before the directory, so the directory's
@@ -823,7 +835,7 @@ unsafe fn write_clustered(
                 calib_recall,
                 calib_queries,
                 target_recall: opts.target_recall as f32,
-                total_vectors: collected.len() as u32,
+                total_vectors: total as u32,
                 seed,
                 centroid_dir_start: dir_start,
                 filter_kind: shape.filter_kind,
@@ -834,8 +846,9 @@ unsafe fn write_clustered(
         );
 
         if has_filter {
-            let stats = FilterStats::compute(collected.iter().map(|r| (r.fval, r.fnull)));
-            write_page(index, &stats.page_body());
+            let mut counts = FilterCounts::default();
+            source.filter_values(&mut |value, is_null| counts.add(value, is_null));
+            write_page(index, &FilterStats::from_counts(counts).page_body());
         }
 
         write_dir_pages(
@@ -848,20 +861,14 @@ unsafe fn write_clustered(
             dir_start,
         );
 
-        let source = ListSource {
-            collected,
-            assigned,
-            code_bytes,
-            has_filter,
-        };
         let mut written = 0;
-        for (i, rows) in lists.iter().enumerate() {
-            if rows.is_empty() {
+        for (i, &count) in list_counts.iter().enumerate() {
+            if count == 0 {
                 continue;
             }
-            write_list_pages(index, &source, list_heads[i], rows);
-            written += rows.len();
-            report_tuples(written, collected.len());
+            write_list_pages(index, code_bytes, has_filter, list_heads[i], source, i);
+            written += count;
+            report_tuples(written, total);
         }
     }
 }
@@ -969,7 +976,9 @@ struct Stream<'a> {
     rotation: &'a Rotation,
     metric: Metric,
     parallelism: usize,
-    assigned: Assigned,
+    held: Held,
+    /// Rows the scan has passed to the callback: the next row's number.
+    seen: usize,
     pass: calibrate::ExactPass<'a>,
     query_at: std::collections::HashMap<u64, usize>,
     /// The sample's row count, the progress view's total while the scan runs.
@@ -979,20 +988,297 @@ struct Stream<'a> {
 }
 
 impl Stream<'_> {
-    fn flush(&mut self, batch: &ChunkedRows) {
+    /// Encodes `batch` and holds each row's record; `collected` holds the batch's rows.
+    fn flush(&mut self, batch: &ChunkedRows, collected: &[CollectedRow]) {
+        let mut at = 0;
         batch.for_each_batch(self.batch_rows, &mut |rows| {
-            self.assigned.append(assign_rows_parallel(
-                rows,
-                self.km,
-                self.rotation,
-                self.metric,
-                self.parallelism,
-            ));
+            let a =
+                assign_rows_parallel(rows, self.km, self.rotation, self.metric, self.parallelism);
+            self.held.add(a, &collected[at..at + rows.len()]);
+            at += rows.len();
             self.pass.feed(rows);
         });
-        report_tuples(self.assigned.cluster.len(), self.expected_rows);
+        report_tuples(self.held.rows(), self.expected_rows);
         pgrx::check_for_interrupts();
     }
+}
+
+/// The bounded scan's per-row records: the first rows in memory while they fit `allowance`, every
+/// row after them in a temp file. Rows already held stay held: moving them would write them in one
+/// burst, and on a small container that burst's dirty page cache can't be reclaimed before the OOM
+/// killer acts. Every held row precedes every spilled one, so a list read as its held rows, then its
+/// spilled ones, is in scan order.
+struct Held {
+    assigned: Assigned,
+    collected: Vec<CollectedRow>,
+    spill: Option<Spill<TempFile>>,
+    n_lists: usize,
+    code_bytes: usize,
+    /// Rows the vectors were reserved for; a batch that would pass it spills instead, so they never
+    /// reallocate (growth would hold up to twice the rows, and both buffers while it copies). `None`
+    /// where the memory limit is unknown: no cap.
+    capacity: Option<usize>,
+}
+
+impl Held {
+    /// Spills from the first row when the sample's row count says the rows will pass `allowance`.
+    fn new(n_lists: usize, code_bytes: usize, allowance: Option<u64>, rows: usize) -> Held {
+        let mut held = Held {
+            assigned: Assigned::with_capacity(0, code_bytes),
+            collected: Vec::new(),
+            spill: None,
+            n_lists,
+            code_bytes,
+            capacity: None,
+        };
+        if let Some(fits) = held_capacity(allowance, code_bytes) {
+            // Untouched reserved pages cost nothing against a cgroup limit; a system that refuses
+            // the whole reservation (strict overcommit) gets the sample's estimate with room to spare.
+            let fallback = fits.min(
+                rows.saturating_add(rows / 4)
+                    .saturating_add(ASSIGN_BATCH_ROWS),
+            );
+            if !held.try_reserve(fits) {
+                held.try_reserve(fallback);
+            }
+            held.capacity = Some(held.reserved());
+        }
+        if allowance.is_some_and(|limit| rows as u64 * held_row_bytes(code_bytes) > limit) {
+            notice!(
+                "pg_pinecone: the build's rows (about {:.2} GB) exceed its memory allowance, so it \
+                 holds them in a temp file of about {:.2} GB",
+                rows as f64 * held_row_bytes(code_bytes) as f64 / 1e9,
+                rows as f64 * spill::record_bytes(code_bytes) as f64 / 1e9
+            );
+            held.spill = Some(Spill::new(TempFile::new(), n_lists, code_bytes));
+        }
+        held
+    }
+
+    fn rows(&self) -> usize {
+        self.collected.len() + self.spill.as_ref().map_or(0, Spill::rows)
+    }
+
+    /// Reserves room for `rows` held rows in every vector; false if any reservation is refused.
+    fn try_reserve(&mut self, rows: usize) -> bool {
+        let a = &mut self.assigned;
+        a.cluster.try_reserve_exact(rows).is_ok()
+            && rows
+                .checked_mul(self.code_bytes)
+                .is_some_and(|bytes| a.codes.try_reserve_exact(bytes).is_ok())
+            && a.rnorm.try_reserve_exact(rows).is_ok()
+            && a.dot.try_reserve_exact(rows).is_ok()
+            && a.rc.try_reserve_exact(rows).is_ok()
+            && self.collected.try_reserve_exact(rows).is_ok()
+    }
+
+    /// Rows every vector has room for without reallocating.
+    fn reserved(&self) -> usize {
+        let a = &self.assigned;
+        [
+            a.cluster.capacity(),
+            a.codes.capacity() / self.code_bytes.max(1),
+            a.rnorm.capacity(),
+            a.dot.capacity(),
+            a.rc.capacity(),
+            self.collected.capacity(),
+        ]
+        .into_iter()
+        .min()
+        .unwrap_or(0)
+    }
+
+    fn add(&mut self, a: Assigned, collected_rows: &[CollectedRow]) {
+        if let Some(spill) = &mut self.spill {
+            let first = (self.collected.len() + spill.rows()) as u32;
+            spill_rows(spill, first, &a, collected_rows, self.code_bytes);
+            return;
+        }
+        let held = self.collected.len();
+        if self
+            .capacity
+            .is_some_and(|cap| held + collected_rows.len() > cap)
+        {
+            notice!(
+                "pg_pinecone: the build's rows passed its memory allowance at {held} rows, so it \
+                 writes the rest to a temp file"
+            );
+            let mut spill = Spill::new(TempFile::new(), self.n_lists, self.code_bytes);
+            spill_rows(&mut spill, held as u32, &a, collected_rows, self.code_bytes);
+            self.spill = Some(spill);
+            return;
+        }
+        self.assigned.append(a);
+        self.collected.extend_from_slice(collected_rows);
+    }
+}
+
+/// [`Held`] read list by list: its held rows through `lists`, then its spilled ones.
+struct HeldLists<'a> {
+    held: &'a Held,
+    lists: Vec<Vec<u32>>,
+}
+
+impl HeldLists<'_> {
+    fn memory(&self) -> ListSource<'_> {
+        ListSource {
+            lists: &self.lists,
+            collected: &self.held.collected,
+            assigned: &self.held.assigned,
+            code_bytes: self.held.code_bytes,
+        }
+    }
+
+    fn arrays(&self) -> calibrate::RowArrays<'_> {
+        let a = &self.held.assigned;
+        calibrate::RowArrays {
+            lists: &self.lists,
+            codes: &a.codes,
+            rnorm: &a.rnorm,
+            dot: &a.dot,
+            rc: &a.rc,
+        }
+    }
+}
+
+impl calibrate::Lists for HeldLists<'_> {
+    fn count(&self) -> usize {
+        self.lists.len()
+    }
+
+    fn len(&self, list: usize) -> usize {
+        self.lists[list].len()
+            + self
+                .held
+                .spill
+                .as_ref()
+                .map_or(0, |s| calibrate::Lists::len(s, list))
+    }
+
+    fn load(&self, list: usize, from: usize, max: usize, out: &mut calibrate::ListData) {
+        let held = self.lists[list].len();
+        let before = out.rows.len();
+        self.arrays().load(list, from, max, out);
+        let taken = out.rows.len() - before;
+        if let Some(spill) = &self.held.spill
+            && taken < max
+        {
+            spill.load(list, from.saturating_sub(held), max - taken, out);
+        }
+    }
+}
+
+impl Records for HeldLists<'_> {
+    fn list_len(&self, list: usize) -> usize {
+        calibrate::Lists::len(self, list)
+    }
+
+    fn total(&self) -> usize {
+        self.held.rows()
+    }
+
+    fn each_record(&self, list: usize, each: &mut dyn FnMut(&ListRecord<'_>)) {
+        self.memory().each_record(list, each);
+        if let Some(spill) = &self.held.spill {
+            spill.each_record(list, 0, usize::MAX, &mut |s| each(&s.record));
+        }
+    }
+
+    fn filter_values(&self, each: &mut dyn FnMut(i64, bool)) {
+        self.memory().filter_values(each);
+        if let Some(spill) = &self.held.spill {
+            for list in 0..self.lists.len() {
+                spill.each_record(list, 0, usize::MAX, &mut |s| {
+                    each(s.record.fval, s.record.fnull)
+                });
+            }
+        }
+    }
+}
+
+/// Rows `allowance` covers, what [`Held`] reserves; `None` when the limit is unknown.
+fn held_capacity(allowance: Option<u64>, code_bytes: usize) -> Option<usize> {
+    allowance.map(|limit| usize::try_from(limit / held_row_bytes(code_bytes)).unwrap_or(usize::MAX))
+}
+
+/// A held row's bytes in memory: its code and four scalars, and its `CollectedRow`.
+fn held_row_bytes(code_bytes: usize) -> u64 {
+    (code_bytes + 16 + std::mem::size_of::<CollectedRow>()) as u64
+}
+
+fn spill_rows(
+    spill: &mut Spill<TempFile>,
+    first: u32,
+    a: &Assigned,
+    collected: &[CollectedRow],
+    code_bytes: usize,
+) {
+    for (i, (&cluster, r)) in a.cluster.iter().zip(collected).enumerate() {
+        spill.push(
+            cluster as usize,
+            first + i as u32,
+            &ListRecord {
+                code: Cow::Borrowed(&a.codes[i * code_bytes..(i + 1) * code_bytes]),
+                rnorm: a.rnorm[i],
+                dot: a.dot[i],
+                rc: a.rc[i],
+                tid: pgrx::itemptr::item_pointer_get_both(r.tid),
+                fval: r.fval,
+                fnull: r.fnull,
+            },
+        );
+    }
+}
+
+/// What the build may hold per row before it spills: the memory limit less shared buffers, `working`
+/// (the scan batch, and a centroid and the spill's block per list) and a margin for the backend and
+/// the samples' leftovers. `None` (never spill) where the limit is unknown.
+fn row_allowance(usable: Option<u64>, shared_buffers: u64, working: u64) -> Option<u64> {
+    usable.map(|u| {
+        u.saturating_sub(shared_buffers)
+            .saturating_sub(working)
+            .saturating_sub(ROW_ALLOWANCE_MARGIN)
+    })
+}
+
+/// Backend, page cache the scan needs, kernel and allocator slack. On a 0.5 GB container with 128 MB
+/// of shared buffers a build holding its rows was OOM-killed at 1.25M x 1024-d rows (backend 255 MB);
+/// this margin spills it at ~1.0M.
+const ROW_ALLOWANCE_MARGIN: u64 = 168 << 20;
+
+#[cfg(feature = "pg_test")]
+pub(crate) static FORCE_ALLOWANCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+#[cfg(feature = "pg_test")]
+pub(crate) static FORCE_ROWS_ESTIMATE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+fn rows_estimate(rows: usize) -> usize {
+    #[cfg(feature = "pg_test")]
+    {
+        let forced = FORCE_ROWS_ESTIMATE.load(std::sync::atomic::Ordering::Relaxed);
+        if forced != usize::MAX {
+            return forced;
+        }
+    }
+    rows
+}
+
+fn allowance_for(dim: usize, batch_rows: usize, n_lists: usize) -> Option<u64> {
+    #[cfg(feature = "pg_test")]
+    {
+        let forced = FORCE_ALLOWANCE.load(std::sync::atomic::Ordering::Relaxed);
+        if forced != u64::MAX {
+            return Some(forced);
+        }
+    }
+    let shared_buffers = unsafe { pg_sys::NBuffers } as u64 * pg_sys::BLCKSZ as u64;
+    row_allowance(
+        usable_memory_bytes(),
+        shared_buffers,
+        (batch_rows * dim * 4 + n_lists * (spill::BLOCK + dim * 4)) as u64,
+    )
 }
 
 struct SampleState {
@@ -1127,12 +1413,13 @@ fn kmeans_sample_rows(budget: Option<u64>, dim: usize) -> usize {
 
 const MIN_BOUNDED_SAMPLE: usize = 10_000;
 
-/// Rows the bounded scan buffers before it encodes them: their vectors at most a quarter of the budget
-/// (a fixed 65,536 rows was 268 MB at 1024-d, past a 500 MB container's whole budget), at least
-/// `MIN_STREAM_BATCH` so the encoding threads still get work. Whole chunks, as `ChunkedRows` allocates.
+/// Rows the bounded scan buffers before it encodes them: their vectors at most a sixteenth of the
+/// budget, which the per-row state needs (a fixed 65,536 rows was 268 MB at 1024-d, past a 500 MB
+/// container's whole budget), at least `MIN_STREAM_BATCH` so the encoding threads still get work.
+/// Whole chunks, as `ChunkedRows` allocates.
 fn stream_batch_rows(budget: Option<u64>, dim: usize) -> usize {
     budget.map_or(ASSIGN_BATCH_ROWS, |b| {
-        let rows = (b / 4 / (dim as u64 * 4)) as usize;
+        let rows = (b / 16 / (dim as u64 * 4)) as usize;
         (rows / CHUNK_ROWS * CHUNK_ROWS).clamp(MIN_STREAM_BATCH, ASSIGN_BATCH_ROWS)
     })
 }
@@ -1261,6 +1548,7 @@ unsafe fn ambuild_bounded(
             (None, None) => (Vec::new(), Vec::new()),
         };
     drop(for_queries);
+    release_freed_memory();
     phases.next("scan");
 
     let rotation = Rotation::new(seed, dim);
@@ -1282,13 +1570,19 @@ unsafe fn ambuild_bounded(
         rotation: &rotation,
         metric,
         parallelism,
-        assigned: Assigned::with_capacity(rows, pages::code_bytes(dim)),
+        held: Held::new(
+            km.centroids.len(),
+            pages::code_bytes(dim),
+            allowance_for(dim, batch_rows(budget, dim), km.centroids.len()),
+            rows_estimate(rows),
+        ),
+        seen: 0,
         pass: calibrate::ExactPass::new(metric, queries, parallelism),
         query_at,
         expected_rows: rows,
         batch_rows: batch_rows(budget, dim),
     };
-    let collected = {
+    {
         let mut state = CollectState {
             rows: Vec::new(),
             vectors: ChunkedRows::new(dim),
@@ -1311,13 +1605,11 @@ unsafe fn ambuild_bounded(
             );
         }
         if let Some(stream) = state.stream.take() {
-            stream.flush(&state.vectors);
+            stream.flush(&state.vectors, &state.rows);
         }
-        state.rows
     };
-    let total = collected.len();
-    check_row_limit(total);
-    let Stream { assigned, pass, .. } = stream;
+    let Stream { held, pass, .. } = stream;
+    let total = held.rows();
     if total == 0 || total < opts.small_n_threshold as usize {
         phases.next("write");
         unsafe { write_flat(shape, total, rebuild) };
@@ -1326,34 +1618,36 @@ unsafe fn ambuild_bounded(
     }
     phases.next("calibrate");
 
-    let lists = lists_of(&assigned, km.centroids.len());
     let (queries, truth) = pass.finish();
-    let calibration = calibrate_defaults(
-        opts,
-        metric,
-        seed,
-        &km,
-        &lists,
-        &assigned,
-        parallelism,
-        drawn.as_ref(),
-        |built, settings, interrupt| {
-            if total < calibrate::MIN_ROWS {
-                return None;
-            }
-            calibrate::calibrate_with(built, settings, &queries, truth, interrupt)
-        },
-    );
+    let calibrate_with = |lists: &dyn calibrate::Lists| {
+        calibrate_defaults(
+            opts,
+            metric,
+            seed,
+            &km,
+            lists,
+            parallelism,
+            drawn.as_ref(),
+            |built, settings, interrupt| {
+                if total < calibrate::MIN_ROWS {
+                    return None;
+                }
+                calibrate::calibrate_with(built, settings, &queries, truth, interrupt)
+            },
+        )
+    };
+    let source = HeldLists {
+        lists: lists_of(&held.assigned, km.centroids.len()),
+        held: &held,
+    };
+    let calibration = calibrate_with(&source);
     phases.next("write");
-
     unsafe {
         write_clustered(
             shape,
             seed,
             &km,
-            &lists,
-            &assigned,
-            &collected,
+            &source,
             calibration.as_ref(),
             queries_source,
         )
@@ -1361,6 +1655,20 @@ unsafe fn ambuild_bounded(
     phases.finish();
 
     Some((total as f64, total as f64))
+}
+
+/// Returns the samples' freed pages to the OS: glibc keeps freed heap memory, and the scan's per-row
+/// state lands in fresh allocations, so the samples would otherwise stay resident through the scan
+/// (1.5M x 1024-d under 1 GB: ~175 MB).
+fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        malloc_trim(0);
+    }
 }
 
 /// The sample the defaults are calibrated on (the `drawn` queries, else table rows), and what it
@@ -1372,8 +1680,7 @@ fn calibrate_defaults(
     metric: Metric,
     seed: u64,
     km: &KMeans,
-    lists: &[Vec<u32>],
-    assigned: &Assigned,
+    lists: &dyn calibrate::Lists,
     parallelism: usize,
     drawn: Option<&Drawn>,
     run: impl FnOnce(&calibrate::Built, &calibrate::Settings, &dyn Fn()) -> Option<calibrate::Outcome>,
@@ -1385,10 +1692,6 @@ fn calibrate_defaults(
         kernel: super::scan::kernel_for_scan(),
         centroids: &km.centroids,
         lists,
-        codes: &assigned.codes,
-        rnorm: &assigned.rnorm,
-        dot: &assigned.dot,
-        rc: &assigned.rc,
     };
     let pinned_pool =
         (opts.rescore_multiplier > 0).then(|| opts.rescore_multiplier * ASSUMED_TOP_K as u32);
@@ -1550,12 +1853,21 @@ fn assign_rows_parallel(
     })
 }
 
-/// What the page writer reads a list's records from.
+/// What the page writer reads, list by list, a record at a time.
+trait Records {
+    fn list_len(&self, list: usize) -> usize;
+    fn total(&self) -> usize;
+    /// `list`'s records in build order.
+    fn each_record(&self, list: usize, each: &mut dyn FnMut(&ListRecord<'_>));
+    fn filter_values(&self, each: &mut dyn FnMut(i64, bool));
+}
+
+/// The in-memory build's rows, by their row-id lists.
 struct ListSource<'a> {
+    lists: &'a [Vec<u32>],
     collected: &'a [CollectedRow],
     assigned: &'a Assigned,
     code_bytes: usize,
-    has_filter: bool,
 }
 
 impl ListSource<'_> {
@@ -1570,6 +1882,28 @@ impl ListSource<'_> {
             tid: pgrx::itemptr::item_pointer_get_both(r.tid),
             fval: r.fval,
             fnull: r.fnull,
+        }
+    }
+}
+
+impl Records for ListSource<'_> {
+    fn list_len(&self, list: usize) -> usize {
+        self.lists[list].len()
+    }
+
+    fn total(&self) -> usize {
+        self.collected.len()
+    }
+
+    fn each_record(&self, list: usize, each: &mut dyn FnMut(&ListRecord<'_>)) {
+        for &row in &self.lists[list] {
+            each(&self.record(row as usize));
+        }
+    }
+
+    fn filter_values(&self, each: &mut dyn FnMut(i64, bool)) {
+        for r in self.collected {
+            each(r.fval, r.fnull);
         }
     }
 }
@@ -1615,42 +1949,52 @@ unsafe fn write_dir_pages(
     }
 }
 
-/// Writes one list's page chain (`rows` are its records' indexes into `source`, in build order;
-/// columnar codes/scalars/tids — plus fvals/fnulls for a filtered index — per page; see
-/// `pages.rs`'s documented layout).
+/// Writes `list`'s page chain from its records, as `source` yields them in build order
+/// (columnar codes/scalars/tids, plus fvals/fnulls for a filtered index, per page; see `pages.rs`'s
+/// documented layout). One page's records are held at a time.
 unsafe fn write_list_pages(
     index: pg_sys::Relation,
-    source: &ListSource<'_>,
+    code_bytes: usize,
+    has_filter: bool,
     head_block: pg_sys::BlockNumber,
-    rows: &[u32],
+    source: &dyn Records,
+    list: usize,
 ) {
-    let capacity = pages::list_entries_per_page(source.code_bytes, source.has_filter);
-    let n_pages = pages::list_page_count(rows.len(), source.code_bytes, source.has_filter);
-
-    for page_idx in 0..n_pages {
-        let start = page_idx * capacity;
-        let end = (start + capacity).min(rows.len());
-        // This list's own pages are allocated sequentially starting at
-        // `head_block` (guaranteed by `ambuild_local`'s block-layout plan
-        // and P_NEW's sequential allocation — see module docstring), so the
-        // next page's block number is pure arithmetic, computed before
-        // either page is actually written.
-        let next = if page_idx + 1 < n_pages {
-            head_block + page_idx as u32 + 1
-        } else {
-            INVALID_BLOCK
-        };
-
-        let geo = pages::Geometry::new(source.code_bytes, source.has_filter)
-            .with_fixed_slots(build_format() == metapage::Stored::CURRENT);
-        let mut body = ListBody::for_geometry(geo, end - start);
-        for &row in &rows[start..end] {
-            body.push(&source.record(row as usize));
+    let count = source.list_len(list);
+    let capacity = pages::list_entries_per_page(code_bytes, has_filter);
+    let n_pages = pages::list_page_count(count, code_bytes, has_filter);
+    let geo = pages::Geometry::new(code_bytes, has_filter)
+        .with_fixed_slots(build_format() == metapage::Stored::CURRENT);
+    let (mut page_idx, mut on_page) = (0usize, 0usize);
+    let page_len = |page_idx: usize| capacity.min(count - page_idx * capacity);
+    let mut body = ListBody::for_geometry(geo, page_len(0));
+    source.each_record(list, &mut |record| {
+        body.push(record);
+        on_page += 1;
+        if on_page == page_len(page_idx) {
+            // This list's own pages are allocated sequentially starting at
+            // `head_block` (guaranteed by `ambuild_local`'s block-layout plan
+            // and P_NEW's sequential allocation — see module docstring), so the
+            // next page's block number is pure arithmetic, computed before
+            // either page is actually written.
+            let next = if page_idx + 1 < n_pages {
+                head_block + page_idx as u32 + 1
+            } else {
+                INVALID_BLOCK
+            };
+            let full = std::mem::replace(
+                &mut body,
+                ListBody::for_geometry(geo, page_len((page_idx + 1).min(n_pages - 1))),
+            );
+            unsafe { write_page(index, &full.finish(next)) };
+            page_idx += 1;
+            on_page = 0;
         }
-        unsafe {
-            write_page(index, &body.finish(next));
-        }
-    }
+    });
+    assert_eq!(
+        page_idx, n_pages,
+        "pg_pinecone: a list's records differ from its count"
+    ); // internal
 }
 
 /// Allocates a fresh page (`P_NEW`) and writes `body` starting at
@@ -1758,15 +2102,51 @@ mod tests {
     }
 
     #[test]
-    fn the_bounded_scan_buffers_at_most_a_quarter_of_the_budget() {
+    fn the_bounded_scan_buffers_at_most_a_sixteenth_of_the_budget() {
         assert_eq!(stream_batch_rows(None, 768), ASSIGN_BATCH_ROWS);
         assert_eq!(stream_batch_rows(Some(64 << 30), 768), ASSIGN_BATCH_ROWS);
-        let budget = 250_000_000;
+        let budget = 1_000_000_000;
         let rows = stream_batch_rows(Some(budget), 1024);
-        assert!(rows * 1024 * 4 <= budget as usize / 4, "{rows} rows");
+        assert!(rows * 1024 * 4 <= budget as usize / 16, "{rows} rows");
         assert!(rows > MIN_STREAM_BATCH);
         assert_eq!(rows % CHUNK_ROWS, 0);
+        assert_eq!(stream_batch_rows(Some(250_000_000), 1024), MIN_STREAM_BATCH);
         assert_eq!(stream_batch_rows(Some(1 << 20), 2048), MIN_STREAM_BATCH);
+    }
+
+    #[test]
+    fn held_rows_are_capped_at_what_the_allowance_covers_and_reserved_up_front() {
+        let row = held_row_bytes(128);
+        assert_eq!(held_capacity(None, 128), None, "no limit, no cap");
+        assert_eq!(held_capacity(Some(0), 128), Some(0));
+        assert_eq!(held_capacity(Some(row * 1_000), 128), Some(1_000));
+        assert_eq!(
+            held_capacity(Some(row * 1_000 + row - 1), 128),
+            Some(1_000),
+            "whole rows only"
+        );
+    }
+
+    #[test]
+    fn the_row_allowance_is_memory_less_shared_buffers_the_batch_and_a_margin() {
+        let mb = 1u64 << 20;
+        assert_eq!(
+            (held_row_bytes(96), held_row_bytes(128)),
+            (128, 160),
+            "reference.md's bytes a row at 768 and 1,024 dimensions"
+        );
+        assert_eq!(row_allowance(None, 128 * mb, 16 * mb), None);
+        assert_eq!(
+            row_allowance(Some(500 * mb), 32 * mb, 16 * mb),
+            Some((500 - 32 - 16) * mb - ROW_ALLOWANCE_MARGIN)
+        );
+        assert_eq!(row_allowance(Some(100 * mb), 128 * mb, 16 * mb), Some(0));
+        // 1.5M x 1024-d on a 0.5 GB container: held with 32 MB of shared buffers, spilled with 128 MB.
+        let rows = 1_500_000 * held_row_bytes(128);
+        assert!(rows <= row_allowance(Some(500_000_000), 32 * mb, 16 * mb).unwrap());
+        assert!(rows > row_allowance(Some(500_000_000), 128 * mb, 16 * mb).unwrap());
+        let blocks = 1_225 * (spill::BLOCK + 1024 * 4) as u64;
+        assert!(rows <= row_allowance(Some(500_000_000), 32 * mb, 16 * mb + blocks).unwrap());
     }
 
     #[test]

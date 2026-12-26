@@ -20936,6 +20936,122 @@ mod tests {
         );
     }
 
+    /// A bounded build that holds its rows in memory, one that spills them from the start and one that
+    /// holds the first rows and spills the rest write the same pages and calibrate the same, with and
+    /// without a filter column and with lists far longer than one part of a list.
+    #[pg_test]
+    fn am_local_bounded_build_pages_do_not_depend_on_where_the_rows_are_held() {
+        use std::sync::atomic::Ordering;
+        install_am_opclasses();
+        Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect").expect("pageinspect");
+        let table = "am_local_bounded_held";
+        let dim = 32;
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}), tenant int)"
+        ))
+        .expect("create table");
+        bulk_insert_vectors(table, &deterministic_clustered_vectors(13, 20_000, dim, 20));
+        Spi::run(&format!(
+            "UPDATE {table} SET tenant = CASE WHEN id % 11 = 0 THEN NULL ELSE (id % 7)::int END"
+        ))
+        .expect("tenant");
+        Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+
+        // `estimate` stands in for the sample's row count: 0 holds the first rows in memory until the
+        // allowance is passed, and spills the rest.
+        let build = |filter: &str,
+                     lists: &str,
+                     allowance: u64,
+                     estimate: usize|
+         -> (String, String) {
+            crate::local::build::FORCE_BOUNDED.store(true, Ordering::Relaxed);
+            crate::local::build::FORCE_BATCH_ROWS.store(4_096, Ordering::Relaxed);
+            crate::local::build::FORCE_ALLOWANCE.store(allowance, Ordering::Relaxed);
+            crate::local::build::FORCE_ROWS_ESTIMATE.store(estimate, Ordering::Relaxed);
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops{filter}) \
+                 WITH (mode = 'local', seed = 7, small_n_threshold = 1000{lists})"
+            ))
+            .expect("create index");
+            crate::local::build::FORCE_ROWS_ESTIMATE.store(usize::MAX, Ordering::Relaxed);
+            crate::local::build::FORCE_ALLOWANCE.store(u64::MAX, Ordering::Relaxed);
+            crate::local::build::FORCE_BATCH_ROWS.store(0, Ordering::Relaxed);
+            crate::local::build::FORCE_BOUNDED.store(false, Ordering::Relaxed);
+            // Page bodies only: the header's LSN differs from build to build.
+            let pages = Spi::get_one::<String>(&format!(
+                "SELECT md5(string_agg(md5(substring(get_raw_page('{table}_idx', g::int) from 25)), \
+                 '' ORDER BY g)) FROM generate_series(0, pg_relation_size('{table}_idx') / 8192 - 1) g"
+            ))
+            .expect("digest")
+            .expect("a digest");
+            let calibration = Spi::get_one::<String>(&format!(
+                "SELECT row(c.*)::text FROM pinecone.index_calibration('{table}_idx'::regclass) c"
+            ))
+            .expect("calibration")
+            .expect("a row");
+            Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop index");
+            (pages, calibration)
+        };
+
+        // Two lists of ~10k rows: calibration loads and the page writer stream them in parts.
+        for (filter, lists) in [("", ""), (", tenant", ""), ("", ", n_lists = 2")] {
+            let in_memory = build(filter, lists, u64::MAX - 1, usize::MAX);
+            assert_eq!(
+                build(filter, lists, 0, usize::MAX),
+                in_memory,
+                "spilled from the start, filter {filter:?}{lists}"
+            );
+            assert_eq!(
+                build(filter, lists, 500_000, 0),
+                in_memory,
+                "held, then spilled the rest, filter {filter:?}{lists}"
+            );
+        }
+    }
+
+    /// A spill past `temp_file_limit` fails the build with its SQLSTATE: closing the temp file while
+    /// unwinding would flush the failed write again and abort the backend.
+    #[pg_test]
+    fn am_local_bounded_build_spill_past_temp_file_limit_is_an_error() {
+        use std::sync::atomic::Ordering;
+        install_am_opclasses();
+        let table = "am_local_bounded_spill_limit";
+        let dim = 32;
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}))"
+        ))
+        .expect("create table");
+        bulk_insert_vectors(table, &deterministic_clustered_vectors(13, 20_000, dim, 20));
+        Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+        Spi::run("CREATE TABLE am_local_spill_limit_caught (state text)").expect("create log");
+
+        crate::local::build::FORCE_BOUNDED.store(true, Ordering::Relaxed);
+        crate::local::build::FORCE_BATCH_ROWS.store(4_096, Ordering::Relaxed);
+        crate::local::build::FORCE_ALLOWANCE.store(0, Ordering::Relaxed);
+        Spi::run("SET temp_file_limit = '64kB'").expect("set limit");
+        let built = Spi::run(&format!(
+            "DO $$ BEGIN \
+               CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops) \
+                 WITH (mode = 'local', seed = 7, small_n_threshold = 1000); \
+             EXCEPTION WHEN OTHERS THEN \
+               INSERT INTO am_local_spill_limit_caught VALUES (SQLSTATE); \
+             END $$"
+        ));
+        Spi::run("RESET temp_file_limit").expect("reset limit");
+        crate::local::build::FORCE_ALLOWANCE.store(u64::MAX, Ordering::Relaxed);
+        crate::local::build::FORCE_BATCH_ROWS.store(0, Ordering::Relaxed);
+        crate::local::build::FORCE_BOUNDED.store(false, Ordering::Relaxed);
+        built.expect("the DO block");
+
+        let caught = Spi::get_one::<String>("SELECT state FROM am_local_spill_limit_caught")
+            .expect("caught");
+        assert_eq!(
+            caught.as_deref(),
+            Some("53400"),
+            "temp_file_limit's SQLSTATE"
+        );
+    }
+
     /// The bounded scan's batch size only decides when it encodes: 4,096-row batches write the pages
     /// 65,536-row batches do.
     #[pg_test]
