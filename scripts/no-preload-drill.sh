@@ -69,7 +69,18 @@ INSERT INTO nat VALUES (51, '[-5,-5,-5]');
 SQL
 
 nearest() { echo "SET enable_seqscan = off; SELECT id FROM $1 ORDER BY embedding <=> '[-5,-5,-5]' LIMIT 1"; }
+# enable_seqscan = off still falls back to a seqscan when no index path exists, and row 51 is the
+# seqscan's answer too: check the plan names the table's vector index.
+served_by_index() {
+  local index plan
+  index="$(sql -c "SELECT indexname FROM pg_indexes WHERE tablename = '$1' AND indexname <> '$1_pkey'")"
+  plan="$(sql -c "SET enable_seqscan = off; EXPLAIN (COSTS OFF) SELECT id FROM $1 ORDER BY embedding <=> '[-5,-5,-5]' LIMIT 1")"
+  [ -n "$index" ] && grep -q "Index Scan using $index on $1" <<<"$plan" || fail "$2: plan does not use the index '$index': $plan"
+  pass "$2"
+}
+served_by_index hv "pgvector engine: the query plan uses its index"
 expect "pgvector engine serves a query and sees a row inserted after the build" "$(nearest hv)" 51
+served_by_index nat "native engine: the query plan uses its index"
 expect "native engine serves a query and sees a row inserted after the build" "$(nearest nat)" 51
 
 sql >/dev/null <<'SQL'
