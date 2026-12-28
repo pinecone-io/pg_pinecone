@@ -180,6 +180,8 @@ pub(crate) enum DrainOutcome {
 pub(crate) struct Step {
     pub(crate) outcome: DrainOutcome,
     pub(crate) chunks_left: bool,
+    /// Rows and jobs this step delivered and deleted, a failed step's too.
+    pub(crate) delivered: u64,
 }
 
 impl Step {
@@ -187,6 +189,14 @@ impl Step {
         Self {
             outcome,
             chunks_left: false,
+            delivered: 0,
+        }
+    }
+
+    fn failed(outcome: DrainOutcome, delivered: u64) -> Self {
+        Self {
+            delivered,
+            ..Self::of(outcome)
         }
     }
 }
@@ -398,23 +408,24 @@ fn drain_step_within(relid: pg_sys::Oid, creds: DrainCredentials, clock: &mut Ch
         return Step {
             outcome: DrainOutcome::Processed(processed),
             chunks_left,
+            delivered: processed,
         };
     };
 
     // A failed step is blocked work, whatever ran before the failure.
     if backend::is_transient(&err) {
         record_transient_failure(failed_id, &backend::failure_text(&err));
-        return Step::of(DrainOutcome::Backoff(err));
+        return Step::failed(DrainOutcome::Backoff(err), processed);
     }
 
     let attempts = record_permanent_failure(failed_id, &err);
     if attempts >= max_attempts() {
         registry::set_parked(relid, &backend::failure_text(&err));
         clear_next_retry_at(failed_id);
-        Step::of(DrainOutcome::Parked(err))
+        Step::failed(DrainOutcome::Parked(err), processed)
     } else {
         set_next_retry_at(failed_id);
-        Step::of(DrainOutcome::Backoff(err))
+        Step::failed(DrainOutcome::Backoff(err), processed)
     }
 }
 
@@ -1933,6 +1944,9 @@ pub(crate) fn retry(relid: pg_sys::Oid, display: &str) {
 /// attempts (or the park) that an error would roll back.
 pub(crate) fn drain(relid: pg_sys::Oid, display: &str, max_steps: i32) -> i64 {
     require_tracked(relid, display, "pinecone.drain");
+    // Under the lock a worker round or another drain must take to park the queue, so the check holds
+    // for every step below.
+    lock_relid(relid);
     if queue_parked(relid) {
         backend::wrong_state(format!(
             "pinecone.drain: {display}'s outbox queue is parked"
@@ -1953,6 +1967,7 @@ pub(crate) fn drain(relid: pg_sys::Oid, display: &str, max_steps: i32) -> i64 {
                 }
             }
             DrainOutcome::Backoff(err) | DrainOutcome::Parked(err) => {
+                processed += step.delivered;
                 warning!("pinecone.drain: {display}: {}", backend::failure_text(&err));
                 break;
             }

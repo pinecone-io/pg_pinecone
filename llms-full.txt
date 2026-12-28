@@ -2471,8 +2471,10 @@ Where you can install the extension but not add it to `shared_preload_libraries`
 | `doctor`, `status` | | |
 
 `pinecone.drain(tbl, max_steps => 10)` runs the worker's own drain from your session: up to `max_steps` batches of
-100 writes or backfill chunks, under the stored key, and returns how many writes and jobs it delivered. A
-failure is a WARNING, recorded in `status()` as the worker would. Schedule it, for example with pg_cron:
+100 writes or backfill chunks, under the stored key, and returns how many writes and jobs it delivered, those
+before a failure included. A failure is a WARNING, recorded in `status()` as the worker would. It takes the same
+per-table lock as the worker and no lock on the table itself, so it waits behind a running worker round or another
+drain and never holds DDL back. Schedule it, for example with pg_cron:
 
 ```sql
 SELECT cron.schedule('pinecone-drain-items', '* * * * *', $$SELECT pinecone.drain('items')$$);

@@ -932,7 +932,12 @@ mod pinecone {
     /// that is not preloaded. Returns the queued rows and jobs it delivered.
     #[pg_extern]
     fn drain(tbl: PgRelation, max_steps: default!(i32, 10)) -> i64 {
-        outbox::drain(tbl.oid(), &catalog::display_name(&tbl), max_steps)
+        let (relid, display) = (tbl.oid(), catalog::display_name(&tbl));
+        // Releases the argument's AccessShareLock: a drain holds only the relid's advisory lock, as
+        // the worker does, so it neither deadlocks with demote (advisory, then table) nor holds DDL
+        // back while it calls Pinecone.
+        drop(tbl);
+        outbox::drain(relid, &display, max_steps)
     }
 
     /// Declares `tbl` for full-text search: creates the Pinecone document index from the
@@ -6618,6 +6623,23 @@ mod tests {
             .expect("row present")
             .13;
         assert_eq!(state, Some("parked".to_string()));
+    }
+
+    #[pg_test]
+    fn drain_counts_what_a_failed_step_delivered_before_it_failed() {
+        create_extension_vector();
+        Spi::run("SET pinecone.outbox_max_attempts = 1").expect("set guc");
+        let _backend = setup_async_table_with_upsert_status("drain_partial", 400);
+        Spi::run("TRUNCATE drain_partial").expect("queues a delete_all");
+        Spi::run("INSERT INTO drain_partial (id, embedding) VALUES (1, '[1,0]')").expect("insert");
+        assert_eq!(outbox_count("drain_partial"), 2);
+
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT pinecone.drain('drain_partial')").expect("drain warns"),
+            Some(1),
+            "the delete_all went through before the upsert failed"
+        );
+        assert_eq!(outbox_count("drain_partial"), 1);
     }
 
     #[pg_test(error = "pinecone.drain: public.drain_parked's outbox queue is parked")]
