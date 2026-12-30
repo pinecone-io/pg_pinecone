@@ -6686,8 +6686,8 @@ mod tests {
         assert!(upserts.lock().expect("lock poisoned").is_empty());
     }
 
-    /// A non-superuser drains with the grants reference.md lists; without `SELECT` on the secret it is
-    /// refused before it locks the queue or claims a batch.
+    /// A non-superuser owner drains with the grants reference.md lists; without `SELECT` on the secret it
+    /// is refused before it locks the queue or claims a batch.
     #[pg_test]
     fn drain_as_a_non_superuser_needs_select_on_the_secret() {
         create_extension_vector();
@@ -6697,7 +6697,8 @@ mod tests {
         Spi::run(
             "CREATE ROLE drain_runner; GRANT USAGE ON SCHEMA pinecone TO drain_runner; \
              GRANT SELECT, UPDATE ON pinecone.tables TO drain_runner; \
-             GRANT SELECT, UPDATE, DELETE ON pinecone.outbox TO drain_runner",
+             GRANT SELECT, UPDATE, DELETE ON pinecone.outbox TO drain_runner; \
+             ALTER TABLE drain_role OWNER TO drain_runner",
         )
         .expect("role");
 
@@ -6725,6 +6726,69 @@ mod tests {
         );
         assert_eq!(outbox_count("drain_role"), 0);
         assert_eq!(upserts.lock().expect("lock poisoned").len(), 1);
+    }
+
+    /// Only the table's owner drains it: the backfill reads the table as the caller.
+    #[pg_test]
+    fn drain_is_refused_for_a_role_that_does_not_own_the_table() {
+        create_extension_vector();
+        let (_backend, _upserts, _deletes) = setup_sync_trigger_table_mode("drain_other", "async");
+        Spi::run("INSERT INTO drain_other (id, embedding, category) VALUES (1, '[1,0]', 'a')")
+            .expect("insert");
+        Spi::run(
+            "CREATE ROLE drain_stranger; GRANT USAGE ON SCHEMA pinecone TO drain_stranger; \
+             GRANT SELECT, UPDATE ON pinecone.tables TO drain_stranger; \
+             GRANT SELECT, UPDATE, DELETE ON pinecone.outbox TO drain_stranger; \
+             GRANT SELECT ON pinecone.secret TO drain_stranger; \
+             GRANT SELECT ON drain_other TO drain_stranger",
+        )
+        .expect("role");
+        let raised =
+            sqlstate_as("drain_stranger", "pinecone.drain('drain_other')").unwrap_or_default();
+        assert!(
+            raised.starts_with("42501 pinecone.drain: must be owner of"),
+            "{raised}"
+        );
+        assert_eq!(outbox_count("drain_other"), 1);
+    }
+
+    /// Row security that applies to the caller would let a backfill read, upload and finish with only
+    /// the rows it sees, so the drain refuses before it delivers anything.
+    #[pg_test]
+    fn drain_refuses_a_table_whose_row_security_applies_to_the_caller() {
+        create_extension_vector();
+        let (_backend, upserts, _deletes) = setup_sync_trigger_table_mode("drain_rls", "async");
+        Spi::run(
+            "INSERT INTO drain_rls (id, embedding, category) SELECT g, '[1,0]', 'a' \
+             FROM generate_series(1, 5) g",
+        )
+        .expect("insert");
+        drain_until_empty(
+            Spi::get_one::<pg_sys::Oid>("SELECT 'drain_rls'::regclass::oid")
+                .expect("relid")
+                .expect("an oid"),
+        );
+        upserts.lock().expect("lock poisoned").clear();
+        Spi::run("SELECT pinecone.sync('drain_rls')").expect("sync queues a backfill");
+        Spi::run(
+            "CREATE ROLE drain_rls_owner; GRANT USAGE ON SCHEMA pinecone TO drain_rls_owner; \
+             GRANT SELECT, UPDATE ON pinecone.tables TO drain_rls_owner; \
+             GRANT SELECT, UPDATE, DELETE ON pinecone.outbox TO drain_rls_owner; \
+             GRANT SELECT ON pinecone.secret TO drain_rls_owner; \
+             ALTER TABLE drain_rls OWNER TO drain_rls_owner; \
+             CREATE POLICY first_two ON drain_rls USING (id <= 2); \
+             ALTER TABLE drain_rls ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY",
+        )
+        .expect("owner and policy");
+        let queued = outbox_count("drain_rls");
+        let raised =
+            sqlstate_as("drain_rls_owner", "pinecone.drain('drain_rls')").unwrap_or_default();
+        assert!(
+            raised.starts_with("0A000 pinecone.drain: row security"),
+            "{raised}"
+        );
+        assert_eq!(outbox_count("drain_rls"), queued);
+        assert!(upserts.lock().expect("lock poisoned").is_empty());
     }
 
     #[pg_test]

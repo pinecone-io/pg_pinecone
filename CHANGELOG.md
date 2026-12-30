@@ -4,7 +4,8 @@
 
 - **`pinecone.drain(tbl, max_steps)` delivers an async table's queue from the session**, for a server that
   cannot preload the worker; schedule it with pg_cron. It refuses a parked queue, a version skew between the
-  restart and `ALTER EXTENSION UPDATE`, and a caller who cannot read `pinecone.secret` (grants in reference.md).
+  restart and `ALTER EXTENSION UPDATE`, a caller who does not own the table or cannot read `pinecone.secret`
+  (grants in reference.md), and a table whose row security applies to the caller.
 - **A native scan reads the centroid directory from shared buffers instead of a copy per connection.** Each
   backend used to keep its own copy of the directory and its rotated centroids, `n_lists x (dim + D) x 4` bytes:
   10 MB a connection at 300k x 1,536-d against pgvector's 4.4 MB, so on a 0.5 GB box 16 connections pushed the

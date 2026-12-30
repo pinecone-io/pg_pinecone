@@ -101,8 +101,8 @@ per-table lock as the worker and no lock on the table itself, so it waits behind
 drain and never holds DDL back. There is no backoff between calls: a failed write is retried on the next call,
 however soon. Its progress commits with your transaction, so a rollback re-queues what it delivered (Pinecone
 keeps it; the next drain sends it again). It refuses to run between a restart and `ALTER EXTENSION pg_pinecone
-UPDATE`, as the worker idles then. A non-superuser needs the grants in the
-[grant bundles](reference.md#grant-bundles-per-verb). Schedule it, for example with pg_cron:
+UPDATE`, as the worker idles then. Run it as the table's owner, with the grants in the
+[grant bundles](reference.md#grant-bundles-per-verb); it refuses a table under `FORCE ROW LEVEL SECURITY`. Schedule it, for example with pg_cron:
 
 ```sql
 SELECT cron.schedule('pinecone-drain-items', '* * * * *', $$SELECT pinecone.drain('items')$$);

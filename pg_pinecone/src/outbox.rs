@@ -1944,6 +1944,28 @@ pub(crate) fn retry(relid: pg_sys::Oid, display: &str) {
 /// attempts (or the park) that an error would roll back.
 pub(crate) fn drain(relid: pg_sys::Oid, display: &str, max_steps: i32) -> i64 {
     require_tracked(relid, display, "pinecone.drain");
+    // The backfill reads the table as the caller, as the worker reads it as a superuser.
+    if !unsafe { pg_sys::object_ownercheck(pg_sys::RelationRelationId, relid, pg_sys::GetUserId()) }
+    {
+        backend::no_privilege(format!("pinecone.drain: must be owner of {display}"))
+            .hint("run it as the table's owner, or preload the worker (shared_preload_libraries)")
+            .raise();
+    }
+    // A backfill under row security would upload, and mark done, only the rows the caller sees.
+    let row_security = Spi::get_one_with_args::<bool>(
+        "SELECT pg_catalog.row_security_active($1::oid)",
+        &[relid.into()],
+    )
+    .expect("pg_pinecone: row_security_active query failed");
+    if row_security == Some(true) {
+        backend::unsupported(format!(
+            "pinecone.drain: row security applies to {display} for this role, so a backfill could miss rows"
+        ))
+        .hint(format!(
+            "ALTER TABLE {display} NO FORCE ROW LEVEL SECURITY, or preload the worker, which reads every row"
+        ))
+        .raise();
+    }
     // The worker's own guard: between the restart and `ALTER EXTENSION UPDATE` the new library would
     // run its drain against the old catalog.
     if let Some(installed) = crate::worker::installed_skew() {
