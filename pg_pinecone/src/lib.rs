@@ -6652,6 +6652,81 @@ mod tests {
         Spi::run("SELECT pinecone.drain('drain_parked')").expect("refused");
     }
 
+    /// Runs `sql` as `role` in a subtransaction; the SQLSTATE and message it raised, if any.
+    fn sqlstate_as(role: &str, sql: &str) -> Option<String> {
+        Spi::run("CREATE TEMP TABLE IF NOT EXISTS sqlstate_seen (state text)").expect("log");
+        Spi::run("TRUNCATE sqlstate_seen; GRANT ALL ON sqlstate_seen TO PUBLIC")
+            .expect("reset log");
+        Spi::run(&format!(
+            "SET ROLE {role}; DO $$ BEGIN PERFORM {sql}; \
+             EXCEPTION WHEN OTHERS THEN INSERT INTO sqlstate_seen VALUES (SQLSTATE || ' ' || SQLERRM); END $$; RESET ROLE"
+        ))
+        .expect("run as role");
+        Spi::get_one::<String>("SELECT (SELECT state FROM sqlstate_seen)").expect("read log")
+    }
+
+    /// The worker's version guard, for a session drain: between the restart and `ALTER EXTENSION
+    /// UPDATE` it refuses before it delivers anything.
+    #[pg_test]
+    fn drain_refuses_while_the_library_and_the_extension_differ() {
+        create_extension_vector();
+        let (_backend, upserts, _deletes) = setup_sync_trigger_table_mode("drain_skew", "async");
+        Spi::run("INSERT INTO drain_skew (id, embedding, category) VALUES (1, '[1,0]', 'a')")
+            .expect("insert");
+        Spi::run(
+            "UPDATE pg_catalog.pg_extension SET extversion = '0.0.0' WHERE extname = 'pg_pinecone'",
+        )
+        .expect("skew the catalog");
+        let raised = sqlstate_as("NONE", "pinecone.drain('drain_skew')").unwrap_or_default();
+        assert!(
+            raised.starts_with("55000 pinecone.drain: the library is"),
+            "{raised}"
+        );
+        assert_eq!(outbox_count("drain_skew"), 1);
+        assert!(upserts.lock().expect("lock poisoned").is_empty());
+    }
+
+    /// A non-superuser drains with the grants reference.md lists; without `SELECT` on the secret it is
+    /// refused before it locks the queue or claims a batch.
+    #[pg_test]
+    fn drain_as_a_non_superuser_needs_select_on_the_secret() {
+        create_extension_vector();
+        let (_backend, upserts, _deletes) = setup_sync_trigger_table_mode("drain_role", "async");
+        Spi::run("INSERT INTO drain_role (id, embedding, category) VALUES (1, '[1,0]', 'a')")
+            .expect("insert");
+        Spi::run(
+            "CREATE ROLE drain_runner; GRANT USAGE ON SCHEMA pinecone TO drain_runner; \
+             GRANT SELECT, UPDATE ON pinecone.tables TO drain_runner; \
+             GRANT SELECT, UPDATE, DELETE ON pinecone.outbox TO drain_runner",
+        )
+        .expect("role");
+
+        let raised =
+            sqlstate_as("drain_runner", "pinecone.drain('drain_role')").unwrap_or_default();
+        assert!(
+            raised.starts_with("42501 pinecone.drain: drain_runner cannot read the stored API key"),
+            "{raised}"
+        );
+        assert_eq!(outbox_count("drain_role"), 1);
+        assert_eq!(
+            Spi::get_one::<i64>(
+                "SELECT count(*) FROM pinecone.outbox \
+                 WHERE relid = 'drain_role'::regclass AND (attempts > 0 OR last_error IS NOT NULL)"
+            )
+            .expect("attempts"),
+            Some(0),
+            "no batch was claimed"
+        );
+
+        Spi::run("GRANT SELECT ON pinecone.secret TO drain_runner").expect("grant secret");
+        assert_eq!(
+            sqlstate_as("drain_runner", "pinecone.drain('drain_role')"),
+            None
+        );
+        assert_eq!(outbox_count("drain_role"), 0);
+        assert_eq!(upserts.lock().expect("lock poisoned").len(), 1);
+    }
+
     #[pg_test]
     fn outbox_discard_removes_prefix_and_warns() {
         create_extension_vector();

@@ -1944,6 +1944,32 @@ pub(crate) fn retry(relid: pg_sys::Oid, display: &str) {
 /// attempts (or the park) that an error would roll back.
 pub(crate) fn drain(relid: pg_sys::Oid, display: &str, max_steps: i32) -> i64 {
     require_tracked(relid, display, "pinecone.drain");
+    // The worker's own guard: between the restart and `ALTER EXTENSION UPDATE` the new library would
+    // run its drain against the old catalog.
+    if let Some(installed) = crate::worker::installed_skew() {
+        backend::wrong_state(format!(
+            "pinecone.drain: the library is {} and the extension is {installed}",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .hint(
+            "ALTER EXTENSION pg_pinecone UPDATE; SELECT * FROM pinecone.worker_version() shows both",
+        )
+        .raise();
+    }
+    // Before the lock and a batch: the step reads the stored key as the caller.
+    let (role, readable) = Spi::get_two::<String, bool>(
+        "SELECT current_user::text, \
+                pg_catalog.has_table_privilege(current_user, 'pinecone.secret'::regclass, 'SELECT')",
+    )
+    .expect("pg_pinecone: has_table_privilege(pinecone.secret) query failed");
+    if readable != Some(true) {
+        let role = role.unwrap_or_default();
+        backend::no_privilege(format!(
+            "pinecone.drain: {role} cannot read the stored API key (pinecone.secret)"
+        ))
+        .hint("GRANT SELECT ON pinecone.secret TO <role>: a drain sends with the stored key only")
+        .raise();
+    }
     // Under the lock a worker round or another drain must take to park the queue, so the check holds
     // for every step below.
     lock_relid(relid);

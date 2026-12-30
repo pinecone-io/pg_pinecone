@@ -98,7 +98,11 @@ Where you can install the extension but not add it to `shared_preload_libraries`
 100 writes or backfill chunks, under the stored key, and returns how many writes and jobs it delivered, those
 before a failure included. A failure is a WARNING, recorded in `status()` as the worker would. It takes the same
 per-table lock as the worker and no lock on the table itself, so it waits behind a running worker round or another
-drain and never holds DDL back. Schedule it, for example with pg_cron:
+drain and never holds DDL back. There is no backoff between calls: a failed write is retried on the next call,
+however soon. Its progress commits with your transaction, so a rollback re-queues what it delivered (Pinecone
+keeps it; the next drain sends it again). It refuses to run between a restart and `ALTER EXTENSION pg_pinecone
+UPDATE`, as the worker idles then. A non-superuser needs the grants in the
+[grant bundles](reference.md#grant-bundles-per-verb). Schedule it, for example with pg_cron:
 
 ```sql
 SELECT cron.schedule('pinecone-drain-items', '* * * * *', $$SELECT pinecone.drain('items')$$);

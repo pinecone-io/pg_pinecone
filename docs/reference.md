@@ -361,6 +361,7 @@ tables carry `REVOKE ALL FROM PUBLIC`. All bundles assume `USAGE` on schema `pin
 | `pinecone.promote` | `SELECT, INSERT, UPDATE ON pinecone.tables`; `EXECUTE ON pinecone._sync_trigger()` (trigger *creation* checks EXECUTE; installed triggers fire for every writer with no grants); async mode also `INSERT, DELETE ON pinecone.outbox` (the coalesced `delete_all`+`backfill` enqueue) |
 | `pinecone.demote` | `SELECT, UPDATE, DELETE ON pinecone.tables`; `DELETE ON pinecone.outbox` (queue purge) |
 | `pinecone.sync` | `SELECT ON pinecone.tables`; async tables also `INSERT, DELETE ON pinecone.outbox` and `UPDATE ON pinecone.tables` (the `remote -> promoting` flip) |
+| `pinecone.drain` | not ownership-gated: `SELECT, UPDATE ON pinecone.tables`; `SELECT, UPDATE, DELETE ON pinecone.outbox`; `SELECT ON pinecone.secret` (it sends with the stored key only, and checks this first: 42501) |
 | `pinecone.retry_failed_partition` / `retry_failed_partitions` | nothing: table ownership is enough, and checked first. The call queues its job through the extension's owner and sends no request, so it needs neither a key nor a grant on `pinecone.outbox` (the worker needs the stored key, like for any async table) |
 | `pinecone.promote_index` | `SELECT, INSERT ON pinecone.tables`; `INSERT ON pinecone.outbox` (the TID backfill job); `SELECT, INSERT, UPDATE ON pinecone._am_engine` |
 | `pinecone.demote_index` | `SELECT, INSERT, UPDATE ON pinecone.pending_demotes` (INSERT queues it; SELECT/UPDATE are the recovery/unpark re-run paths); `SELECT ON pinecone.tables` |
@@ -434,7 +435,7 @@ isn't data, and a restored database may lag the remote index until `pinecone.syn
 | `pinecone.untrack` | yes | — (demote first) | errors, names `DROP INDEX` | no |
 | `pinecone.topk` | pgvector operators | Pinecone `/query` | errors, names `DROP INDEX` — query with `ORDER BY` instead | only remote (stored key or session GUC) |
 | `pinecone.flush` / `outbox_retry` / `outbox_discard` | n/a | yes (`sync` tables are no-ops) | yes — same outbox, keyed by table | no |
-| `pinecone.drain` | n/a | yes — delivers the queue from the session, for a server without the worker ([runbook](runbook.md#without-preload)) | yes — same outbox | stored key only; refuses a parked queue (55000) |
+| `pinecone.drain` | n/a | yes — delivers the queue from the session, for a server without the worker ([runbook](runbook.md#without-preload)) | yes — same outbox | stored key only; refuses a parked queue or a library and extension version that differ (55000) |
 | `pinecone.status` | yes | yes | yes | no — registry-only, never fails |
 | `pinecone.doctor` | yes | yes | yes | only for the Pinecone check (`remote => false` skips it) |
 | `pinecone.worker_version` | n/a (no table involved) | n/a | n/a | no — any role; `(compiled, installed, idle)` of the worker version guard, see [Limits](#limits) |
@@ -1225,6 +1226,8 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | 55000 | `pinecone.demote: index '...' is also used by another tracked table` | `drop_remote_index => true` would strand another table's namespace. | Demote the other table first, or don't drop the index. |
 | 42704 | `pinecone.flush/outbox_retry/outbox_discard: ... is not tracked` | Called on a table with no `pinecone.tables` row. | `pinecone.track(...)`/`pinecone.promote(...)` first. |
 | 55000 | `pinecone.drain: ...'s outbox queue is parked` | A write failed `pinecone.outbox_max_attempts` times; `status()` has the error. | Fix the cause, then `pinecone.outbox_retry(tbl)`. |
+| 55000 | `pinecone.drain: the library is ... and the extension is ...` | The library loaded and the installed extension differ, between an upgrade's restart and its `ALTER EXTENSION pg_pinecone UPDATE`. | Run the update (`pinecone.worker_version()` shows both). |
+| 42501 | `pinecone.drain: ... cannot read the stored API key (pinecone.secret)` | The caller has no `SELECT` on `pinecone.secret`; a drain sends with the stored key only. | `GRANT SELECT ON pinecone.secret TO <role>`; see [grant bundles](#grant-bundles-per-verb). |
 | 55000 | `pinecone.repoint: ... is not promoted (mode = '...')` | `repoint` on a table that isn't (exactly) `'remote'` — e.g. still `'promoting'`. | Wait for promotion to finish, or `pinecone.promote(...)` first. |
 | 22023 | `pinecone.create_index: engine '...' is not supported` | `engine` wasn't `'pgvector'`, `'native'`, or `'remote'`. | Pass one of those three. |
 | 42710 | `pinecone.create_index: ... is already managed with engine '...'` | A second `create_index` call on an already-managed table. | Use `pinecone.set_engine(...)` to switch, or `DROP INDEX` the existing one first. |
