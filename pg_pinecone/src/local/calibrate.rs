@@ -94,12 +94,80 @@ pub(crate) struct Built<'a> {
     pub(crate) seed: u64,
     pub(crate) kernel: Kernel,
     pub(crate) centroids: &'a [Vec<f32>],
+    pub(crate) lists: &'a dyn Lists,
+}
+
+/// One list's records in list order: what the scorer reads for each.
+#[derive(Default)]
+pub(crate) struct ListData {
+    pub(crate) rows: Vec<u32>,
+    pub(crate) words: Vec<u64>,
+    pub(crate) dot: Vec<f32>,
+    pub(crate) rnorm: Vec<f32>,
+    pub(crate) rc: Vec<f32>,
+}
+
+impl ListData {
+    fn bytes(&self) -> usize {
+        self.rows.len() * 16 + self.words.len() * 8
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.words.clear();
+        self.dot.clear();
+        self.rnorm.clear();
+        self.rc.clear();
+    }
+}
+
+/// A built index's lists, read on the calling thread only (a build's are in temp files).
+pub(crate) trait Lists {
+    fn count(&self) -> usize;
+    fn len(&self, list: usize) -> usize;
+    /// Appends `list`'s records `from..from + max` (fewer at its end) to `out`, in the list's order.
+    fn load(&self, list: usize, from: usize, max: usize, out: &mut ListData);
+}
+
+/// The build's per-row arrays in row order, read through its row-id lists.
+pub(crate) struct RowArrays<'a> {
     pub(crate) lists: &'a [Vec<u32>],
-    /// `code_bytes` per row, little-endian words, in row order.
+    /// `code_bytes` per row, little-endian words.
     pub(crate) codes: &'a [u8],
     pub(crate) rnorm: &'a [f32],
     pub(crate) dot: &'a [f32],
     pub(crate) rc: &'a [f32],
+}
+
+impl Lists for RowArrays<'_> {
+    fn count(&self) -> usize {
+        self.lists.len()
+    }
+
+    fn len(&self, list: usize) -> usize {
+        self.lists[list].len()
+    }
+
+    fn load(&self, list: usize, from: usize, max: usize, out: &mut ListData) {
+        let code_bytes = self.codes.len() / self.rnorm.len().max(1);
+        let rows = &self.lists[list];
+        let rows = &rows[from.min(rows.len())..(from + max).min(rows.len())];
+        for &row in rows {
+            out.rows.push(row);
+            let at = row as usize;
+            let code = &self.codes[at * code_bytes..(at + 1) * code_bytes];
+            out.words.extend(
+                code.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|w| u64::from_le_bytes(*w)),
+            );
+            out.dot.push(self.dot[at]);
+            out.rnorm.push(self.rnorm[at]);
+            out.rc.push(self.rc[at]);
+        }
+    }
 }
 
 pub(crate) struct Settings {
@@ -493,64 +561,32 @@ impl<'a> ExactPass<'a> {
     }
 }
 
-/// What a scan reads, regrouped by list: the build's per-row arrays in list order, and the rotated
-/// centroids, computed once per list when a query first reaches it.
+/// What the workers share: the centroids, rotated once per list when a query first reaches it.
 struct Engine<'a> {
-    built: &'a Built<'a>,
+    metric: Metric,
+    seed: u64,
+    kernel: Kernel,
+    centroids: &'a [Vec<f32>],
     rotation: Rotation,
-    words_per_code: usize,
-    list_start: Vec<usize>,
-    rows: Vec<u32>,
-    words: Vec<u64>,
-    dot: Vec<f32>,
-    rnorm: Vec<f32>,
-    rc: Vec<f32>,
     rotated_centroids: Vec<OnceLock<Box<[f32]>>>,
 }
 
 impl<'a> Engine<'a> {
-    fn new(built: &'a Built<'a>) -> Engine<'a> {
-        let rotation = Rotation::new(built.seed, built.centroids[0].len());
-        let words_per_code = rotation.padded() / 64;
-        let total: usize = built.lists.iter().map(Vec::len).sum();
-        let mut engine = Engine {
-            built,
-            words_per_code,
-            list_start: Vec::with_capacity(built.lists.len() + 1),
-            rows: Vec::with_capacity(total),
-            words: Vec::with_capacity(total * words_per_code),
-            dot: Vec::with_capacity(total),
-            rnorm: Vec::with_capacity(total),
-            rc: Vec::with_capacity(total),
+    fn new(built: &Built<'a>) -> Engine<'a> {
+        Engine {
+            metric: built.metric,
+            seed: built.seed,
+            kernel: built.kernel,
+            centroids: built.centroids,
+            rotation: Rotation::new(built.seed, built.centroids[0].len()),
             rotated_centroids: built.centroids.iter().map(|_| OnceLock::new()).collect(),
-            rotation,
-        };
-        let code_bytes = words_per_code * 8;
-        for list in built.lists {
-            engine.list_start.push(engine.rows.len());
-            for &row in list {
-                let at = row as usize;
-                engine.rows.push(row);
-                let code = &built.codes[at * code_bytes..(at + 1) * code_bytes];
-                engine.words.extend(
-                    code.as_chunks::<8>()
-                        .0
-                        .iter()
-                        .map(|w| u64::from_le_bytes(*w)),
-                );
-                engine.dot.push(built.dot[at]);
-                engine.rnorm.push(built.rnorm[at]);
-                engine.rc.push(built.rc[at]);
-            }
         }
-        engine.list_start.push(engine.rows.len());
-        engine
     }
 
     fn rotated_centroid(&self, list: usize) -> &[f32] {
         self.rotated_centroids[list].get_or_init(|| {
             self.rotation
-                .apply(&self.built.centroids[list])
+                .apply(&self.centroids[list])
                 .into_boxed_slice()
         })
     }
@@ -575,14 +611,13 @@ struct Mark {
 }
 
 impl QueryScan {
-    fn new(engine: &Engine, query: Query, truth: Vec<u32>) -> QueryScan {
-        let built = engine.built;
-        let mut ranked: Vec<(u32, f32)> = (0..built.centroids.len())
-            .filter(|&l| engine.list_start[l] < engine.list_start[l + 1])
+    fn new(engine: &Engine, lists: &dyn Lists, query: Query, truth: Vec<u32>) -> QueryScan {
+        let mut ranked: Vec<(u32, f32)> = (0..engine.centroids.len())
+            .filter(|&l| lists.len(l) > 0)
             .map(|l| {
                 (
                     l as u32,
-                    exact_distance(built.metric, query.vector, &built.centroids[l]),
+                    exact_distance(engine.metric, query.vector, &engine.centroids[l]),
                 )
             })
             .collect();
@@ -590,9 +625,9 @@ impl QueryScan {
         QueryScan {
             leave_out: query.leave_out,
             scorer: Scorer::build(
-                built.metric,
-                built.seed,
-                built.kernel,
+                engine.metric,
+                engine.seed,
+                engine.kernel,
                 &engine.rotation,
                 query.vector,
             ),
@@ -623,35 +658,43 @@ impl QueryScan {
         }
     }
 
-    /// Scans lists up to `nprobe`, then counts the true neighbours among the best `pool` candidates
-    /// for every pool.
-    fn hits(&mut self, engine: &Engine, nprobe: usize, pools: &[u32], keep: usize) -> Vec<u8> {
-        let built = engine.built;
-        let upto = nprobe.min(self.ranked.len());
-        while self.consumed < upto {
-            let list = self.ranked[self.consumed] as usize;
-            self.scorer.prepare(
-                list as u32,
-                &built.centroids[list],
-                engine.rotated_centroid(list),
-            );
-            let words = engine.words_per_code;
-            for slot in engine.list_start[list]..engine.list_start[list + 1] {
-                let row = engine.rows[slot];
-                if Some(row) == self.leave_out {
-                    continue;
-                }
-                let code = &engine.words[slot * words..(slot + 1) * words];
-                let key =
-                    self.scorer
-                        .key(code, engine.dot[slot], engine.rnorm[slot], engine.rc[slot]);
-                self.best.push((key, row));
-                if self.best.len() >= 2 * keep {
-                    self.prune(keep);
-                }
+    /// The lists this scan reads to reach `nprobe`, ascending.
+    fn pending(&self, nprobe: usize) -> Vec<u32> {
+        let mut lists = self.ranked[self.consumed..nprobe.min(self.ranked.len())].to_vec();
+        lists.sort_unstable();
+        lists
+    }
+
+    /// Offers `data`'s rows as candidates. The best `keep` by [`order`], a total order, are kept, so
+    /// the lists may come in any order.
+    fn score(&mut self, engine: &Engine, list: usize, data: &ListData, keep: usize) {
+        self.scorer.prepare(
+            list as u32,
+            &engine.centroids[list],
+            engine.rotated_centroid(list),
+        );
+        let words = data.words.len() / data.rows.len().max(1);
+        for (at, &row) in data.rows.iter().enumerate() {
+            if Some(row) == self.leave_out {
+                continue;
             }
-            self.consumed += 1;
+            let key = self.scorer.key(
+                &data.words[at * words..(at + 1) * words],
+                data.dot[at],
+                data.rnorm[at],
+                data.rc[at],
+            );
+            self.best.push((key, row));
+            if self.best.len() >= 2 * keep {
+                self.prune(keep);
+            }
         }
+    }
+
+    /// After the lists up to `nprobe` are scored: the true neighbours among the best `pool`
+    /// candidates, for every pool.
+    fn hits(&mut self, nprobe: usize, pools: &[u32], keep: usize) -> Vec<u8> {
+        self.consumed = self.consumed.max(nprobe.min(self.ranked.len()));
         self.prune(keep);
         self.best.sort_by(|a, b| order(*a, *b));
         pools
@@ -668,44 +711,112 @@ impl QueryScan {
     }
 }
 
+/// Lists loaded at a time: each is read once per level for every query that needs it.
+const LOAD_BYTES: usize = 32 << 20;
+/// Rows of one list loaded at a time: a list as big as the table must not be held whole.
+const LOAD_ROWS: usize = 4_096;
+
+/// Moves every scan to `nprobe` lists, reading each list it needs once, in list order (a build's lists
+/// are on disk), and returns one [`Stats`] per pool. `lists` is read on this thread; the scoring runs
+/// on `workers` threads.
 fn evaluate_level(
     engine: &Engine,
+    lists: &dyn Lists,
     scans: &mut [QueryScan],
     nprobe: usize,
     pools: &[u32],
     keep: usize,
     workers: usize,
 ) -> Vec<Stats> {
-    let run = |chunk: &mut [QueryScan]| -> Vec<Vec<u8>> {
-        chunk
-            .iter_mut()
-            .map(|q| q.hits(engine, nprobe, pools, keep))
-            .collect()
-    };
-    let per_query: Vec<Vec<u8>> = if workers <= 1 {
-        run(scans)
-    } else {
-        let share = scans.len().div_ceil(workers).max(1);
-        thread::scope(|scope| {
-            let handles: Vec<_> = scans
-                .chunks_mut(share)
-                .map(|chunk| scope.spawn(|| run(chunk)))
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().expect("pg_pinecone: calibration worker panicked"))
-                .collect()
-        })
-    };
+    let pending: Vec<Vec<u32>> = scans.iter().map(|s| s.pending(nprobe)).collect();
+    let mut wanted = vec![false; lists.count()];
+    for &list in pending.iter().flatten() {
+        wanted[list as usize] = true;
+    }
+    let mut next = vec![0usize; scans.len()];
+    let mut loaded: Vec<Loaded> = Vec::new();
+    let mut bytes = 0;
+    let wanted_lists: Vec<usize> = (0..wanted.len()).filter(|&l| wanted[l]).collect();
+    for (i, &list) in wanted_lists.iter().enumerate() {
+        let len = lists.len(list);
+        let mut from = 0;
+        loop {
+            let mut data = ListData::default();
+            lists.load(list, from, LOAD_ROWS, &mut data);
+            from += LOAD_ROWS;
+            let last = from >= len;
+            bytes += data.bytes();
+            loaded.push(Loaded { list, data, last });
+            if bytes >= LOAD_BYTES || (last && i + 1 == wanted_lists.len()) {
+                score_loaded(engine, scans, &pending, &mut next, &loaded, keep, workers);
+                loaded.clear();
+                bytes = 0;
+            }
+            if last {
+                break;
+            }
+        }
+    }
+    let per_query: Vec<Vec<u8>> = scans
+        .iter_mut()
+        .map(|q| q.hits(nprobe, pools, keep))
+        .collect();
     (0..pools.len())
         .map(|p| Stats::of_hits(&per_query.iter().map(|h| h[p]).collect::<Vec<u8>>()))
         .collect()
+}
+
+/// Part of a list: `last` when it holds the list's end.
+struct Loaded {
+    list: usize,
+    data: ListData,
+    last: bool,
+}
+
+/// Offers each scan the loaded lists it is waiting for; `next[q]` is how far through `pending[q]`
+/// scan `q` is, and moves past a list with its last part.
+fn score_loaded(
+    engine: &Engine,
+    scans: &mut [QueryScan],
+    pending: &[Vec<u32>],
+    next: &mut [usize],
+    loaded: &[Loaded],
+    keep: usize,
+    workers: usize,
+) {
+    let run = |chunk: &mut [QueryScan], pending: &[Vec<u32>], next: &mut [usize]| {
+        for ((scan, pending), next) in chunk.iter_mut().zip(pending).zip(next.iter_mut()) {
+            for part in loaded {
+                if pending.get(*next) == Some(&(part.list as u32)) {
+                    scan.score(engine, part.list, &part.data, keep);
+                    if part.last {
+                        *next += 1;
+                    }
+                }
+            }
+        }
+    };
+    if workers <= 1 {
+        run(scans, pending, next);
+        return;
+    }
+    let share = scans.len().div_ceil(workers).max(1);
+    thread::scope(|scope| {
+        for ((scans, pending), next) in scans
+            .chunks_mut(share)
+            .zip(pending.chunks(share))
+            .zip(next.chunks_mut(share))
+        {
+            scope.spawn(|| run(scans, pending, next));
+        }
+    });
 }
 
 /// The sample's scans, level by level. A scan only moves forward, so every query's state after each
 /// level is kept: a probe count between two levels restarts from the lower one.
 struct Sweep<'a> {
     engine: &'a Engine<'a>,
+    lists: &'a dyn Lists,
     scans: Vec<QueryScan>,
     after: Vec<Vec<Mark>>,
     levels: Vec<u32>,
@@ -718,6 +829,7 @@ impl Sweep<'_> {
     fn level(&mut self, i: usize) -> Vec<Stats> {
         let stats = evaluate_level(
             self.engine,
+            self.lists,
             &mut self.scans,
             self.levels[i] as usize,
             &self.pools,
@@ -736,6 +848,7 @@ impl Sweep<'_> {
         }
         let stats = evaluate_level(
             self.engine,
+            self.lists,
             &mut self.scans,
             nprobe as usize,
             &[pool],
@@ -829,12 +942,12 @@ pub(crate) fn calibrate_with(
     if built.centroids.is_empty() || queries.is_empty() {
         return None;
     }
-    let rows = built.rnorm.len();
+    let rows: usize = (0..built.lists.count()).map(|l| built.lists.len(l)).sum();
     let engine = Engine::new(built);
     let scans: Vec<QueryScan> = queries
         .iter()
         .zip(neighbours)
-        .map(|(&query, truth)| QueryScan::new(&engine, query, truth))
+        .map(|(&query, truth)| QueryScan::new(&engine, built.lists, query, truth))
         .collect();
     let pools: Vec<u32> = match settings.pinned_pool {
         Some(pool) => vec![pool.min(MAX_TRACKED_POOL as u32)],
@@ -844,6 +957,7 @@ pub(crate) fn calibrate_with(
     let rows_per_list = rows as f64 / built.centroids.len() as f64;
     let mut sweep = Sweep {
         engine: &engine,
+        lists: built.lists,
         scans,
         after: Vec::new(),
         keep: pools.iter().copied().max().unwrap_or(0) as usize,
@@ -1229,16 +1343,13 @@ mod tests {
         workers: usize,
     ) -> Option<Outcome> {
         let refs: Vec<&[f32]> = f.vectors.iter().map(Vec::as_slice).collect();
+        let arrays = arrays_of(f);
         let built = Built {
             metric: f.metric,
             seed: f.seed,
             kernel: Kernel::detect(),
             centroids: &f.centroids,
-            lists: &f.lists,
-            codes: &f.codes,
-            rnorm: &f.rnorm,
-            dot: &f.dot,
-            rc: &f.rc,
+            lists: &arrays,
         };
         calibrate(
             &built,
@@ -1455,16 +1566,13 @@ mod tests {
         let data = tk::mixture(&weak, 1_200, 0, 0x5CA7);
         let f = fixture_of(data.vectors, Vec::new(), 35, Metric::L2);
         let refs: Vec<&[f32]> = f.vectors.iter().map(Vec::as_slice).collect();
+        let arrays = arrays_of(&f);
         let built = Built {
             metric: f.metric,
             seed: f.seed,
             kernel: Kernel::detect(),
             centroids: &f.centroids,
-            lists: &f.lists,
-            codes: &f.codes,
-            rnorm: &f.rnorm,
-            dot: &f.dot,
-            rc: &f.rc,
+            lists: &arrays,
         };
         let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
         let truth = exact_neighbours(&refs, f.metric, &sample, 2, &|| {});
@@ -1472,13 +1580,13 @@ mod tests {
         let mut scans: Vec<QueryScan> = sample
             .iter()
             .zip(truth)
-            .map(|(&row, t)| QueryScan::new(&engine, sample_query(&refs, row), t))
+            .map(|(&row, t)| QueryScan::new(&engine, built.lists, sample_query(&refs, row), t))
             .collect();
         let pools = [100u32, 200, 300];
         let mut imperfect = 0;
         for nprobe in [1usize, 3, 8, 20, 35] {
             for (scan, &row) in scans.iter_mut().zip(&sample) {
-                let hits = scan.hits(&engine, nprobe, &pools, 300);
+                let hits = advance(scan, &engine, built.lists, nprobe, &pools, 300);
                 for (&hit, &pool) in hits.iter().zip(&pools) {
                     let query = &f.vectors[row as usize];
                     let naive = naive_hits(&f, query, Some(row), nprobe, pool as usize);
@@ -1655,16 +1763,13 @@ mod tests {
     fn the_interrupt_hook_runs_between_phases() {
         let f = mixture_fixture(16, 800, 28, Metric::L2);
         let refs: Vec<&[f32]> = f.vectors.iter().map(Vec::as_slice).collect();
+        let arrays = arrays_of(&f);
         let built = Built {
             metric: f.metric,
             seed: f.seed,
             kernel: Kernel::detect(),
             centroids: &f.centroids,
-            lists: &f.lists,
-            codes: &f.codes,
-            rnorm: &f.rnorm,
-            dot: &f.dot,
-            rc: &f.rc,
+            lists: &arrays,
         };
         let calls = std::cell::Cell::new(0u32);
         let settings = Settings {
@@ -1698,18 +1803,42 @@ mod tests {
         f.vectors.iter().map(Vec::as_slice).collect()
     }
 
-    fn built_of(f: &Fixture) -> Built<'_> {
-        Built {
-            metric: f.metric,
-            seed: f.seed,
-            kernel: Kernel::detect(),
-            centroids: &f.centroids,
+    fn arrays_of(f: &Fixture) -> RowArrays<'_> {
+        RowArrays {
             lists: &f.lists,
             codes: &f.codes,
             rnorm: &f.rnorm,
             dot: &f.dot,
             rc: &f.rc,
         }
+    }
+
+    fn built_of<'a>(f: &'a Fixture, arrays: &'a RowArrays<'a>) -> Built<'a> {
+        Built {
+            metric: f.metric,
+            seed: f.seed,
+            kernel: Kernel::detect(),
+            centroids: &f.centroids,
+            lists: arrays,
+        }
+    }
+
+    /// One scan moved to `nprobe` lists on its own, as a level moves every scan.
+    fn advance(
+        scan: &mut QueryScan,
+        engine: &Engine,
+        lists: &dyn Lists,
+        nprobe: usize,
+        pools: &[u32],
+        keep: usize,
+    ) -> Vec<u8> {
+        let mut data = ListData::default();
+        for list in scan.pending(nprobe) {
+            data.clear();
+            lists.load(list as usize, 0, usize::MAX, &mut data);
+            scan.score(engine, list as usize, &data, keep);
+        }
+        scan.hits(nprobe, pools, keep)
     }
 
     /// `f` with `row` removed and the rows after it moved up by one.
@@ -1753,7 +1882,8 @@ mod tests {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let f = mixture_fixture(32, 1200, 35, metric);
             let refs = refs_of(&f);
-            let built = built_of(&f);
+            let arrays = arrays_of(&f);
+            let built = built_of(&f, &arrays);
             let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
             let truth = exact_neighbours(&refs, metric, &sample, 2, &|| {});
             let engine = Engine::new(&built);
@@ -1763,8 +1893,16 @@ mod tests {
                     "{metric:?}: row {row} in its own truth"
                 );
                 assert!(truth.len() >= TOP_K, "{metric:?}: row {row}: {truth:?}");
-                let mut scan = QueryScan::new(&engine, sample_query(&refs, row), truth);
-                scan.hits(&engine, f.centroids.len(), &[300], 2_000);
+                let mut scan =
+                    QueryScan::new(&engine, built.lists, sample_query(&refs, row), truth);
+                advance(
+                    &mut scan,
+                    &engine,
+                    built.lists,
+                    f.centroids.len(),
+                    &[300],
+                    2_000,
+                );
                 assert_eq!(
                     scan.best.len(),
                     refs.len() - 1,
@@ -1783,7 +1921,8 @@ mod tests {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let f = mixture_fixture(32, 1200, 35, metric);
             let refs = refs_of(&f);
-            let built = built_of(&f);
+            let arrays = arrays_of(&f);
+            let built = built_of(&f, &arrays);
             let engine = Engine::new(&built);
             let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
             let truth = exact_neighbours(&refs, metric, &sample, 2, &|| {});
@@ -1794,7 +1933,8 @@ mod tests {
             for (&row, truth_in) in sample.iter().zip(truth) {
                 let held_out = without_row(&f, row);
                 let held_refs = refs_of(&held_out);
-                let held_built = built_of(&held_out);
+                let held_arrays = arrays_of(&held_out);
+                let held_built = built_of(&held_out, &held_arrays);
                 let outside = Query {
                     vector: &f.vectors[row as usize],
                     leave_out: None,
@@ -1808,11 +1948,20 @@ mod tests {
                 assert_eq!(shifted, truth_out, "{metric:?}: truth of row {row}");
 
                 let held_engine = Engine::new(&held_built);
-                let mut left_out = QueryScan::new(&engine, sample_query(&refs, row), truth_in);
-                let mut outside = QueryScan::new(&held_engine, outside, truth_out);
+                let mut left_out =
+                    QueryScan::new(&engine, built.lists, sample_query(&refs, row), truth_in);
+                let mut outside =
+                    QueryScan::new(&held_engine, held_built.lists, outside, truth_out);
                 for nprobe in probe_counts {
-                    let a = left_out.hits(&engine, nprobe, &pools, 300);
-                    let b = outside.hits(&held_engine, nprobe, &pools, 300);
+                    let a = advance(&mut left_out, &engine, built.lists, nprobe, &pools, 300);
+                    let b = advance(
+                        &mut outside,
+                        &held_engine,
+                        held_built.lists,
+                        nprobe,
+                        &pools,
+                        300,
+                    );
                     assert_eq!(a, b, "{metric:?}: row {row}, {nprobe} lists");
                     imperfect += a.iter().filter(|&&h| usize::from(h) < TOP_K).count();
                 }
@@ -2093,7 +2242,8 @@ mod tests {
         workers: usize,
     ) -> Option<Outcome> {
         let refs = refs_of(f);
-        let built = built_of(f);
+        let arrays = arrays_of(f);
+        let built = built_of(f, &arrays);
         let queries: Vec<&[f32]> = queries.iter().map(Vec::as_slice).collect();
         calibrate_on(
             &built,
