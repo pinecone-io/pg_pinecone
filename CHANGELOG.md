@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A native scan reads the centroid directory from shared buffers instead of a copy per connection.** Each
+  backend used to keep its own copy of the directory and its rotated centroids, `n_lists x (dim + D) x 4` bytes:
+  10 MB a connection at 300k x 1,536-d against pgvector's 4.4 MB, so on a 0.5 GB box 16 connections pushed the
+  hot pages out of the cache (1,815 to 158 queries/s). Scans now score the centroids in place and rotate only the
+  lists they probe: 3.9 MB a connection, and no drop at 16 (2,425 queries/s). A warm, CPU-bound scan costs 0 to 6 %
+  more. Same results, same pages; no format change.
 - **A bounded native build no longer runs out of memory on large tables.** It held every row's code, row
   address and filter value (about 128 bytes a row at 768 dimensions) until it wrote the pages, outside its
   budget, so 1.5M x 1,024-d was OOM-killed on a 0.5 GB container and Postgres restarted. Those rows now go
