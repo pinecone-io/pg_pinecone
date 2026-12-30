@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **`maintenance_work_mem` set in a session caps a native build.** A build sizes its memory from the
+  machine, assuming it runs alone, and a lower `maintenance_work_mem` never shrank it, so concurrent builds
+  (`pg_restore -j`) could be OOM-killed and restart Postgres. A value set by `SET`, `PGOPTIONS`,
+  `ALTER ROLE` or `ALTER DATABASE` is now its budget, as in pgvector; one in `postgresql.conf` still only
+  raises it. Three 200k x 1,536-d builds on a 0.5 GB container finished with `maintenance_work_mem = 64MB`
+  (91 MB each) where uncapped they were OOM-killed.
 - **A native scan reads the centroid directory from shared buffers instead of a copy per connection.** Each
   backend used to keep its own copy of the directory and its rotated centroids, `n_lists x (dim + D) x 4` bytes:
   10 MB a connection at 300k x 1,536-d against pgvector's 4.4 MB, so on a 0.5 GB box 16 connections pushed the
