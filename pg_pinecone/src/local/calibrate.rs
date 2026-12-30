@@ -310,7 +310,7 @@ pub(crate) fn search_all(
         Some(bar) => seen
             .iter()
             .enumerate()
-            .filter(|&(i, e)| i != at && e.stats.lower_bound() >= bar)
+            .filter(|&(i, e)| i != at && e.pool < pool && e.stats.lower_bound() >= bar)
             .map(|(_, e)| *e)
             .collect(),
         None => Vec::new(),
@@ -1256,6 +1256,19 @@ mod tests {
             pair_cost(chosen.nprobe, chosen.pool, 5_000.0) < pair_cost(8, 1500, 5_000.0),
             "never costlier than the grid winner"
         );
+    }
+
+    #[test]
+    fn a_pair_with_a_bigger_pool_than_the_winner_is_never_a_rival() {
+        // Every pair clears the bar; pool 1500 rescores more at every level, so it cannot be the
+        // cheaper refined pick the rivals are kept for.
+        let levels = [8u32, 12, 16, 25];
+        let pools = [300u32, 1500];
+        let (chosen, rivals) = search_all(&levels, &pools, 5_000.0, plain(0.95), |_| {
+            pools.iter().map(|_| stats_at(990)).collect()
+        });
+        assert_eq!((chosen.nprobe, chosen.pool), (8, 300));
+        assert!(rivals.iter().all(|r| r.pool < chosen.pool), "{rivals:?}");
     }
 
     #[test]
