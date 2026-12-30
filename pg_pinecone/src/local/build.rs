@@ -2230,7 +2230,7 @@ mod tests {
             Some(48 * mb)
         );
         assert_eq!(
-            row_allowance(Some(500 * mb), 32 * mb, 16 * mb, Some(1 * mb)),
+            row_allowance(Some(500 * mb), 32 * mb, 16 * mb, Some(mb)),
             Some(0)
         );
         assert_eq!(
