@@ -6755,7 +6755,7 @@ mod tests {
     /// Row security that applies to the caller would let a backfill read, upload and finish with only
     /// the rows it sees, so the drain refuses before it delivers anything.
     #[pg_test]
-    fn drain_refuses_a_table_whose_row_security_applies_to_the_caller() {
+    fn drain_refuses_a_table_under_row_security() {
         create_extension_vector();
         let (_backend, upserts, _deletes) = setup_sync_trigger_table_mode("drain_rls", "async");
         Spi::run(
@@ -6789,6 +6789,13 @@ mod tests {
         );
         assert_eq!(outbox_count("drain_rls"), queued);
         assert!(upserts.lock().expect("lock poisoned").is_empty());
+        // A superuser bypasses row security, but a queued recover reads as the owner, who does not.
+        let raised = sqlstate_as("NONE", "pinecone.drain('drain_rls')").unwrap_or_default();
+        assert!(
+            raised.starts_with("0A000 pinecone.drain: row security"),
+            "{raised}"
+        );
+        assert_eq!(outbox_count("drain_rls"), queued);
     }
 
     #[pg_test]

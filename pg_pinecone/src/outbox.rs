@@ -1951,15 +1951,17 @@ pub(crate) fn drain(relid: pg_sys::Oid, display: &str, max_steps: i32) -> i64 {
             .hint("run it as the table's owner, or preload the worker (shared_preload_libraries)")
             .raise();
     }
-    // A backfill under row security would upload, and mark done, only the rows the caller sees.
+    // A backfill reads as the caller and a recover as the owner: under row security either would
+    // upload, restore or mark done only the rows it sees.
     let row_security = Spi::get_one_with_args::<bool>(
-        "SELECT pg_catalog.row_security_active($1::oid)",
+        "SELECT pg_catalog.row_security_active(c.oid) OR (c.relrowsecurity AND c.relforcerowsecurity) \
+         FROM pg_catalog.pg_class c WHERE c.oid = $1::oid",
         &[relid.into()],
     )
-    .expect("pg_pinecone: row_security_active query failed");
+    .expect("pg_pinecone: row security query failed");
     if row_security == Some(true) {
         backend::unsupported(format!(
-            "pinecone.drain: row security applies to {display} for this role, so a backfill could miss rows"
+            "pinecone.drain: row security applies to {display}, so a backfill or recover could miss rows"
         ))
         .hint(format!(
             "ALTER TABLE {display} NO FORCE ROW LEVEL SECURITY, or preload the worker, which reads every row"
