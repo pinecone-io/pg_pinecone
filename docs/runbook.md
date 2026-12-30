@@ -83,6 +83,20 @@ quiet rounds by design and is respawned by the launcher on demand (up to
 authoritative "will anything ever drain this" check; `pinecone.flush()` and `promote()`'s own
 warning already use it.
 
+## Without preload
+
+Where you can install the extension but not add it to `shared_preload_libraries`, no worker ever runs.
+`CREATE EXTENSION pg_pinecone` still works, and so does everything that does not wait on a queue:
+
+| Works | Needs the worker |
+|---|---|
+| `pgvector` and `native` engines: `create_index`, inserts, queries | `promote(..)` in the default `async` mode: writes queue as `NO WORKER`, `flush` returns `false` |
+| `promote(.., sync_mode => 'sync')`: each statement writes to Pinecone itself; `topk` | `remote` engine indexes (`create_index(.., engine => 'remote')`) |
+| `doctor`, `status` | `track_docs` and the document lane |
+
+`doctor()` reports `shared_preload_libraries` as `warn` and `worker` as `fail` once writes are queued.
+CI checks this table on every PR (`scripts/no-preload-drill.sh`).
+
 ## After `ALTER EXTENSION pg_pinecone UPDATE`
 
 An upgrade is install, restart, `ALTER EXTENSION pg_pinecone UPDATE` ([steps](#upgrading-from-0100-and-later)).
