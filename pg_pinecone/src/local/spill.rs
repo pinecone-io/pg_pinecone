@@ -43,6 +43,7 @@ impl TempFile {
 
 impl Blocks for TempFile {
     fn append(&mut self, block: &[u8]) -> u32 {
+        assert_eq!(block.len(), BLOCK); // internal
         self.seek(self.next);
         unsafe { pg_sys::BufFileWrite(self.file, block.as_ptr().cast(), BLOCK) };
         self.next += 1;
@@ -50,6 +51,7 @@ impl Blocks for TempFile {
     }
 
     fn read(&self, at: u32, out: &mut [u8]) {
+        assert!(out.len() >= BLOCK); // internal
         self.seek(at);
         unsafe { pg_sys::BufFileReadExact(self.file, out.as_mut_ptr().cast(), BLOCK) };
     }
