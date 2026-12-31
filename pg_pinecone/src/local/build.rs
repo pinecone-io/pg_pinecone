@@ -190,9 +190,11 @@ fn rss_anon_bytes() -> Option<u64> {
 /// `maintenance_work_mem`, if larger) it risks being killed for memory, so it says so once. It counts
 /// the floats only: each row's TID and filter value, chunk slack, and later its code and assignment
 /// come on top, a fair share at low dimensions. The other half of memory is what covers them, so do
-/// not raise the limit to all of it.
+/// not raise the limit to all of it. Under a session cap (`maintenance_work_mem` set by the session)
+/// the limit is that cap, and the notice says so.
 struct MemoryBudget {
     limit: Option<u64>,
+    capped: bool,
     held: u64,
     noticed: bool,
 }
@@ -200,8 +202,10 @@ struct MemoryBudget {
 impl MemoryBudget {
     fn new() -> Self {
         let mwm = unsafe { pg_sys::maintenance_work_mem } as u64 * 1024;
+        let cap = session_memory_cap();
         Self {
-            limit: budget_bytes(usable_memory_bytes(), mwm),
+            limit: budget_bytes(usable_memory_bytes(), mwm, cap),
+            capped: cap.is_some(),
             held: 0,
             noticed: false,
         }
@@ -210,6 +214,7 @@ impl MemoryBudget {
     fn unlimited() -> Self {
         Self {
             limit: None,
+            capped: false,
             held: 0,
             noticed: false,
         }
@@ -228,8 +233,26 @@ impl MemoryBudget {
     }
 }
 
-fn budget_bytes(usable: Option<u64>, maintenance_work_mem: u64) -> Option<u64> {
-    usable.map(|bytes| (bytes / 2).max(maintenance_work_mem))
+fn budget_bytes(usable: Option<u64>, maintenance_work_mem: u64, cap: Option<u64>) -> Option<u64> {
+    cap.or_else(|| usable.map(|bytes| (bytes / 2).max(maintenance_work_mem)))
+}
+
+/// `maintenance_work_mem` when the session set it (`SET`, `PGOPTIONS`, `ALTER ROLE` or `DATABASE`):
+/// a cap on the build, as pgvector reads it, so concurrent builds can be fitted to the machine. A
+/// server-wide value only raises the budget: hosts tune it in postgresql.conf for other work.
+fn session_memory_cap() -> Option<u64> {
+    let source = unsafe {
+        let option = pg_sys::find_option(c"maintenance_work_mem".as_ptr(), false, true, 0);
+        if option.is_null() {
+            return None;
+        }
+        (*option).source
+    };
+    set_by_session(source).then(|| unsafe { pg_sys::maintenance_work_mem } as u64 * 1024)
+}
+
+fn set_by_session(source: pg_sys::GucSource::Type) -> bool {
+    source >= pg_sys::GucSource::PGC_S_DATABASE && source != pg_sys::GucSource::PGC_S_TEST
 }
 
 /// Physical memory, or the cgroup v2 limit if lower: in a container the cgroup is what the OOM
@@ -383,19 +406,34 @@ unsafe extern "C-unwind" fn collect_build_callback(
 }
 
 fn notice_over_budget(rows: usize, budget: &MemoryBudget) {
+    let limit = budget.limit.unwrap_or(0) as f64;
+    let (message, hint) = if budget.capped {
+        (
+            format!(
+                "pg_pinecone: the build's vectors passed its memory budget of {:.0} MB at {rows} rows \
+                 (this session's maintenance_work_mem)",
+                limit / 1e6,
+            ),
+            "the row estimate was low, so the build runs in memory past the cap; ANALYZE the table \
+             before building, or raise maintenance_work_mem",
+        )
+    } else {
+        (
+            format!(
+                "pg_pinecone: the build's vectors passed its memory budget of {:.2} GB at {rows} rows \
+                 (half the memory available to Postgres, or maintenance_work_mem if larger)",
+                limit / 1e9,
+            ),
+            "a native build that runs out of memory is killed; build on a machine with more memory, \
+             or use engine => 'remote' for a table this size",
+        )
+    };
     pgrx::pg_sys::panic::ErrorReport::new(
         PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
-        format!(
-            "pg_pinecone: the build's vectors passed its memory budget of {:.2} GB at {rows} rows \
-             (half the memory available to Postgres, or maintenance_work_mem if larger)",
-            budget.limit.unwrap_or(0) as f64 / 1e9,
-        ),
+        message,
         pgrx::function_name!(),
     )
-    .set_hint(
-        "a native build that runs out of memory is killed; build on a machine with more memory, \
-         or use engine => 'remote' for a table this size",
-    )
+    .set_hint(hint)
     .report(PgLogLevel::NOTICE);
 }
 
@@ -1243,13 +1281,21 @@ fn spill_rows(
 
 /// What the build may hold per row before it spills: the memory limit less shared buffers, `working`
 /// (the scan batch, and a centroid and the spill's block per list) and a margin for the backend and
-/// the samples' leftovers. `None` (never spill) where the limit is unknown.
-fn row_allowance(usable: Option<u64>, shared_buffers: u64, working: u64) -> Option<u64> {
-    usable.map(|u| {
+/// the samples' leftovers, and at most a session cap less `working`. `None` (never spill) where
+/// neither is known.
+fn row_allowance(
+    usable: Option<u64>,
+    shared_buffers: u64,
+    working: u64,
+    cap: Option<u64>,
+) -> Option<u64> {
+    let machine = usable.map(|u| {
         u.saturating_sub(shared_buffers)
             .saturating_sub(working)
             .saturating_sub(ROW_ALLOWANCE_MARGIN)
-    })
+    });
+    let capped = cap.map(|c| c.saturating_sub(working));
+    machine.into_iter().chain(capped).min()
 }
 
 /// Backend, page cache the scan needs, kernel and allocator slack. On a 0.5 GB container with 128 MB
@@ -1289,6 +1335,7 @@ fn allowance_for(dim: usize, batch_rows: usize, n_lists: usize) -> Option<u64> {
         usable_memory_bytes(),
         shared_buffers,
         (batch_rows * dim * 4 + n_lists * (spill::BLOCK + dim * 4)) as u64,
+        session_memory_cap(),
     )
 }
 
@@ -2107,9 +2154,52 @@ mod tests {
 
     #[test]
     fn the_budget_is_half_of_memory_or_maintenance_work_mem_if_larger() {
-        assert_eq!(budget_bytes(Some(128 << 30), 64 << 20), Some(64 << 30));
-        assert_eq!(budget_bytes(Some(8 << 30), 16 << 30), Some(16 << 30));
-        assert_eq!(budget_bytes(None, 16 << 30), None);
+        assert_eq!(
+            budget_bytes(Some(128 << 30), 64 << 20, None),
+            Some(64 << 30)
+        );
+        assert_eq!(budget_bytes(Some(8 << 30), 16 << 30, None), Some(16 << 30));
+        assert_eq!(budget_bytes(None, 16 << 30, None), None);
+    }
+
+    #[test]
+    fn a_session_maintenance_work_mem_caps_the_budget_either_way() {
+        assert_eq!(
+            budget_bytes(Some(8 << 30), 64 << 20, Some(64 << 20)),
+            Some(64 << 20)
+        );
+        assert_eq!(
+            budget_bytes(Some(8 << 30), 16 << 30, Some(16 << 30)),
+            Some(16 << 30)
+        );
+        assert_eq!(budget_bytes(None, 64 << 20, Some(64 << 20)), Some(64 << 20));
+    }
+
+    #[test]
+    fn only_a_session_role_or_database_setting_is_a_cap() {
+        use pg_sys::GucSource::*;
+        for source in [
+            PGC_S_DEFAULT,
+            PGC_S_DYNAMIC_DEFAULT,
+            PGC_S_ENV_VAR,
+            PGC_S_FILE,
+            PGC_S_ARGV,
+            PGC_S_GLOBAL,
+            PGC_S_TEST,
+        ] {
+            assert!(!set_by_session(source), "{source}");
+        }
+        for source in [
+            PGC_S_DATABASE,
+            PGC_S_USER,
+            PGC_S_DATABASE_USER,
+            PGC_S_CLIENT,
+            PGC_S_OVERRIDE,
+            PGC_S_INTERACTIVE,
+            PGC_S_SESSION,
+        ] {
+            assert!(set_by_session(source), "{source}");
+        }
     }
 
     #[test]
@@ -2148,18 +2238,38 @@ mod tests {
             (128, 160),
             "reference.md's bytes a row at 768 and 1,024 dimensions"
         );
-        assert_eq!(row_allowance(None, 128 * mb, 16 * mb), None);
+        assert_eq!(row_allowance(None, 128 * mb, 16 * mb, None), None);
         assert_eq!(
-            row_allowance(Some(500 * mb), 32 * mb, 16 * mb),
+            row_allowance(Some(500 * mb), 32 * mb, 16 * mb, None),
             Some((500 - 32 - 16) * mb - ROW_ALLOWANCE_MARGIN)
         );
-        assert_eq!(row_allowance(Some(100 * mb), 128 * mb, 16 * mb), Some(0));
+        assert_eq!(
+            row_allowance(Some(100 * mb), 128 * mb, 16 * mb, None),
+            Some(0)
+        );
         // 1.5M x 1024-d on a 0.5 GB container: held with 32 MB of shared buffers, spilled with 128 MB.
         let rows = 1_500_000 * held_row_bytes(128);
-        assert!(rows <= row_allowance(Some(500_000_000), 32 * mb, 16 * mb).unwrap());
-        assert!(rows > row_allowance(Some(500_000_000), 128 * mb, 16 * mb).unwrap());
+        assert!(rows <= row_allowance(Some(500_000_000), 32 * mb, 16 * mb, None).unwrap());
+        assert!(rows > row_allowance(Some(500_000_000), 128 * mb, 16 * mb, None).unwrap());
         let blocks = 1_225 * (spill::BLOCK + 1024 * 4) as u64;
-        assert!(rows <= row_allowance(Some(500_000_000), 32 * mb, 16 * mb + blocks).unwrap());
+        assert!(rows <= row_allowance(Some(500_000_000), 32 * mb, 16 * mb + blocks, None).unwrap());
+        // A session cap less the batch, when it is the smaller; alone where memory is unknown.
+        assert_eq!(
+            row_allowance(Some(500 * mb), 32 * mb, 16 * mb, Some(64 * mb)),
+            Some(48 * mb)
+        );
+        assert_eq!(
+            row_allowance(None, 128 * mb, 16 * mb, Some(64 * mb)),
+            Some(48 * mb)
+        );
+        assert_eq!(
+            row_allowance(Some(500 * mb), 32 * mb, 16 * mb, Some(mb)),
+            Some(0)
+        );
+        assert_eq!(
+            row_allowance(Some(500 * mb), 32 * mb, 16 * mb, Some(4096 * mb)),
+            row_allowance(Some(500 * mb), 32 * mb, 16 * mb, None)
+        );
     }
 
     #[test]
@@ -2199,6 +2309,7 @@ mod tests {
     fn hold_reports_crossing_the_limit_once() {
         let mut b = MemoryBudget {
             limit: Some(100),
+            capped: false,
             held: 0,
             noticed: false,
         };
@@ -2208,6 +2319,7 @@ mod tests {
         assert!(!b.hold(1_000));
         let mut unknown = MemoryBudget {
             limit: None,
+            capped: false,
             held: 0,
             noticed: false,
         };
