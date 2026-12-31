@@ -933,9 +933,9 @@ mod pinecone {
     #[pg_extern]
     fn drain(tbl: PgRelation, max_steps: default!(i32, 10)) -> i64 {
         let (relid, display) = (tbl.oid(), catalog::display_name(&tbl));
-        // Releases the argument's AccessShareLock: a drain holds only the relid's advisory lock, as
-        // the worker does, so it neither deadlocks with demote (advisory, then table) nor holds DDL
-        // back while it calls Pinecone.
+        // Releases the argument's AccessShareLock: a drain takes the relid's advisory lock first, as
+        // the worker does, so it does not deadlock with demote (advisory, then table). A backfill step
+        // takes the table's lock again, without waiting, as a worker round does.
         drop(tbl);
         outbox::drain(relid, &display, max_steps)
     }
