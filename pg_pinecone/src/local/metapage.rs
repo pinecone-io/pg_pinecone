@@ -744,7 +744,7 @@ fn format_needs_reindex(stored: Stored, mode: Option<Mode>) -> bool {
 
 /// The `rd_amcache` payload: the parsed metapage, nothing else. The centroid directory is read in
 /// place from shared buffers by each scan (`scan::for_each_dir_entry`): a per-backend copy cost
-/// `n_lists x (dim + D) x 4` bytes in every connection (#169). `repr(C)` with `meta` first.
+/// `n_lists x (dim + D) x 4` bytes in every connection. `repr(C)` with `meta` first.
 ///
 /// Staleness safety is [`read`]'s own argument: every rebuild swaps the relfilenode, which
 /// invalidates the relcache entry, which resets `rd_amcache` to NULL. The one metapage field
