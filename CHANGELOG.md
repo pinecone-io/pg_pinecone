@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`pinecone.drain(tbl, max_steps)` delivers an async table's queue from the session**, for a server that
+  cannot preload the worker; schedule it with pg_cron. It refuses a parked queue, a version skew between the
+  restart and `ALTER EXTENSION UPDATE`, a caller who does not own the table or cannot read `pinecone.secret`
+  (grants in reference.md), and a table under `FORCE ROW LEVEL SECURITY` (any caller, superuser included) or whose row security applies to the caller.
 - **`maintenance_work_mem` set in a session caps a native build.** A build sizes its memory from the
   machine, assuming it runs alone, and a lower `maintenance_work_mem` never shrank it, so concurrent builds
   (`pg_restore -j`) could be OOM-killed and restart Postgres. A value set by `SET`, `PGOPTIONS`,

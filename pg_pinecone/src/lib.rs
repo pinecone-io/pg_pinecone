@@ -927,6 +927,19 @@ mod pinecone {
         outbox::flush(tbl.oid(), &catalog::display_name(&tbl), timeout_ms)
     }
 
+    /// Delivers `tbl`'s queued writes from this session, as the worker would, for up to
+    /// `max_steps` batches or backfill chunks: a scheduler such as pg_cron can stand in for a worker
+    /// that is not preloaded. Returns the queued rows and jobs it delivered.
+    #[pg_extern]
+    fn drain(tbl: PgRelation, max_steps: default!(i32, 10)) -> i64 {
+        let (relid, display) = (tbl.oid(), catalog::display_name(&tbl));
+        // Releases the argument's AccessShareLock: a drain takes the relid's advisory lock first, as
+        // the worker does, so it does not deadlock with demote (advisory, then table). A backfill step
+        // takes the table's lock again, without waiting, as a worker round does.
+        drop(tbl);
+        outbox::drain(relid, &display, max_steps)
+    }
+
     /// Declares `tbl` for full-text search: creates the Pinecone document index from the
     /// declared columns (or attaches the existing `index_name` with `adopt_existing => true`
     /// when its schema matches), registers the table, installs the `pg_pinecone_docs_*` triggers
@@ -6569,6 +6582,271 @@ mod tests {
         assert_eq!(outbox_count("outbox_retry_park"), 0);
         assert_eq!(upserts.lock().expect("lock poisoned").len(), 1);
         assert!(deletes.lock().expect("lock poisoned").is_empty());
+    }
+
+    #[pg_test]
+    fn drain_delivers_an_async_backlog_from_the_session() {
+        create_extension_vector();
+        let (_backend, upserts, deletes) = setup_sync_trigger_table_mode("drain_tbl", "async");
+        Spi::run("INSERT INTO drain_tbl (id, embedding, category) VALUES (1, '[1,0]', 'a'), (2, '[0,1]', 'b')")
+            .expect("insert");
+        Spi::run("DELETE FROM drain_tbl WHERE id = 2").expect("delete");
+        assert!(outbox_count("drain_tbl") > 0);
+
+        let delivered = Spi::get_one::<i64>("SELECT pinecone.drain('drain_tbl')")
+            .expect("drain")
+            .expect("drain returns a count");
+        assert!(delivered > 0, "delivered = {delivered}");
+        assert_eq!(outbox_count("drain_tbl"), 0);
+        assert!(!upserts.lock().expect("lock poisoned").is_empty());
+        assert_eq!(deletes.lock().expect("lock poisoned").len(), 1);
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT pinecone.drain('drain_tbl')").expect("drain"),
+            Some(0)
+        );
+    }
+
+    /// `max_steps` bounds the batches one call sends: one step is one batch of 100.
+    #[pg_test]
+    fn drain_with_one_step_delivers_one_batch() {
+        create_extension_vector();
+        let (_backend, _upserts, _deletes) = setup_sync_trigger_table_mode("drain_one", "async");
+        for id in 1..=150 {
+            Spi::run(&format!(
+                "INSERT INTO drain_one (id, embedding, category) VALUES ({id}, '[1,0]', 'a')"
+            ))
+            .expect("insert");
+        }
+        assert_eq!(outbox_count("drain_one"), 150);
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT pinecone.drain('drain_one', max_steps => 1)")
+                .expect("drain"),
+            Some(100)
+        );
+        assert_eq!(outbox_count("drain_one"), 50);
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT pinecone.drain('drain_one')").expect("drain"),
+            Some(50)
+        );
+        assert_eq!(outbox_count("drain_one"), 0);
+    }
+
+    #[pg_test]
+    fn drain_keeps_the_failure_it_records() {
+        create_extension_vector();
+        Spi::run("SET pinecone.outbox_max_attempts = 1").expect("set guc");
+        let _backend = setup_async_table_with_upsert_status("drain_park", 400);
+        Spi::run("INSERT INTO drain_park (id, embedding) VALUES (1, '[1,0]')").expect("insert");
+
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT pinecone.drain('drain_park')").expect("drain warns"),
+            Some(0)
+        );
+        let state = status_rows()
+            .into_iter()
+            .find(|r| r.0 == "public.drain_park")
+            .expect("row present")
+            .13;
+        assert_eq!(state, Some("parked".to_string()));
+    }
+
+    #[pg_test]
+    fn drain_counts_what_a_failed_step_delivered_before_it_failed() {
+        create_extension_vector();
+        Spi::run("SET pinecone.outbox_max_attempts = 1").expect("set guc");
+        let _backend = setup_async_table_with_upsert_status("drain_partial", 400);
+        Spi::run("TRUNCATE drain_partial").expect("queues a delete_all");
+        Spi::run("INSERT INTO drain_partial (id, embedding) VALUES (1, '[1,0]')").expect("insert");
+        assert_eq!(outbox_count("drain_partial"), 2);
+
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT pinecone.drain('drain_partial')").expect("drain warns"),
+            Some(1),
+            "the delete_all went through before the upsert failed"
+        );
+        assert_eq!(outbox_count("drain_partial"), 1);
+    }
+
+    #[pg_test(error = "pinecone.drain: public.drain_parked's outbox queue is parked")]
+    fn drain_refuses_a_parked_queue() {
+        create_extension_vector();
+        Spi::run("SET pinecone.outbox_max_attempts = 1").expect("set guc");
+        let _backend = setup_async_table_with_upsert_status("drain_parked", 400);
+        Spi::run("INSERT INTO drain_parked (id, embedding) VALUES (1, '[1,0]')").expect("insert");
+        Spi::run("SELECT pinecone.drain('drain_parked')").expect("first drain parks");
+        Spi::run("SELECT pinecone.drain('drain_parked')").expect("refused");
+    }
+
+    /// Runs `sql` as `role` in a subtransaction; the SQLSTATE and message it raised, if any.
+    fn sqlstate_as(role: &str, sql: &str) -> Option<String> {
+        Spi::run("CREATE TEMP TABLE IF NOT EXISTS sqlstate_seen (state text)").expect("log");
+        Spi::run("TRUNCATE sqlstate_seen; GRANT ALL ON sqlstate_seen TO PUBLIC")
+            .expect("reset log");
+        Spi::run(&format!(
+            "SET ROLE {role}; DO $$ BEGIN PERFORM {sql}; \
+             EXCEPTION WHEN OTHERS THEN INSERT INTO sqlstate_seen VALUES (SQLSTATE || ' ' || SQLERRM); END $$; RESET ROLE"
+        ))
+        .expect("run as role");
+        Spi::get_one::<String>("SELECT (SELECT state FROM sqlstate_seen)").expect("read log")
+    }
+
+    /// The worker's version guard, for a session drain: between the restart and `ALTER EXTENSION
+    /// UPDATE` it refuses before it delivers anything.
+    #[pg_test]
+    fn drain_refuses_while_the_library_and_the_extension_differ() {
+        create_extension_vector();
+        let (_backend, upserts, _deletes) = setup_sync_trigger_table_mode("drain_skew", "async");
+        Spi::run("INSERT INTO drain_skew (id, embedding, category) VALUES (1, '[1,0]', 'a')")
+            .expect("insert");
+        Spi::run(
+            "UPDATE pg_catalog.pg_extension SET extversion = '0.0.0' WHERE extname = 'pg_pinecone'",
+        )
+        .expect("skew the catalog");
+        let raised = sqlstate_as("NONE", "pinecone.drain('drain_skew')").unwrap_or_default();
+        assert!(
+            raised.starts_with("55000 pinecone.drain: the library is"),
+            "{raised}"
+        );
+        assert_eq!(outbox_count("drain_skew"), 1);
+        assert!(upserts.lock().expect("lock poisoned").is_empty());
+    }
+
+    /// A drain sends with the stored key only: without one it refuses before it claims anything.
+    #[pg_test]
+    fn drain_refuses_without_a_stored_key() {
+        create_extension_vector();
+        let (_backend, upserts, _deletes) = setup_sync_trigger_table_mode("drain_nokey", "async");
+        Spi::run("INSERT INTO drain_nokey (id, embedding, category) VALUES (1, '[1,0]', 'a')")
+            .expect("insert");
+        Spi::run("SELECT pinecone.clear_api_key()").expect("clear the stored key");
+        let raised = sqlstate_as("NONE", "pinecone.drain('drain_nokey')").unwrap_or_default();
+        assert!(
+            raised.starts_with("28000 pinecone.drain: no API key stored"),
+            "{raised}"
+        );
+        assert_eq!(outbox_count("drain_nokey"), 1);
+        assert_eq!(
+            Spi::get_one::<i64>(
+                "SELECT count(*) FROM pinecone.outbox \
+                 WHERE relid = 'drain_nokey'::regclass AND (attempts > 0 OR last_error IS NOT NULL)"
+            )
+            .expect("attempts"),
+            Some(0),
+            "no batch was claimed"
+        );
+        assert!(upserts.lock().expect("lock poisoned").is_empty());
+    }
+
+    /// A non-superuser owner drains with the grants reference.md lists; without `SELECT` on the secret it
+    /// is refused before it locks the queue or claims a batch.
+    #[pg_test]
+    fn drain_as_a_non_superuser_needs_select_on_the_secret() {
+        create_extension_vector();
+        let (_backend, upserts, _deletes) = setup_sync_trigger_table_mode("drain_role", "async");
+        Spi::run("INSERT INTO drain_role (id, embedding, category) VALUES (1, '[1,0]', 'a')")
+            .expect("insert");
+        Spi::run(
+            "CREATE ROLE drain_runner; GRANT USAGE ON SCHEMA pinecone TO drain_runner; \
+             GRANT SELECT, UPDATE ON pinecone.tables TO drain_runner; \
+             GRANT SELECT, UPDATE, DELETE ON pinecone.outbox TO drain_runner; \
+             ALTER TABLE drain_role OWNER TO drain_runner",
+        )
+        .expect("role");
+
+        let raised =
+            sqlstate_as("drain_runner", "pinecone.drain('drain_role')").unwrap_or_default();
+        assert!(
+            raised.starts_with("42501 pinecone.drain: drain_runner cannot read the stored API key"),
+            "{raised}"
+        );
+        assert_eq!(outbox_count("drain_role"), 1);
+        assert_eq!(
+            Spi::get_one::<i64>(
+                "SELECT count(*) FROM pinecone.outbox \
+                 WHERE relid = 'drain_role'::regclass AND (attempts > 0 OR last_error IS NOT NULL)"
+            )
+            .expect("attempts"),
+            Some(0),
+            "no batch was claimed"
+        );
+
+        Spi::run("GRANT SELECT ON pinecone.secret TO drain_runner").expect("grant secret");
+        assert_eq!(
+            sqlstate_as("drain_runner", "pinecone.drain('drain_role')"),
+            None
+        );
+        assert_eq!(outbox_count("drain_role"), 0);
+        assert_eq!(upserts.lock().expect("lock poisoned").len(), 1);
+    }
+
+    /// Only the table's owner drains it: the backfill reads the table as the caller.
+    #[pg_test]
+    fn drain_is_refused_for_a_role_that_does_not_own_the_table() {
+        create_extension_vector();
+        let (_backend, _upserts, _deletes) = setup_sync_trigger_table_mode("drain_other", "async");
+        Spi::run("INSERT INTO drain_other (id, embedding, category) VALUES (1, '[1,0]', 'a')")
+            .expect("insert");
+        Spi::run(
+            "CREATE ROLE drain_stranger; GRANT USAGE ON SCHEMA pinecone TO drain_stranger; \
+             GRANT SELECT, UPDATE ON pinecone.tables TO drain_stranger; \
+             GRANT SELECT, UPDATE, DELETE ON pinecone.outbox TO drain_stranger; \
+             GRANT SELECT ON pinecone.secret TO drain_stranger; \
+             GRANT SELECT ON drain_other TO drain_stranger",
+        )
+        .expect("role");
+        let raised =
+            sqlstate_as("drain_stranger", "pinecone.drain('drain_other')").unwrap_or_default();
+        assert!(
+            raised.starts_with("42501 pinecone.drain: must be owner of"),
+            "{raised}"
+        );
+        assert_eq!(outbox_count("drain_other"), 1);
+    }
+
+    /// Row security that applies to the caller would let a backfill read, upload and finish with only
+    /// the rows it sees, so the drain refuses before it delivers anything.
+    #[pg_test]
+    fn drain_refuses_a_table_under_row_security() {
+        create_extension_vector();
+        let (_backend, upserts, _deletes) = setup_sync_trigger_table_mode("drain_rls", "async");
+        Spi::run(
+            "INSERT INTO drain_rls (id, embedding, category) SELECT g, '[1,0]', 'a' \
+             FROM generate_series(1, 5) g",
+        )
+        .expect("insert");
+        drain_until_empty(
+            Spi::get_one::<pg_sys::Oid>("SELECT 'drain_rls'::regclass::oid")
+                .expect("relid")
+                .expect("an oid"),
+        );
+        upserts.lock().expect("lock poisoned").clear();
+        Spi::run("SELECT pinecone.sync('drain_rls')").expect("sync queues a backfill");
+        Spi::run(
+            "CREATE ROLE drain_rls_owner; GRANT USAGE ON SCHEMA pinecone TO drain_rls_owner; \
+             GRANT SELECT, UPDATE ON pinecone.tables TO drain_rls_owner; \
+             GRANT SELECT, UPDATE, DELETE ON pinecone.outbox TO drain_rls_owner; \
+             GRANT SELECT ON pinecone.secret TO drain_rls_owner; \
+             ALTER TABLE drain_rls OWNER TO drain_rls_owner; \
+             CREATE POLICY first_two ON drain_rls USING (id <= 2); \
+             ALTER TABLE drain_rls ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY",
+        )
+        .expect("owner and policy");
+        let queued = outbox_count("drain_rls");
+        let raised =
+            sqlstate_as("drain_rls_owner", "pinecone.drain('drain_rls')").unwrap_or_default();
+        assert!(
+            raised.starts_with("0A000 pinecone.drain: row security"),
+            "{raised}"
+        );
+        assert_eq!(outbox_count("drain_rls"), queued);
+        assert!(upserts.lock().expect("lock poisoned").is_empty());
+        // A superuser bypasses row security, but a queued recover reads as the owner, who does not.
+        let raised = sqlstate_as("NONE", "pinecone.drain('drain_rls')").unwrap_or_default();
+        assert!(
+            raised.starts_with("0A000 pinecone.drain: row security"),
+            "{raised}"
+        );
+        assert_eq!(outbox_count("drain_rls"), queued);
     }
 
     #[pg_test]

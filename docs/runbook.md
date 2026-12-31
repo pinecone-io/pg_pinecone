@@ -88,14 +88,35 @@ warning already use it.
 Where you can install the extension but not add it to `shared_preload_libraries`, no worker ever runs.
 `CREATE EXTENSION pg_pinecone` still works, and so does everything that does not wait on a queue:
 
-| Works | Needs the worker |
-|---|---|
-| `pgvector` and `native` engines: `create_index`, inserts, queries | `promote(..)` in the default `async` mode: writes queue as `NO WORKER`, `flush` returns `false` |
-| `promote(.., sync_mode => 'sync')`: each statement writes to Pinecone itself; `topk` | `remote` engine indexes (`create_index(.., engine => 'remote')`) |
-| `doctor`, `status` | `track_docs` and the document lane |
+| Works | Works once you call `pinecone.drain` | Needs the worker |
+|---|---|---|
+| `pgvector` and `native` engines: `create_index`, inserts, queries | `promote(..)` in the default `async` mode: writes queue as `NO WORKER`, `flush` returns `false` | `track_docs` and the document lane |
+| `promote(.., sync_mode => 'sync')`: each statement writes to Pinecone itself; `topk` | `remote` engine indexes (`create_index(.., engine => 'remote')`): the build and later writes | |
+| `doctor`, `status` | | |
 
-`doctor()` reports `shared_preload_libraries` as `warn` and `worker` as `fail` once writes are queued.
-CI checks this table on every PR (`scripts/no-preload-drill.sh`).
+`pinecone.drain(tbl, max_steps => 10)` runs the worker's own drain from your session: up to `max_steps` batches of
+100 writes or backfill chunks, under the stored key, and returns how many writes and jobs it delivered, those
+before a failure included. A failure is a WARNING, recorded in `status()` as the worker would. It takes the same
+per-table lock as the worker, so it waits behind a running worker round or another drain. A step that reads the
+table (a backfill, say) takes `ACCESS SHARE` on it without waiting and keeps it until your transaction ends, as a
+worker round does, so DDL on the table waits for the call: call it in its own transaction. There is no backoff
+between calls: a failed write is retried on the next call,
+however soon. Its progress commits with your transaction, so a rollback re-queues what it delivered (Pinecone
+keeps it; the next drain sends it again). Writes made earlier in the same transaction are delivered too and are not undone in Pinecone if it rolls back: another reason to call it in its own transaction. It refuses to run between a restart and `ALTER EXTENSION pg_pinecone
+UPDATE`, as the worker idles then. Run it as the table's owner, with the grants in the
+[grant bundles](reference.md#grant-bundles-per-verb); it refuses a table under `FORCE ROW LEVEL SECURITY`. Schedule it, for example with pg_cron:
+
+```sql
+SELECT cron.schedule('pinecone-drain-items', '* * * * *', $$SELECT pinecone.drain('items')$$);
+```
+
+Writes then reach Pinecone up to a schedule interval late. `doctor()` reports `shared_preload_libraries` as
+`warn` and `worker` as `fail` while writes are queued. CI checks this table on every PR
+(`scripts/no-preload-drill.sh`).
+
+Outside the table, and not checked by the drill: `embed` and `rerank` send one request from the session and work
+without the worker; `promote_index` queues its backfill on the same queue `drain` delivers; `demote_index` needs
+the worker, which runs its cleanup.
 
 ## After `ALTER EXTENSION pg_pinecone UPDATE`
 
