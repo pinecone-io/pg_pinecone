@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A corrupt `halfvec` or `vector` datum raises XX002 instead of being read past its end.** A datum whose size fits neither element width now errors with a REINDEX hint.
 - **A native scan reads the centroid directory from shared buffers instead of a copy per connection.** Each
   backend used to keep its own copy of the directory and its rotated centroids, `n_lists x (dim + D) x 4` bytes:
   10 MB a connection at 300k x 1,536-d against pgvector's 4.4 MB, so on a 0.5 GB box 16 connections pushed the
