@@ -2493,6 +2493,10 @@ Writes then reach Pinecone up to a schedule interval late. `doctor()` reports `s
 `warn` and `worker` as `fail` while writes are queued. CI checks this table on every PR
 (`scripts/no-preload-drill.sh`).
 
+Outside the table, and not checked by the drill: `embed` and `rerank` send one request from the session and work
+without the worker; `promote_index` queues its backfill on the same queue `drain` delivers; `demote_index` needs
+the worker, which runs its cleanup.
+
 ## After `ALTER EXTENSION pg_pinecone UPDATE`
 
 An upgrade is install, restart, `ALTER EXTENSION pg_pinecone UPDATE` ([steps](#upgrading-from-0100-and-later)).

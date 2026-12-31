@@ -6606,6 +6606,31 @@ mod tests {
         );
     }
 
+    /// `max_steps` bounds the batches one call sends: one step is one batch of 100.
+    #[pg_test]
+    fn drain_with_one_step_delivers_one_batch() {
+        create_extension_vector();
+        let (_backend, _upserts, _deletes) = setup_sync_trigger_table_mode("drain_one", "async");
+        for id in 1..=150 {
+            Spi::run(&format!(
+                "INSERT INTO drain_one (id, embedding, category) VALUES ({id}, '[1,0]', 'a')"
+            ))
+            .expect("insert");
+        }
+        assert_eq!(outbox_count("drain_one"), 150);
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT pinecone.drain('drain_one', max_steps => 1)")
+                .expect("drain"),
+            Some(100)
+        );
+        assert_eq!(outbox_count("drain_one"), 50);
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT pinecone.drain('drain_one')").expect("drain"),
+            Some(50)
+        );
+        assert_eq!(outbox_count("drain_one"), 0);
+    }
+
     #[pg_test]
     fn drain_keeps_the_failure_it_records() {
         create_extension_vector();
