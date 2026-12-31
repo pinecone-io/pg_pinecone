@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **A bounded native build under strict overcommit reserves its estimate, not its whole allowance.** With
+  `vm.overcommit_memory=2` the allowance was charged in full to the commit limit, so other backends hit "out of
+  memory".
 - **A native scan reads the centroid directory from shared buffers instead of a copy per connection.** Each
   backend used to keep its own copy of the directory and its rotated centroids, `n_lists x (dim + D) x 4` bytes:
   10 MB a connection at 300k x 1,536-d against pgvector's 4.4 MB, so on a 0.5 GB box 16 connections pushed the

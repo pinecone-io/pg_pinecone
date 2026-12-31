@@ -1041,13 +1041,14 @@ impl Held {
             // Every row spills, so nothing is reserved.
             held.spill = Some(Spill::new(TempFile::new(), n_lists, code_bytes));
         } else if let Some(fits) = held_capacity(allowance, code_bytes) {
-            // Untouched reserved pages cost nothing against a cgroup limit; a system that refuses
-            // the whole reservation (strict overcommit) gets the sample's estimate with room to spare.
+            // Untouched reserved pages cost nothing under a cgroup limit or heuristic overcommit, so
+            // try the whole allowance. Strict overcommit charges them in full: reserve the estimate.
             let fallback = fits.min(
                 rows.saturating_add(rows / 4)
                     .saturating_add(ASSIGN_BATCH_ROWS),
             );
-            if !held.try_reserve(fits) {
+            let first = first_reservation(strict_overcommit(), fits, fallback);
+            if !held.try_reserve(first) {
                 held.try_reserve(fallback);
             }
             held.capacity = Some(held.reserved());
@@ -1194,6 +1195,16 @@ impl Records for HeldLists<'_> {
             }
         }
     }
+}
+
+/// Rows to try reserving first: the estimate under strict overcommit, else the whole allowance.
+fn first_reservation(strict: bool, fits: usize, fallback: usize) -> usize {
+    if strict { fallback } else { fits }
+}
+
+/// Linux `vm.overcommit_memory = 2`; any read failure, or another OS, is not strict.
+fn strict_overcommit() -> bool {
+    std::fs::read_to_string("/proc/sys/vm/overcommit_memory").is_ok_and(|v| v.trim() == "2")
 }
 
 /// Rows `allowance` covers, what [`Held`] reserves; `None` when the limit is unknown.
@@ -2117,6 +2128,8 @@ mod tests {
     #[test]
     fn held_rows_are_capped_at_what_the_allowance_covers_and_reserved_up_front() {
         let row = held_row_bytes(128);
+        assert_eq!(first_reservation(false, 100, 10), 100);
+        assert_eq!(first_reservation(true, 100, 10), 10);
         assert_eq!(held_capacity(None, 128), None, "no limit, no cap");
         assert_eq!(held_capacity(Some(0), 128), Some(0));
         assert_eq!(held_capacity(Some(row * 1_000), 128), Some(1_000));

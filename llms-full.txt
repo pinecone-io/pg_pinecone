@@ -2855,7 +2855,8 @@ collected set. There is no spill-to-disk path: an allocation failure here crashe
 running the build, not just the statement. Size `maintenance_work_mem`-equivalent RAM (i.e. actual
 available backend memory, since this isn't `maintenance_work_mem`-budgeted today) for the largest
 table you'll `CREATE INDEX`/`REINDEX` before turning on `pinecone.auto_maintain` or scheduling
-maintenance against it.
+maintenance against it. Under strict overcommit (`vm.overcommit_memory=2`) a bounded native build reserves its
+row estimate, not its whole allowance, so the reservation does not exhaust the commit limit.
 
 **The filtered probe-fraction ramp, and its limits.** A FILTERED local scan in mode H
 automatically probes more IVF lists than an unfiltered one — `min(0.5, 16 / sqrt(n_lists))` —
