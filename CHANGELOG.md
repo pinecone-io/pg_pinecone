@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.16.0 — 2026-12-30
+## 0.16.0 — 2026-12-31
 
 - **A bounded native build under strict overcommit reserves its estimate, not its whole allowance.** With
   `vm.overcommit_memory=2` the allowance was charged in full to the commit limit, so other backends hit "out of
