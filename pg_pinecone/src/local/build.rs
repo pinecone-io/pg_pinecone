@@ -1095,13 +1095,13 @@ impl Held {
             return;
         }
         let held = self.collected.len();
-        if self
+        if let Some(cap) = self
             .capacity
-            .is_some_and(|cap| held + collected_rows.len() > cap)
+            .filter(|&cap| held + collected_rows.len() > cap)
         {
             notice!(
-                "pg_pinecone: the build's rows passed the {held} it reserved memory for, so it \
-                 writes the rest to a temp file"
+                "pg_pinecone: the build's rows would pass the {cap} it reserved memory for, so it \
+                 holds {held} and writes the rest to a temp file"
             );
             let mut spill = Spill::new(TempFile::new(), self.n_lists, self.code_bytes);
             spill_rows(&mut spill, held as u32, &a, collected_rows, self.code_bytes);
