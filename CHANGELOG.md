@@ -2,6 +2,9 @@
 
 ## 0.16.0 — 2026-12-30
 
+- **A bounded native build under strict overcommit reserves its estimate, not its whole allowance.** With
+  `vm.overcommit_memory=2` the allowance was charged in full to the commit limit, so other backends hit "out of
+  memory".
 - **`pinecone.drain(tbl, max_steps)` delivers an async table's queue from the session**, for a server that
   cannot preload the worker; schedule it with pg_cron. It refuses a parked queue, a version skew between the
   restart and `ALTER EXTENSION UPDATE`, a caller who does not own the table or cannot read `pinecone.secret`
@@ -51,6 +54,7 @@
   working as before, logging the page; `REINDEX` moves them to format 4. Same records a page, same scans. Upgrade replicas
   before any `CREATE INDEX`/`REINDEX` on the primary: an older standby cannot read format 4 ([runbook](docs/runbook.md#upgrading-from-0100-and-later)).
   The refusal of a newer-format index now has `HINT: REINDEX INDEX <name>`.
+- **A corrupt `halfvec` or `vector` datum raises XX002 instead of being read past its end.** A datum whose size fits neither element width now errors with a REINDEX hint.
 - **`pg_stat_progress_create_index` shows a native build's phase.** The `phase` column reads
   `building index: scanning table`, `sampling table` (bounded path), `training k-means`, `assigning and encoding rows`,
   `calibrating defaults` or `writing index pages`, and `tuples_done` / `tuples_total` count the rows assigned, encoded

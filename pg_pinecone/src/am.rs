@@ -717,12 +717,20 @@ pub(crate) unsafe fn vector_dim(v: *const pg_sys::varlena) -> usize {
 pub(crate) unsafe fn read_elements(v: *const pg_sys::varlena, out: &mut [f32]) {
     unsafe {
         let base = (v as *const u8).add(8);
-        if pg_sys::VARSIZE_ANY!(v).get() as usize == 8 + 2 * out.len() {
+        let size = pg_sys::VARSIZE_ANY!(v).get() as usize;
+        if size == 8 + 2 * out.len() {
             for (i, x) in out.iter_mut().enumerate() {
                 *x = f16_to_f32(std::ptr::read_unaligned(base.add(2 * i) as *const u16));
             }
-        } else {
+        } else if size == 8 + 4 * out.len() {
             std::ptr::copy_nonoverlapping(base, out.as_mut_ptr() as *mut u8, out.len() * 4);
+        } else {
+            crate::backend::corrupt_index(format!(
+                "pg_pinecone: vector datum of {size} bytes does not fit dimension {} — corrupt data?",
+                out.len()
+            ))
+            .hint("REINDEX the index")
+            .raise();
         }
     }
 }
