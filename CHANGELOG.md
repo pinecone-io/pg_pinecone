@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.0 — 2026-12-31
 
 - **A bounded native build under strict overcommit reserves its estimate, not its whole allowance.** With
   `vm.overcommit_memory=2` the allowance was charged in full to the commit limit, so other backends hit "out of
@@ -9,6 +9,9 @@
   cannot preload the worker; schedule it with pg_cron. It refuses a parked queue, a version skew between the
   restart and `ALTER EXTENSION UPDATE`, a caller who does not own the table or cannot read `pinecone.secret`
   (grants in reference.md), and a table under `FORCE ROW LEVEL SECURITY` (any caller, superuser included) or whose row security applies to the caller.
+- **Docs: what works without `shared_preload_libraries`.** The runbook's [Without preload](docs/runbook.md#without-preload)
+  table: the pgvector and native engines and sync-mode promote work; async promote, the remote engine and
+  `track_docs` queue until a scheduled `pinecone.drain` or a preload. CI checks it with `scripts/no-preload-drill.sh`.
 - **`maintenance_work_mem` set in a session caps a native build.** A build sizes its memory from the
   machine, assuming it runs alone, and a lower `maintenance_work_mem` never shrank it, so concurrent builds
   (`pg_restore -j`) could be OOM-killed and restart Postgres. A value set by `SET`, `PGOPTIONS`,
