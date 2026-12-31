@@ -190,9 +190,11 @@ fn rss_anon_bytes() -> Option<u64> {
 /// `maintenance_work_mem`, if larger) it risks being killed for memory, so it says so once. It counts
 /// the floats only: each row's TID and filter value, chunk slack, and later its code and assignment
 /// come on top, a fair share at low dimensions. The other half of memory is what covers them, so do
-/// not raise the limit to all of it.
+/// not raise the limit to all of it. Under a session cap (`maintenance_work_mem` set by the session)
+/// the limit is that cap, and the notice says so.
 struct MemoryBudget {
     limit: Option<u64>,
+    capped: bool,
     held: u64,
     noticed: bool,
 }
@@ -200,8 +202,10 @@ struct MemoryBudget {
 impl MemoryBudget {
     fn new() -> Self {
         let mwm = unsafe { pg_sys::maintenance_work_mem } as u64 * 1024;
+        let cap = session_memory_cap();
         Self {
-            limit: budget_bytes(usable_memory_bytes(), mwm, session_memory_cap()),
+            limit: budget_bytes(usable_memory_bytes(), mwm, cap),
+            capped: cap.is_some(),
             held: 0,
             noticed: false,
         }
@@ -210,6 +214,7 @@ impl MemoryBudget {
     fn unlimited() -> Self {
         Self {
             limit: None,
+            capped: false,
             held: 0,
             noticed: false,
         }
@@ -401,19 +406,34 @@ unsafe extern "C-unwind" fn collect_build_callback(
 }
 
 fn notice_over_budget(rows: usize, budget: &MemoryBudget) {
+    let limit = budget.limit.unwrap_or(0) as f64;
+    let (message, hint) = if budget.capped {
+        (
+            format!(
+                "pg_pinecone: the build's vectors passed its memory budget of {:.0} MB at {rows} rows \
+                 (this session's maintenance_work_mem)",
+                limit / 1e6,
+            ),
+            "the row estimate was low, so the build runs in memory past the cap; ANALYZE the table \
+             before building, or raise maintenance_work_mem",
+        )
+    } else {
+        (
+            format!(
+                "pg_pinecone: the build's vectors passed its memory budget of {:.2} GB at {rows} rows \
+                 (half the memory available to Postgres, or maintenance_work_mem if larger)",
+                limit / 1e9,
+            ),
+            "a native build that runs out of memory is killed; build on a machine with more memory, \
+             or use engine => 'remote' for a table this size",
+        )
+    };
     pgrx::pg_sys::panic::ErrorReport::new(
         PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
-        format!(
-            "pg_pinecone: the build's vectors passed its memory budget of {:.2} GB at {rows} rows \
-             (half the memory available to Postgres, or maintenance_work_mem if larger)",
-            budget.limit.unwrap_or(0) as f64 / 1e9,
-        ),
+        message,
         pgrx::function_name!(),
     )
-    .set_hint(
-        "a native build that runs out of memory is killed; build on a machine with more memory, \
-         or use engine => 'remote' for a table this size",
-    )
+    .set_hint(hint)
     .report(PgLogLevel::NOTICE);
 }
 
@@ -2276,6 +2296,7 @@ mod tests {
     fn hold_reports_crossing_the_limit_once() {
         let mut b = MemoryBudget {
             limit: Some(100),
+            capped: false,
             held: 0,
             noticed: false,
         };
@@ -2285,6 +2306,7 @@ mod tests {
         assert!(!b.hold(1_000));
         let mut unknown = MemoryBudget {
             limit: None,
+            capped: false,
             held: 0,
             noticed: false,
         };

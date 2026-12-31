@@ -477,7 +477,7 @@ preemptively — REINDEX past the threshold is the only rebuild path.
 **Build-path memory.** A native build sizes itself from the machine (see [Build memory](reference.md)),
 assuming it is the only build running. Before running several at once (`pg_restore -j`, parallel
 migrations, `pinecone.auto_maintain` alongside a manual `REINDEX`), set `maintenance_work_mem` in each
-of those sessions so their caps plus `shared_buffers` fit the machine: two or more uncapped builds on a
+of those sessions so that per build the larger of its cap and about 90 MB (at 1,536-d; k-means samples at least 10,000 rows), plus `shared_buffers`, fits the machine: two or more uncapped builds on a
 small server can be OOM-killed, which restarts Postgres.
 
 **The filtered probe-fraction ramp, and its limits.** A FILTERED local scan in mode H
