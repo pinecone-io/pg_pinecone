@@ -6,7 +6,7 @@
 //! a candidate); their exact neighbours come from the rescore's own `exact_distance`; each probe
 //! count is scanned once with the scan's `Scorer`, which serves every pool because the rescore is
 //! exact. A pair must reach the target plus [`CALIB_OFFSET`], and the winner's probe count is then
-//! bisected toward the grid value below it. Counts stay integers until the last comparison, so the
+//! bisected toward the grid value below it, as is that of each rival that could end up cheaper. Counts stay integers until the last comparison, so the
 //! result is the same for any worker count.
 
 use std::{collections::BTreeSet, sync::OnceLock, thread};
@@ -238,9 +238,9 @@ pub(crate) fn search(
     search_all(levels, pools, rows_per_list, aim, evaluate).0
 }
 
-/// [`search`], and every scanned pair that clears the winner's bar: a pair with more lists and a
-/// smaller pool can refine to below the winner's refined cost, so the caller refines those too. A level
-/// is scanned while its pairs could refine below the winner's grid cost.
+/// [`search`], and every scanned pair that clears the winner's bar with a smaller pool, or a bigger one
+/// from a lower level: either can refine to below the winner's refined cost, so the caller refines those
+/// too. A level is scanned while its pairs could refine below the winner's grid cost.
 pub(crate) fn search_all(
     levels: &[u32],
     pools: &[u32],
@@ -310,7 +310,9 @@ pub(crate) fn search_all(
         Some(bar) => seen
             .iter()
             .enumerate()
-            .filter(|&(i, e)| i != at && e.pool < pool && e.stats.lower_bound() >= bar)
+            .filter(|&(i, e)| {
+                i != at && (e.pool < pool || e.level < level) && e.stats.lower_bound() >= bar
+            })
             .map(|(_, e)| *e)
             .collect(),
         None => Vec::new(),
@@ -330,8 +332,8 @@ pub(crate) fn search_all(
 }
 
 /// Refines the winner, then every rival that could refine below it (fewer lists, the same pool), and
-/// keeps the cheapest: a grid winner with a large pool can cost more, refined, than a rival with more
-/// lists and a smaller one. `probe(level below, nprobe, pool)` scores one pair. Returns the probes run.
+/// keeps the cheapest: a grid winner can cost more, refined, than a rival with a smaller pool and more
+/// lists, or a bigger pool and fewer. `probe(level below, nprobe, pool)` scores one pair. Returns the probes run.
 pub(crate) fn refine_all(
     chosen: &mut Chosen,
     mut rivals: Vec<Seen>,
@@ -1259,7 +1261,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_with_a_bigger_pool_than_the_winner_is_never_a_rival() {
+    fn a_same_level_pair_with_a_bigger_pool_than_the_winner_is_never_a_rival() {
         // Every pair clears the bar; pool 1500 rescores more at every level, so it cannot be the
         // cheaper refined pick the rivals are kept for.
         let levels = [8u32, 12, 16, 25];
@@ -1269,6 +1271,32 @@ mod tests {
         });
         assert_eq!((chosen.nprobe, chosen.pool), (8, 300));
         assert!(rivals.iter().all(|r| r.pool < chosen.pool), "{rivals:?}");
+    }
+
+    #[test]
+    fn a_bigger_pool_from_a_lower_level_is_still_a_rival() {
+        // 900 rows a list: pool 2000 reaches the bar from 101 lists, pool 1500 from 200. (200, 1500)
+        // wins the grid at 330,000, but (150, 2000) refines to about 103 lists, 292,700.
+        let levels = [50u32, 100, 150, 200, 300];
+        let pools = [1500u32, 2000];
+        let recall = |nprobe: u32, pool: u32| match pool {
+            2000 if nprobe >= 101 => 990,
+            1500 if nprobe >= 200 => 990,
+            _ => 900,
+        };
+        let (mut chosen, rivals) = search_all(&levels, &pools, 900.0, plain(0.95), |i| {
+            pools
+                .iter()
+                .map(|&p| stats_at(recall(levels[i], p)))
+                .collect()
+        });
+        assert_eq!((chosen.nprobe, chosen.pool), (200, 1500), "the grid winner");
+        assert!(rivals.iter().any(|r| (r.nprobe, r.pool) == (150, 2000)));
+        refine_all(&mut chosen, rivals, &levels, 900.0, |_, n, p| {
+            stats_at(recall(n, p))
+        });
+        assert_eq!((chosen.nprobe, chosen.pool), (103, 2000));
+        assert!(pair_cost(chosen.nprobe, chosen.pool, 900.0) < pair_cost(200, 1500, 900.0));
     }
 
     #[test]
