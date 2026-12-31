@@ -180,6 +180,8 @@ pub(crate) enum DrainOutcome {
 pub(crate) struct Step {
     pub(crate) outcome: DrainOutcome,
     pub(crate) chunks_left: bool,
+    /// Rows and jobs this step delivered and deleted, a failed step's too.
+    pub(crate) delivered: u64,
 }
 
 impl Step {
@@ -187,6 +189,14 @@ impl Step {
         Self {
             outcome,
             chunks_left: false,
+            delivered: 0,
+        }
+    }
+
+    fn failed(outcome: DrainOutcome, delivered: u64) -> Self {
+        Self {
+            delivered,
+            ..Self::of(outcome)
         }
     }
 }
@@ -398,23 +408,24 @@ fn drain_step_within(relid: pg_sys::Oid, creds: DrainCredentials, clock: &mut Ch
         return Step {
             outcome: DrainOutcome::Processed(processed),
             chunks_left,
+            delivered: processed,
         };
     };
 
     // A failed step is blocked work, whatever ran before the failure.
     if backend::is_transient(&err) {
         record_transient_failure(failed_id, &backend::failure_text(&err));
-        return Step::of(DrainOutcome::Backoff(err));
+        return Step::failed(DrainOutcome::Backoff(err), processed);
     }
 
     let attempts = record_permanent_failure(failed_id, &err);
     if attempts >= max_attempts() {
         registry::set_parked(relid, &backend::failure_text(&err));
         clear_next_retry_at(failed_id);
-        Step::of(DrainOutcome::Parked(err))
+        Step::failed(DrainOutcome::Parked(err), processed)
     } else {
         set_next_retry_at(failed_id);
-        Step::of(DrainOutcome::Backoff(err))
+        Step::failed(DrainOutcome::Backoff(err), processed)
     }
 }
 
@@ -1925,6 +1936,102 @@ pub(crate) fn retry(relid: pg_sys::Oid, display: &str) {
     )
     .expect("pg_pinecone: outbox_retry reset failed");
     registry::unpark(relid);
+}
+
+/// Implements `pinecone.drain`: up to `max_steps` of the worker's own steps for `relid`, in the
+/// caller's transaction, for a host that cannot preload the worker. `Worker` credentials, so a
+/// session GUC never redirects the stored key. A failure warns and returns, keeping the recorded
+/// attempts (or the park) that an error would roll back.
+pub(crate) fn drain(relid: pg_sys::Oid, display: &str, max_steps: i32) -> i64 {
+    require_tracked(relid, display, "pinecone.drain");
+    // The backfill reads the table as the caller, as the worker reads it as a superuser.
+    if !unsafe { pg_sys::object_ownercheck(pg_sys::RelationRelationId, relid, pg_sys::GetUserId()) }
+    {
+        backend::no_privilege(format!("pinecone.drain: must be owner of {display}"))
+            .hint("run it as the table's owner, or preload the worker (shared_preload_libraries)")
+            .raise();
+    }
+    // A backfill reads as the caller and a recover as the owner: under row security either would
+    // upload, restore or mark done only the rows it sees.
+    let row_security = Spi::get_one_with_args::<bool>(
+        "SELECT pg_catalog.row_security_active(c.oid) OR (c.relrowsecurity AND c.relforcerowsecurity) \
+         FROM pg_catalog.pg_class c WHERE c.oid = $1::oid",
+        &[relid.into()],
+    )
+    .expect("pg_pinecone: row security query failed");
+    if row_security == Some(true) {
+        backend::unsupported(format!(
+            "pinecone.drain: row security applies to {display}, so a backfill or recover could miss rows"
+        ))
+        .hint(format!(
+            "ALTER TABLE {display} NO FORCE ROW LEVEL SECURITY, or preload the worker, which reads every row"
+        ))
+        .raise();
+    }
+    // The worker's own guard: between the restart and `ALTER EXTENSION UPDATE` the new library would
+    // run its drain against the old catalog.
+    if let Some(installed) = crate::worker::installed_skew() {
+        backend::wrong_state(format!(
+            "pinecone.drain: the library is {} and the extension is {installed}",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .hint(
+            "ALTER EXTENSION pg_pinecone UPDATE; SELECT * FROM pinecone.worker_version() shows both",
+        )
+        .raise();
+    }
+    // Before the lock and a batch: the step reads the stored key as the caller.
+    let (role, readable) = Spi::get_two::<String, bool>(
+        "SELECT current_user::text, \
+                pg_catalog.has_table_privilege(current_user, 'pinecone.secret'::regclass, 'SELECT')",
+    )
+    .expect("pg_pinecone: has_table_privilege(pinecone.secret) query failed");
+    if readable != Some(true) {
+        let role = role.unwrap_or_default();
+        backend::no_privilege(format!(
+            "pinecone.drain: {role} cannot read the stored API key (pinecone.secret)"
+        ))
+        .hint("GRANT SELECT ON pinecone.secret TO <role>: a drain sends with the stored key only")
+        .raise();
+    }
+    if !secret::has_stored_api_key() {
+        backend::no_credentials("pinecone.drain: no API key stored")
+            .hint(format!(
+                "SELECT pinecone.set_api_key('<your key>'): a drain sends with the stored key only; {}",
+                backend::DOCTOR_HINT
+            ))
+            .raise();
+    }
+    // Under the lock a worker round or another drain must take to park the queue, so the check holds
+    // for every step below.
+    lock_relid(relid);
+    if queue_parked(relid) {
+        backend::wrong_state(format!(
+            "pinecone.drain: {display}'s outbox queue is parked"
+        ))
+        .hint(format!(
+            "SELECT pinecone.outbox_retry('{display}') after fixing the cause in pinecone.status()"
+        ))
+        .raise();
+    }
+    let mut processed = 0u64;
+    for _ in 0..max_steps.max(1) {
+        let step = drain_step_reporting(relid, DrainCredentials::Worker);
+        match step.outcome {
+            DrainOutcome::Processed(n) => {
+                processed += n;
+                if n == 0 && !step.chunks_left {
+                    break;
+                }
+            }
+            DrainOutcome::Backoff(err) | DrainOutcome::Parked(err) => {
+                processed += step.delivered;
+                warning!("pinecone.drain: {display}: {}", backend::failure_text(&err));
+                break;
+            }
+        }
+    }
+    processed as i64
 }
 
 /// Implements `pinecone.outbox_discard`: deletes every queued row for `relid`

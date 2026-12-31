@@ -342,6 +342,13 @@ pub(crate) fn guarded<T>(
     }
 }
 
+/// The installed version when it differs from this library's: what the worker idles on, for a
+/// caller that runs a worker step itself (`pinecone.drain`).
+pub(crate) fn installed_skew() -> Option<String> {
+    let installed = catalog::extension_version("pg_pinecone");
+    skew(env!("CARGO_PKG_VERSION"), installed.as_deref()).map(str::to_owned)
+}
+
 /// `pinecone.worker_version()`: `(compiled, installed, idle)`.
 pub(crate) fn worker_version() -> (String, Option<String>, bool) {
     let compiled = env!("CARGO_PKG_VERSION");

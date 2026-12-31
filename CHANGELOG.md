@@ -3,6 +3,16 @@
 ## Unreleased
 
 - **A corrupt `halfvec` or `vector` datum raises XX002 instead of being read past its end.** A datum whose size fits neither element width now errors with a REINDEX hint.
+- **`pinecone.drain(tbl, max_steps)` delivers an async table's queue from the session**, for a server that
+  cannot preload the worker; schedule it with pg_cron. It refuses a parked queue, a version skew between the
+  restart and `ALTER EXTENSION UPDATE`, a caller who does not own the table or cannot read `pinecone.secret`
+  (grants in reference.md), and a table under `FORCE ROW LEVEL SECURITY` (any caller, superuser included) or whose row security applies to the caller.
+- **`maintenance_work_mem` set in a session caps a native build.** A build sizes its memory from the
+  machine, assuming it runs alone, and a lower `maintenance_work_mem` never shrank it, so concurrent builds
+  (`pg_restore -j`) could be OOM-killed and restart Postgres. A value set by `SET`, `PGOPTIONS`,
+  `ALTER ROLE` or `ALTER DATABASE` is now its budget, as in pgvector; one in `postgresql.conf` still only
+  raises it. Three 200k x 1,536-d builds on a 0.5 GB container finished with `maintenance_work_mem = 64MB`
+  (91 MB each) where uncapped they were OOM-killed.
 - **A native scan reads the centroid directory from shared buffers instead of a copy per connection.** Each
   backend used to keep its own copy of the directory and its rotated centroids, `n_lists x (dim + D) x 4` bytes:
   10 MB a connection at 300k x 1,536-d against pgvector's 4.4 MB, so on a 0.5 GB box 16 connections pushed the
@@ -26,6 +36,12 @@
   1024 dimensions, more than a 500 MB container's whole budget, so the build was OOM-killed and Postgres
   restarted. The batch is now at most a quarter of the budget, in 4,096-row chunks (at least one). On Railway with a 500 MB limit, 200k x 1024-d
   builds in 77 s with a 160 MB peak.
+- **Calibration can pick a 1,500-row pool.** A pool of 1,000 that just missed the goal went to 2,000, twice
+  the rescored rows; the grid now has 1,500 between them. Same bar, so the same or a cheaper pair. On a 0.5 GB Railway
+  container, where each rescored row is a disk read, 2M x 768-d `halfvec` now calibrates to 1,500: 966 ms p50 at
+  recall@10 0.987 (300 queries), against 1,286 ms at 2,000.
+  Refinement also bisects the scanned pairs that cleared the bar with a smaller pool, or a bigger one from a lower
+  grid value, and keeps the cheapest refined pair, which can change the pick even where 1,500 does not apply.
 - **A native insert logs its record, not its list page.** List pages now give each array room for the page's
   records at a fixed offset (index format 4), so an insert writes only its record's bytes and the WAL carries
   those: 321 bytes a row against 4,181 at 256 dimensions. On wiki_dpr 1M x 768-d, appends logged 10.5 KB a row,

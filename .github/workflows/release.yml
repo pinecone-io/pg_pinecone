@@ -14,7 +14,7 @@ name: Release
 #
 # Dry run: a PR touching this file, the smoke script, packaging/postgresapp, or the
 # PGXN packaging also runs the full six-leg build matrix (same jobs, same matrix),
-# the unsigned Postgres.app build, and `make pgxn-zip`, but skips
+# the unsigned Postgres.app build, a Docker build per Postgres major (amd64), and `make pgxn-zip`, but skips
 # create-release/upload/publish/postgresapp-sign/pgxn-release
 # — it never touches a real release. This exists because v0.5.0 shipped a
 # release.yml change (per-arch RUSTFLAGS) that broke both arm64 legs, and the
@@ -213,8 +213,12 @@ jobs:
       # Linux builds compile against the major's .0 headers: newer minors' static inline functions
       # call symbols an older server lacks (17.12 and 18.7: heap_datum_check), and the library
       # would then fail to load on it. The smoke step still runs on PGDG's current minor.
+      # Cached on PR dry runs only: a tag build runs the cached pg_config and links its headers
+      # into the attested .so, and any main-scope run could have poisoned the entry. Tag and
+      # dispatch builds always compile from the sha256-verified tarball (a skipped step has no
+      # cache-hit output, so the build step below runs).
       - name: Cache PostgreSQL ${{ matrix.pg }}.0 headers (Linux)
-        if: matrix.os == 'linux'
+        if: matrix.os == 'linux' && github.event_name == 'pull_request'
         id: pg-headers
         uses: actions/cache@v6
         with:
@@ -711,9 +715,14 @@ jobs:
           esac
 
   # Build the Docker image from source (no push) so a PR editing the Dockerfile
-  # or this workflow proves it still builds before merge. One representative leg.
+  # or this workflow proves it still builds before merge. Every Postgres major, amd64 only
+  # (arm64 differs from the real job only by runner).
   docker-dry-run:
     if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [17, 18, 19]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -723,7 +732,7 @@ jobs:
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          build-args: PG_MAJOR=17
+          build-args: PG_MAJOR=${{ matrix.pg }}
           platforms: linux/amd64
           push: false
 
