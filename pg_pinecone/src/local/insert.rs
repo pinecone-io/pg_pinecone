@@ -17,11 +17,10 @@
 //!
 //! **The empty-list rule (directory immutability).** A list that was empty
 //! at build time has `list_head == INVALID_BLOCK` in the centroid directory.
-//! Appending to it would mean updating the directory page — and the
-//! directory is cached per-backend in `rd_amcache` with a staleness argument
-//! that rests on "the directory can only change through a full rebuild"
-//! (`metapage::AmCache`). Rather than invent cross-backend directory
-//! invalidation, an insert whose nearest centroid heads an empty list goes
+//! Appending to it would mean updating the directory page — and scans
+//! read the directory in place, a page at a time (`scan::for_each_dir_entry`),
+//! on the argument that it can only change through a full rebuild. Rather
+//! than make that walk consistent against concurrent writes, an insert whose nearest centroid heads an empty list goes
 //! to the nearest centroid WITH a non-empty list instead. This is
 //! recall-benign: IVF assignment is approximate by construction, the record
 //! lands in a list whose centroid ranks immediately after (so probes that

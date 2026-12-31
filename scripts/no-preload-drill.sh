@@ -40,7 +40,9 @@ expect() { local got; got="$(sql -c "$2")"; [ "$got" = "$3" ] || fail "$1: got '
 
 PYTHONDONTWRITEBYTECODE=1 python3 "$REPO_ROOT/scripts/upgrade/fake_pinecone/fake_pinecone.py" "$FAKE_PORT" > "$WORK/fake.log" 2>&1 &
 fake_pid=$!
+disown "$fake_pid"
 for _ in $(seq 50); do curl -s --max-time 2 "$FAKE_CTL/__state" >/dev/null && break; sleep 0.2; done
+curl -s --max-time 2 "$FAKE_CTL/__state" >/dev/null || fail "the fake Pinecone did not start (see $WORK/fake.log)"
 
 "$BINDIR/initdb" -D "$PGDATA" -U postgres -A trust -E UTF8 --locale=C --no-sync >/dev/null
 printf "port = %s\nlisten_addresses = ''\nunix_socket_directories = '%s'\nfsync = off\n" "$PG_PORT" "$SOCK" >> "$PGDATA/postgresql.conf"

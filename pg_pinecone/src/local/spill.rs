@@ -37,7 +37,7 @@ impl TempFile {
         assert!(
             !failed,
             "pg_pinecone: could not seek to block {at} of the build's temp file"
-        );
+        ); // internal
     }
 }
 

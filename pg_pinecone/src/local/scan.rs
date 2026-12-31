@@ -1071,7 +1071,7 @@ fn page_centroid<'a>(dir_page: &pages::DirPage<'a>, i: usize, dim: usize) -> &'a
 
 /// Calls `each(entry, list_head, slot, centroid)` for every directory entry, in order, reading the
 /// pages through shared buffers under a share lock. Nothing is copied: every backend reads the
-/// one copy in the buffer pool (#169), as pgvector's IVFFlat does. The directory is immutable
+/// one copy in the buffer pool, as pgvector's IVFFlat does. The directory is immutable
 /// after the build (inserts never write a list head), so a page-at-a-time walk is consistent.
 pub(crate) unsafe fn for_each_dir_entry(
     index: pg_sys::Relation,
@@ -1199,7 +1199,7 @@ pub(crate) struct Scorer {
 }
 
 impl Scorer {
-    fn new(meta: &MetaPage, query: &[f32]) -> Scorer {
+    fn new(meta: &MetaPage, rotation: &Rotation, query: &[f32]) -> Scorer {
         if let Some(at) = first_non_finite(query) {
             crate::backend::bad_data(format!(
                 "pg_pinecone: the query vector has a non-finite value (NaN or Infinity) in component \
@@ -1209,8 +1209,7 @@ impl Scorer {
             .hint("pass a query vector with finite components")
             .raise();
         }
-        let rotation = Rotation::new(meta.seed, meta.dim as usize);
-        Scorer::build(meta.metric, meta.seed, kernel_for_scan(), &rotation, query)
+        Scorer::build(meta.metric, meta.seed, kernel_for_scan(), rotation, query)
     }
 
     /// The estimator state for a finite `query` against an index of this `metric` and `seed`, whose
@@ -1599,8 +1598,8 @@ impl IvfCont {
             debug_assert_ne!(mode, IterativeScan::Auto, "the caller resolves `auto`");
             // The query's rotation (`P^T q`), the kernel and the prep buffers: once per scan —
             // never recomputed per candidate or per list.
-            let scorer = Scorer::new(meta, &query);
             let rotation = Rotation::new(meta.seed, meta.dim as usize);
+            let scorer = Scorer::new(meta, &rotation, &query);
 
             // Score ALL centroids exactly — cheap: n_lists is
             // O(sqrt(row count)), never the full dataset. Empty lists
@@ -1614,7 +1613,8 @@ impl IvfCont {
             // better coverage at identical cost. (`nprobe` itself stays a
             // fraction of the TOTAL directory size, so the probed FRACTION of
             // real data can only grow.)
-            let mut ranked_lists: Vec<(usize, f32, pg_sys::BlockNumber, DirSlot)> = Vec::new();
+            let mut ranked_lists: Vec<(usize, f32, pg_sys::BlockNumber, DirSlot)> =
+                Vec::with_capacity(meta.n_lists as usize);
             let n_entries = for_each_dir_entry(index, meta, |i, head, slot, centroid| {
                 if head != INVALID_BLOCK {
                     let dist = exact_distance(meta.metric, &query, centroid);

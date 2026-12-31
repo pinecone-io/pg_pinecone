@@ -1031,7 +1031,16 @@ impl Held {
             code_bytes,
             capacity: None,
         };
-        if let Some(fits) = held_capacity(allowance, code_bytes) {
+        if allowance.is_some_and(|limit| rows as u64 * held_row_bytes(code_bytes) > limit) {
+            notice!(
+                "pg_pinecone: the build's rows (about {:.2} GB) exceed its memory allowance, so it \
+                 holds them in a temp file of about {:.2} GB",
+                rows as f64 * held_row_bytes(code_bytes) as f64 / 1e9,
+                rows as f64 * spill::record_bytes(code_bytes) as f64 / 1e9
+            );
+            // Every row spills, so nothing is reserved.
+            held.spill = Some(Spill::new(TempFile::new(), n_lists, code_bytes));
+        } else if let Some(fits) = held_capacity(allowance, code_bytes) {
             // Untouched reserved pages cost nothing against a cgroup limit; a system that refuses
             // the whole reservation (strict overcommit) gets the sample's estimate with room to spare.
             let fallback = fits.min(
@@ -1042,15 +1051,6 @@ impl Held {
                 held.try_reserve(fallback);
             }
             held.capacity = Some(held.reserved());
-        }
-        if allowance.is_some_and(|limit| rows as u64 * held_row_bytes(code_bytes) > limit) {
-            notice!(
-                "pg_pinecone: the build's rows (about {:.2} GB) exceed its memory allowance, so it \
-                 holds them in a temp file of about {:.2} GB",
-                rows as f64 * held_row_bytes(code_bytes) as f64 / 1e9,
-                rows as f64 * spill::record_bytes(code_bytes) as f64 / 1e9
-            );
-            held.spill = Some(Spill::new(TempFile::new(), n_lists, code_bytes));
         }
         held
     }
@@ -1100,7 +1100,7 @@ impl Held {
             .is_some_and(|cap| held + collected_rows.len() > cap)
         {
             notice!(
-                "pg_pinecone: the build's rows passed its memory allowance at {held} rows, so it \
+                "pg_pinecone: the build's rows passed the {held} it reserved memory for, so it \
                  writes the rest to a temp file"
             );
             let mut spill = Spill::new(TempFile::new(), self.n_lists, self.code_bytes);
