@@ -20982,6 +20982,16 @@ mod tests {
                  WITH (mode = 'local', seed = 7, small_n_threshold = 1000{lists})"
             ))
             .expect("create index");
+            // The spill's temp file is closed when the build ends, not at the transaction's end.
+            assert_eq!(
+                Spi::get_one::<i64>(
+                    "SELECT count(*) FROM pg_ls_tmpdir() \
+                     WHERE name LIKE 'pgsql_tmp' || pg_backend_pid() || '.%'"
+                )
+                .expect("pg_ls_tmpdir"),
+                Some(0),
+                "a temp file outlived the build"
+            );
             crate::local::build::FORCE_ROWS_ESTIMATE.store(usize::MAX, Ordering::Relaxed);
             crate::local::build::FORCE_ALLOWANCE.store(u64::MAX, Ordering::Relaxed);
             crate::local::build::FORCE_BATCH_ROWS.store(0, Ordering::Relaxed);
