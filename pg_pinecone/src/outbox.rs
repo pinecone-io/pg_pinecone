@@ -1994,6 +1994,14 @@ pub(crate) fn drain(relid: pg_sys::Oid, display: &str, max_steps: i32) -> i64 {
         .hint("GRANT SELECT ON pinecone.secret TO <role>: a drain sends with the stored key only")
         .raise();
     }
+    if !secret::has_stored_api_key() {
+        backend::no_credentials("pinecone.drain: no API key stored")
+            .hint(format!(
+                "SELECT pinecone.set_api_key('<your key>'): a drain sends with the stored key only; {}",
+                backend::DOCTOR_HINT
+            ))
+            .raise();
+    }
     // Under the lock a worker round or another drain must take to park the queue, so the check holds
     // for every step below.
     lock_relid(relid);

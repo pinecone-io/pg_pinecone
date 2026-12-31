@@ -2225,6 +2225,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | 55000 | `pinecone.drain: the library is ... and the extension is ...` | The library loaded and the installed extension differ, between an upgrade's restart and its `ALTER EXTENSION pg_pinecone UPDATE`. | Run the update (`pinecone.worker_version()` shows both). |
 | 42501 | `pinecone.drain: ... cannot read the stored API key (pinecone.secret)` | The caller has no `SELECT` on `pinecone.secret`; a drain sends with the stored key only. | `GRANT SELECT ON pinecone.secret TO <role>`; see [grant bundles](#grant-bundles-per-verb). |
 | 42501 | `pinecone.drain: must be owner of ...` | The caller does not own the table; a backfill reads it as the caller. | Run it as the owner, or preload the worker. |
+| 28000 | `pinecone.drain: no API key stored` | No key in `pinecone.secret`; a drain sends with the stored key only. | `SELECT pinecone.set_api_key('<your key>')`; `pinecone.doctor()` checks the setup. |
 | 0A000 | `pinecone.drain: row security applies to ..., so a backfill or recover could miss rows` | The table is under `FORCE ROW LEVEL SECURITY`, or its policies apply to the caller. | `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY`, or preload the worker, which reads every row. |
 | 55000 | `pinecone.repoint: ... is not promoted (mode = '...')` | `repoint` on a table that isn't (exactly) `'remote'` — e.g. still `'promoting'`. | Wait for promotion to finish, or `pinecone.promote(...)` first. |
 | 22023 | `pinecone.create_index: engine '...' is not supported` | `engine` wasn't `'pgvector'`, `'native'`, or `'remote'`. | Pass one of those three. |
@@ -2483,7 +2484,7 @@ table (a backfill, say) takes `ACCESS SHARE` on it without waiting and keeps it 
 worker round does, so DDL on the table waits for the call: call it in its own transaction. There is no backoff
 between calls: a failed write is retried on the next call,
 however soon. Its progress commits with your transaction, so a rollback re-queues what it delivered (Pinecone
-keeps it; the next drain sends it again). It refuses to run between a restart and `ALTER EXTENSION pg_pinecone
+keeps it; the next drain sends it again). Writes made earlier in the same transaction are delivered too and are not undone in Pinecone if it rolls back: another reason to call it in its own transaction. It refuses to run between a restart and `ALTER EXTENSION pg_pinecone
 UPDATE`, as the worker idles then. Run it as the table's owner, with the grants in the
 [grant bundles](reference.md#grant-bundles-per-verb); it refuses a table under `FORCE ROW LEVEL SECURITY`. Schedule it, for example with pg_cron:
 

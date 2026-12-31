@@ -102,7 +102,7 @@ table (a backfill, say) takes `ACCESS SHARE` on it without waiting and keeps it 
 worker round does, so DDL on the table waits for the call: call it in its own transaction. There is no backoff
 between calls: a failed write is retried on the next call,
 however soon. Its progress commits with your transaction, so a rollback re-queues what it delivered (Pinecone
-keeps it; the next drain sends it again). It refuses to run between a restart and `ALTER EXTENSION pg_pinecone
+keeps it; the next drain sends it again). Writes made earlier in the same transaction are delivered too and are not undone in Pinecone if it rolls back: another reason to call it in its own transaction. It refuses to run between a restart and `ALTER EXTENSION pg_pinecone
 UPDATE`, as the worker idles then. Run it as the table's owner, with the grants in the
 [grant bundles](reference.md#grant-bundles-per-verb); it refuses a table under `FORCE ROW LEVEL SECURITY`. Schedule it, for example with pg_cron:
 

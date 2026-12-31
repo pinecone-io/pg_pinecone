@@ -6711,6 +6711,32 @@ mod tests {
         assert!(upserts.lock().expect("lock poisoned").is_empty());
     }
 
+    /// A drain sends with the stored key only: without one it refuses before it claims anything.
+    #[pg_test]
+    fn drain_refuses_without_a_stored_key() {
+        create_extension_vector();
+        let (_backend, upserts, _deletes) = setup_sync_trigger_table_mode("drain_nokey", "async");
+        Spi::run("INSERT INTO drain_nokey (id, embedding, category) VALUES (1, '[1,0]', 'a')")
+            .expect("insert");
+        Spi::run("SELECT pinecone.clear_api_key()").expect("clear the stored key");
+        let raised = sqlstate_as("NONE", "pinecone.drain('drain_nokey')").unwrap_or_default();
+        assert!(
+            raised.starts_with("28000 pinecone.drain: no API key stored"),
+            "{raised}"
+        );
+        assert_eq!(outbox_count("drain_nokey"), 1);
+        assert_eq!(
+            Spi::get_one::<i64>(
+                "SELECT count(*) FROM pinecone.outbox \
+                 WHERE relid = 'drain_nokey'::regclass AND (attempts > 0 OR last_error IS NOT NULL)"
+            )
+            .expect("attempts"),
+            Some(0),
+            "no batch was claimed"
+        );
+        assert!(upserts.lock().expect("lock poisoned").is_empty());
+    }
+
     /// A non-superuser owner drains with the grants reference.md lists; without `SELECT` on the secret it
     /// is refused before it locks the queue or claims a batch.
     #[pg_test]
