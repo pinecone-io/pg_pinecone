@@ -17707,7 +17707,16 @@ mod tests {
     /// table) gets the privilege error with the way out, with its SQLSTATE, not a rewrapped text.
     #[pg_test]
     fn track_docs_names_the_trigger_privilege_a_non_superuser_registry_owner_lacks() {
-        let (_backend, _docs) = fts_mock();
+        // The session's key only, never the stored key's row: this test holds the registry's
+        // exclusive locks, and other document-lane tests take that row and the registry in either
+        // order, so holding both deadlocked with them.
+        let docs = DocsHandle::new();
+        let backend = start_with_docs(&docs);
+        fts_run(&format!(
+            "SET pinecone.control_plane_url = '{}'",
+            backend.control_plane_url
+        ));
+        fts_run("SET pinecone.api_key = 'test-key'");
         let registry_owner = fts_create_reader("fts_m8_owner");
         fts_run(&format!(
             "ALTER TABLE {FTS_REGISTRY} OWNER TO {registry_owner}"
