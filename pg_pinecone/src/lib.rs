@@ -21071,6 +21071,57 @@ mod tests {
         );
     }
 
+    /// A session `maintenance_work_mem` caps the build: it takes the bounded path and spills on any
+    /// machine. Unset, the same table builds in memory.
+    #[pg_test]
+    fn am_local_build_is_capped_by_a_session_maintenance_work_mem() {
+        install_am_opclasses();
+        let table = "am_local_mwm_cap";
+        let dim = 32;
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}))"
+        ))
+        .expect("create table");
+        bulk_insert_vectors(table, &deterministic_clustered_vectors(17, 20_000, dim, 20));
+        Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+
+        let build = || {
+            capture_messages(pg_sys::NOTICE, || {
+                Spi::run(&format!(
+                    "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops) \
+                     WITH (mode = 'local', seed = 7, small_n_threshold = 1000)"
+                ))
+                .expect("create index");
+            })
+            .1
+        };
+        let bounded = |notices: &[String]| {
+            notices
+                .iter()
+                .any(|n| n.contains("exceed the build's memory budget"))
+        };
+        let spilled = |notices: &[String]| {
+            notices
+                .iter()
+                .any(|n| n.contains("exceed its memory allowance"))
+        };
+
+        Spi::run("SET maintenance_work_mem = '1MB'").expect("set");
+        let capped = build();
+        Spi::run("RESET maintenance_work_mem").expect("reset");
+        assert!(bounded(&capped) && spilled(&capped), "{capped:?}");
+        let found = Spi::get_one::<i64>(&format!(
+            "SELECT count(*) FROM (SELECT id FROM {table} ORDER BY embedding <-> \
+             (SELECT embedding FROM {table} WHERE id = 1) LIMIT 10) s"
+        ))
+        .expect("search");
+        assert_eq!(found, Some(10));
+
+        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop index");
+        let uncapped = build();
+        assert!(!bounded(&uncapped) && !spilled(&uncapped), "{uncapped:?}");
+    }
+
     /// The bounded scan's batch size only decides when it encodes: 4,096-row batches write the pages
     /// 65,536-row batches do.
     #[pg_test]
